@@ -255,3 +255,134 @@ async def test_chat_stream_maps_server_direct_portal_tool_to_client_action():
             tool_registry.register(had_existing)
         else:
             tool_registry._tools.pop("api_academic", None)
+
+
+@pytest.mark.asyncio
+async def test_action_callback_academic_raw_ssv_envelope():
+    """
+    Verify that raw Nexacro SSV envelope from Chrome Extension / Mobile ERP scraper
+    is parsed into ACADEMIC_INFO card fields while stripping PII before LLM synthesis.
+    """
+    rs = "\x1e"
+    us = "\x1f"
+    academic_ssv = (
+        f"SSV:utf-8{rs}"
+        f"ErrorCode:int=0{rs}"
+        f"Dataset:DS_SREG101{rs}"
+        f"_RowType_{us}stuno:string(20){us}korNm:string(20){us}hgCd:string(10){us}schregStGbn:string(4){us}acqHp:string(10){us}mrksAvg:string(10){us}mrksCptnTmCnt:string(10){us}profNm:string(20){rs}"
+        f"N{us}202001518{us}홍길동{us}0000077{us}10{us}112{us}4.12{us}7{us}박문주{rs}"
+    )
+
+    callback_payload = {
+        "action_id": "act_portal_get_academic_record_ssv",
+        "session_id": "session_ssv_academic_1",
+        "success": True,
+        "original_message": "내 학적 정보 알려줘.",
+        "client": "INTIP",
+        "data": {
+            "actionId": "PORTAL_GET_ACADEMIC_RECORD",
+            "ssv": academic_ssv,
+            "commonCodes": "",
+            "departments": {"0000077": "컴퓨터공학부"},
+        },
+    }
+
+    captured_messages = []
+
+    with patch("app.orchestrator.engine.llm_client.stream_chat") as mock_stream:
+        async def mock_token_gen(messages):
+            captured_messages.extend(messages)
+            yield "컴퓨터공학부 재학 중이며 취득 학점은 112학점입니다."
+
+        mock_stream.side_effect = mock_token_gen
+
+        response = client.post("/api/v1/chat/action-callback", json=callback_payload)
+        assert response.status_code == 200
+        text = response.text
+        assert "ACADEMIC_INFO" in text
+        assert "컴퓨터공학부" in text
+        assert "112" in text
+        assert "4.12" in text
+        assert "7학기" in text
+        assert "재학" in text
+        assert "박문주" in text
+        assert "DONE" in text
+
+    llm_prompt_blob = str(captured_messages)
+    assert "홍길동" not in llm_prompt_blob
+    assert "202001518" not in llm_prompt_blob
+    assert "2020학번" in llm_prompt_blob
+    assert "컴퓨터공학부" in llm_prompt_blob
+    assert "112학점" in llm_prompt_blob
+    assert "4.12" in llm_prompt_blob
+
+
+@pytest.mark.asyncio
+async def test_action_callback_academic_invalid_ssv_returns_fetch_failed():
+    """
+    Verify that non-SSV HTML/expired session payload returns ACADEMIC_FETCH_FAILED
+    instead of rendering a blank default ACADEMIC_INFO card.
+    """
+    callback_payload = {
+        "action_id": "act_portal_get_academic_record_invalid",
+        "session_id": "session_ssv_invalid_1",
+        "success": True,
+        "original_message": "내 학적 정보 알려줘.",
+        "client": "INTIP",
+        "data": {
+            "actionId": "PORTAL_GET_ACADEMIC_RECORD",
+            "ssv": "<html>로그인 만료</html>",
+        },
+    }
+
+    response = client.post("/api/v1/chat/action-callback", json=callback_payload)
+    assert response.status_code == 200
+    text = response.text
+    assert "ACADEMIC_FETCH_FAILED" in text
+    assert "ACADEMIC_INFO" not in text
+    assert "DONE" in text
+
+
+@pytest.mark.asyncio
+async def test_action_callback_timetable_raw_ssv_envelope():
+    """
+    Verify that raw DS_LIST timetable SSV envelope is parsed into TIMETABLE card items
+    and excludes cancelled courses.
+    """
+    rs = "\x1e"
+    us = "\x1f"
+    timetable_ssv = (
+        f"SSV:utf-8{rs}"
+        f"ErrorCode:int=0{rs}"
+        f"Dataset:DS_LIST{rs}"
+        f"_RowType_{us}scNm:string(40){us}haksuNo:string(20){us}hp:string(10){us}profNm:string(20){us}timeInfo:string(40){us}delGbn:string(10){rs}"
+        f"N{us}자료구조{us}CSE2001{us}3{us}김교수{us}[07-304:월(1)(2)]{us}신청{rs}"
+        f"N{us}취소된과목{us}CSE9999{us}3{us}이교수{us}[07-101:화(3)(4)]{us}취소{rs}"
+    )
+
+    callback_payload = {
+        "action_id": "act_portal_get_student_timetable_ssv",
+        "session_id": "session_ssv_timetable_1",
+        "success": True,
+        "original_message": "내 시간표 알려줘",
+        "client": "INTIP",
+        "data": {
+            "actionId": "PORTAL_GET_STUDENT_TIMETABLE",
+            "timetableSsv": timetable_ssv,
+        },
+    }
+
+    with patch("app.orchestrator.engine.llm_client.stream_chat") as mock_stream:
+        async def mock_token_gen(messages):
+            yield "이번 학기 시간표입니다."
+
+        mock_stream.side_effect = mock_token_gen
+
+        response = client.post("/api/v1/chat/action-callback", json=callback_payload)
+        assert response.status_code == 200
+        text = response.text
+        assert "CARD" in text
+        assert "자료구조" in text
+        assert "7호관 304호" in text
+        assert "취소된과목" not in text
+        assert "DONE" in text

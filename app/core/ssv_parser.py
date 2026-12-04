@@ -1,0 +1,424 @@
+"""
+Nexacro SSV Parser & Action Callback Normalizer
+Parses raw Nexacro SSV payloads returned by Chrome Extension / Mobile ERP scrapers
+into structured domain dictionaries while preserving backward compatibility for
+already-parsed JSON objects.
+"""
+import json
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+RECORD_SEPARATOR = "\x1e"
+UNIT_SEPARATOR = "\x1f"
+NULL_MARKER = "\x03"
+ROW_TYPE = "_RowType_"
+
+INU_DEPARTMENT_MAP: Dict[str, Dict[str, str]] = {
+    # 인문대학
+    "AIA1": {"departmentName": "국어국문학과", "collegeName": "인문대학"},
+    "AIB1": {"departmentName": "영어영문학과", "collegeName": "인문대학"},
+    "AIE1": {"departmentName": "독어독문학과", "collegeName": "인문대학"},
+    "AIF1": {"departmentName": "불어불문학과", "collegeName": "인문대학"},
+    "0000793": {"departmentName": "일본지역문화학과", "collegeName": "인문대학"},
+    "AID1": {"departmentName": "중어중국학과", "collegeName": "인문대학"},
+    # 자연과학대학
+    "BKA1": {"departmentName": "수학과", "collegeName": "자연과학대학"},
+    "BKB1": {"departmentName": "물리학과", "collegeName": "자연과학대학"},
+    "BKC1": {"departmentName": "화학과", "collegeName": "자연과학대학"},
+    "BLB1": {"departmentName": "패션산업학과", "collegeName": "자연과학대학"},
+    "0000189": {"departmentName": "해양학과", "collegeName": "자연과학대학"},
+    # 사회과학대학
+    "0000144": {"departmentName": "사회복지학과", "collegeName": "사회과학대학"},
+    "0000794": {"departmentName": "미디어커뮤니케이션학과", "collegeName": "사회과학대학"},
+    "0000053": {"departmentName": "문헌정보학과", "collegeName": "사회과학대학"},
+    "0000054": {"departmentName": "창의인재개발학과", "collegeName": "사회과학대학"},
+    # 글로벌정경대학
+    "0000698": {"departmentName": "행정학과", "collegeName": "글로벌정경대학"},
+    "0000699": {"departmentName": "정치외교학과", "collegeName": "글로벌정경대학"},
+    "0000700": {"departmentName": "경제학과", "collegeName": "글로벌정경대학"},
+    "0000913": {"departmentName": "Global Trade & Service학부", "collegeName": "글로벌정경대학"},
+    "0000704": {"departmentName": "소비자학과", "collegeName": "글로벌정경대학"},
+    # 공과대학
+    "0000055": {"departmentName": "에너지화학공학과", "collegeName": "공과대학"},
+    "EPB1": {"departmentName": "전기공학과", "collegeName": "공과대학"},
+    "0000813": {"departmentName": "전자공학부", "collegeName": "공과대학"},
+    "EPC1": {"departmentName": "전자공학과", "collegeName": "공과대학"},
+    "0000828": {"departmentName": "전자공학전공", "collegeName": "공과대학"},
+    "EPG1": {"departmentName": "산업경영공학과", "collegeName": "공과대학"},
+    "0000076": {"departmentName": "신소재공학과", "collegeName": "공과대학"},
+    "0000459": {"departmentName": "기계공학과", "collegeName": "공과대학"},
+    "0000814": {"departmentName": "바이오-로봇시스템공학과", "collegeName": "공과대학"},
+    "0000075": {"departmentName": "안전공학과", "collegeName": "공과대학"},
+    # 정보기술대학
+    "0000077": {"departmentName": "컴퓨터공학부", "collegeName": "정보기술대학"},
+    "IAB1": {"departmentName": "정보통신공학과", "collegeName": "정보기술대학"},
+    "0000042": {"departmentName": "임베디드시스템공학과", "collegeName": "정보기술대학"},
+    # 경영대학
+    "JA01": {"departmentName": "경영학부", "collegeName": "경영대학"},
+    "0000812": {"departmentName": "데이터과학과", "collegeName": "경영대학"},
+    "0000057": {"departmentName": "세무회계학과", "collegeName": "경영대학"},
+    # 예술체육대학
+    "0000192": {"departmentName": "조형예술학부", "collegeName": "예술체육대학"},
+    "0000193": {"departmentName": "한국화전공", "collegeName": "예술체육대학"},
+    "0000194": {"departmentName": "서양화전공", "collegeName": "예술체육대학"},
+    "0000195": {"departmentName": "디자인학부", "collegeName": "예술체육대학"},
+    "0000196": {"departmentName": "공연예술학과", "collegeName": "예술체육대학"},
+    "0000815": {"departmentName": "스포츠과학부", "collegeName": "예술체육대학"},
+    "0000191": {"departmentName": "운동건강학부", "collegeName": "예술체육대학"},
+    # 사범대학
+    "0000064": {"departmentName": "국어교육과", "collegeName": "사범대학"},
+    "0000065": {"departmentName": "영어교육과", "collegeName": "사범대학"},
+    "0000066": {"departmentName": "일어교육과", "collegeName": "사범대학"},
+    "0000067": {"departmentName": "수학교육과", "collegeName": "사범대학"},
+    "0000068": {"departmentName": "체육교육과", "collegeName": "사범대학"},
+    "0000069": {"departmentName": "유아교육과", "collegeName": "사범대학"},
+    "0000070": {"departmentName": "역사교육과", "collegeName": "사범대학"},
+    "0000071": {"departmentName": "윤리교육과", "collegeName": "사범대학"},
+    # 도시과학대학
+    "0000073": {"departmentName": "도시행정학과", "collegeName": "도시과학대학"},
+    "0000156": {"departmentName": "건설환경공학전공", "collegeName": "도시과학대학"},
+    "0000157": {"departmentName": "환경공학전공", "collegeName": "도시과학대학"},
+    "0000463": {"departmentName": "도시공학과", "collegeName": "도시과학대학"},
+    "0000038": {"departmentName": "도시건축학부", "collegeName": "도시과학대학"},
+    "0000160": {"departmentName": "건축공학전공", "collegeName": "도시과학대학"},
+    "0000464": {"departmentName": "도시건축학전공", "collegeName": "도시과학대학"},
+    # 생명과학기술대학
+    "0000184": {"departmentName": "생명과학전공", "collegeName": "생명과학기술대학"},
+    "0000185": {"departmentName": "분자의생명전공", "collegeName": "생명과학기술대학"},
+    "0000187": {"departmentName": "생명공학전공", "collegeName": "생명과학기술대학"},
+    "0000833": {"departmentName": "나노바이오공학전공", "collegeName": "생명과학기술대학"},
+    # 융합자유전공 / 동북아 / 법학부
+    "0000838": {"departmentName": "자유전공학부", "collegeName": "융합자유전공대학"},
+    "0000817": {"departmentName": "동북아국제통상전공", "collegeName": "동북아국제통상물류학부"},
+    "0000818": {"departmentName": "스마트물류공학전공", "collegeName": "동북아국제통상물류학부"},
+    "0000832": {"departmentName": "IBE전공", "collegeName": "동북아국제통상물류학부"},
+    "0000707": {"departmentName": "법학부", "collegeName": "법학부"},
+}
+
+SCHREG_MOD_MAP: Dict[str, str] = {
+    "0101": "신입학",
+    "0102": "편입학",
+    "0201": "일반휴학",
+    "0202": "군휴학",
+    "0301": "일반복학",
+    "0302": "제대복학",
+    "0501": "자퇴",
+    "0601": "제적",
+    "0701": "졸업유예",
+    "0702": "수료",
+    "0801": "졸업",
+}
+
+_SSV_SKIP_PREFIXES = ("ErrorCode", "ErrorMsg", "_Const_", "ConstColumnInfo")
+
+
+def _first_value(row: Dict[str, str], keys: List[str]) -> str:
+    for key in keys:
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def parse_ssv_rows(response_body: str, dataset_name: str) -> List[Dict[str, str]]:
+    """
+    Parse rows from a specific Nexacro SSV Dataset block.
+    Returns an empty list if the dataset is not found or has no rows.
+    """
+    if not response_body or not dataset_name:
+        return []
+
+    records = response_body.split(RECORD_SEPARATOR)
+    target_header = f"Dataset:{dataset_name}"
+    dataset_index = -1
+
+    for i, rec in enumerate(records):
+        if rec == target_header:
+            dataset_index = i
+            break
+
+    if dataset_index < 0:
+        return []
+
+    rows: List[Dict[str, str]] = []
+    column_names: Optional[List[str]] = None
+    has_row_type = False
+
+    for rec in records[dataset_index + 1 :]:
+        if not rec:
+            continue
+        if rec.startswith("Dataset:"):
+            break
+        if rec.startswith(_SSV_SKIP_PREFIXES):
+            continue
+
+        if column_names is None:
+            parts = rec.split(UNIT_SEPARATOR)
+            parsed_cols: List[str] = []
+            for part in parts:
+                if not part:
+                    continue
+                parsed_cols.append(part.split(":")[0])
+            if parsed_cols:
+                has_row_type = parsed_cols[0] == ROW_TYPE
+                column_names = parsed_cols[1:] if has_row_type else parsed_cols
+                continue
+
+        if not column_names:
+            continue
+
+        tokens = rec.split(UNIT_SEPARATOR)
+        start_idx = 1 if (has_row_type or len(tokens) == len(column_names) + 1) else 0
+        if len(tokens) < len(column_names) + start_idx:
+            continue
+
+        row: Dict[str, str] = {ROW_TYPE: tokens[0]}
+        for col_idx, col_name in enumerate(column_names):
+            raw_val = tokens[col_idx + start_idx]
+            if raw_val in (NULL_MARKER, ""):
+                row[col_name] = ""
+            else:
+                row[col_name] = raw_val
+        rows.append(row)
+
+    return rows
+
+
+def _extract_ssv_envelope(data: Any) -> Tuple[Optional[str], str, Dict[str, str]]:
+    """
+    Extract (ssv_text, common_codes_ssv, departments_map) from raw SSV strings,
+    JSON-encoded SSV envelopes, or dictionary envelopes.
+    Returns (None, "", {}) when data is already a structured non-SSV object.
+    """
+    if isinstance(data, str):
+        stripped = data.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed_json = json.loads(stripped)
+                if isinstance(parsed_json, dict):
+                    return _extract_ssv_envelope(parsed_json)
+            except Exception:
+                pass
+        if "SSV:" in data or "Dataset:" in data:
+            return data, "", {}
+        return None, "", {}
+
+    if isinstance(data, dict):
+        for key in ("ssv", "rawSsv", "timetableSsv"):
+            candidate = data.get(key)
+            if isinstance(candidate, str):
+                common_codes = data.get("commonCodes")
+                departments = data.get("departments")
+                return (
+                    candidate,
+                    common_codes if isinstance(common_codes, str) else "",
+                    departments if isinstance(departments, dict) else {},
+                )
+
+    return None, "", {}
+
+
+def _lookup_common_code(common_codes: str, dataset_name: str, code_val: str) -> str:
+    if not common_codes or not code_val:
+        return ""
+    target = code_val.strip()
+    for item in parse_ssv_rows(common_codes, dataset_name):
+        if item.get("code", "").strip() == target:
+            label = _first_value(item, ["chnlCdNm", "fullNm", "korCdNm", "codeNm", "remark"])
+            if label:
+                return label
+    return ""
+
+
+def parse_academic_basic_info(data: Any) -> Optional[Dict[str, Any]]:
+    """
+    Parse DS_SREG101 academic record from an SSV envelope.
+    Excludes raw SSV blobs and sensitive fields (rrn, phone, birthDate).
+    """
+    ssv, common_codes, departments = _extract_ssv_envelope(data)
+    if not ssv or "ErrorCode:int=0" not in ssv:
+        return None
+
+    rows = parse_ssv_rows(ssv, "DS_SREG101")
+    if not rows:
+        return None
+
+    row = rows[0]
+    student_id = row.get("stuno", "").strip()
+    entry_year = student_id[:4] if len(student_id) >= 4 and student_id[:4].isdigit() else ""
+
+    dept_code = _first_value(row, ["hgCd", "deptCd", "dptCd", "sustCd", "dpmjCd"])
+    dept_mapped = INU_DEPARTMENT_MAP.get(dept_code, {}) if dept_code else {}
+    dept_from_dict = str(departments.get(dept_code, "")).strip() if dept_code and departments else ""
+
+    department_name = (
+        _first_value(row, ["hgNm", "deptNm", "dptNm", "sustNm", "dpmjNm", "dpmjKorNm", "deptKorNm"])
+        or dept_from_dict
+        or dept_mapped.get("departmentName", "")
+    )
+    college_name = row.get("colgNm", "").strip() or dept_mapped.get("collegeName", "")
+
+    raw_status = row.get("schregStGbn", "").strip()
+    mod_gbn = row.get("flSchregModGbn", "").strip()
+
+    status_from_code = _lookup_common_code(common_codes or ssv, "DS_SCHREG_ST_GBN", raw_status)
+    if status_from_code:
+        enrollment_status = status_from_code
+    elif raw_status in ("10", "1"):
+        enrollment_status = "재학"
+    elif raw_status in ("20", "2"):
+        enrollment_status = "휴학"
+    elif raw_status in ("30", "3"):
+        enrollment_status = "졸업"
+    elif raw_status == "70":
+        enrollment_status = "졸업유예" if mod_gbn in ("0701", "07") else "수료"
+    else:
+        enrollment_status = raw_status
+
+    latest_change = (
+        _lookup_common_code(common_codes or ssv, "DS_SCHREG_MOD_GBN", mod_gbn)
+        or SCHREG_MOD_MAP.get(mod_gbn, "")
+        or mod_gbn
+    )
+
+    sem_cnt_raw = row.get("mrksCptnTmCnt", "").strip()
+    completed_semester_count = f"{sem_cnt_raw}학기" if sem_cnt_raw else ""
+
+    return {
+        "studentId": student_id,
+        "entryYear": entry_year,
+        "koreanName": row.get("korNm", "").strip(),
+        "departmentCode": dept_code,
+        "departmentName": department_name,
+        "collegeName": college_name,
+        "enrollmentStatus": enrollment_status,
+        "latestEnrollmentChange": latest_change,
+        "completedSemesterCount": completed_semester_count,
+        "completedSemesterName": row.get("cptnTmNm", "").strip(),
+        "acquiredCredits": row.get("acqHp", "").strip(),
+        "gradeAverage": row.get("mrksAvg", "").strip(),
+        "advisorProfessorName": _first_value(
+            row, ["profNm", "profName", "profKorNm", "advProfNm", "advisorNm", "tutProfNm"]
+        ),
+    }
+
+
+def _format_timetable_slots(time_info_raw: str) -> Tuple[str, str]:
+    """
+    Split bracketed Nexacro timeInfo (e.g. '[04-104:월(7-8A)]') into
+    human-readable (time_str, classroom_str).
+    """
+    if not time_info_raw or not time_info_raw.strip():
+        return "", ""
+
+    text = time_info_raw.strip()
+    bracket_matches = re.findall(r"\[([^\]]+)\]", text)
+    if not bracket_matches:
+        return text, ""
+
+    time_parts: List[str] = []
+    room_parts: List[str] = []
+    for inner in bracket_matches:
+        inner = inner.strip()
+        if ":" in inner:
+            loc_part, time_part = inner.split(":", 1)
+            time_parts.append(time_part.strip())
+            loc_part = loc_part.strip()
+            if "-" in loc_part:
+                bldg, room = loc_part.split("-", 1)
+                bldg_num = bldg.lstrip("0") or bldg
+                room_parts.append(f"{bldg_num}호관 {room}호")
+            elif loc_part:
+                room_parts.append(loc_part)
+        else:
+            time_parts.append(inner)
+
+    dedup_rooms = list(dict.fromkeys(r for r in room_parts if r))
+    return ", ".join(t for t in time_parts if t), ", ".join(dedup_rooms)
+
+
+def parse_timetable_courses(data: Any) -> Optional[List[Dict[str, Any]]]:
+    """
+    Parse DS_LIST timetable rows from an SSV envelope.
+    Excludes cancelled/deleted enrollments.
+    """
+    ssv, _, _ = _extract_ssv_envelope(data)
+    if not ssv or "ErrorCode:int=0" not in ssv:
+        return None
+
+    rows = parse_ssv_rows(ssv, "DS_LIST")
+    courses: List[Dict[str, Any]] = []
+    for row in rows:
+        status = row.get("delGbn", "신청").strip() or "신청"
+        if status in ("취소", "삭제", "C", "Y") or "취소" in status or "삭제" in status:
+            continue
+
+        course_name = row.get("scNm", "").strip()
+        if not course_name:
+            continue
+
+        prof_name = row.get("profNm", "").strip()
+        time_info_raw = row.get("timeInfo", "").strip()
+        formatted_time, formatted_room = _format_timetable_slots(time_info_raw)
+
+        courses.append(
+            {
+                "courseName": course_name,
+                "courseCode": row.get("haksuNo", "").strip(),
+                "credits": row.get("hp", "0").strip(),
+                "professor": prof_name,
+                "professorName": prof_name,
+                "time": formatted_time or time_info_raw,
+                "classroom": formatted_room,
+                "timeInfoRaw": time_info_raw,
+            }
+        )
+
+    return courses
+
+
+def _has_ssv_payload(data: Any) -> bool:
+    if isinstance(data, str):
+        stripped = data.strip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    return _has_ssv_payload(parsed)
+            except Exception:
+                pass
+        return True
+    if isinstance(data, dict):
+        return any(key in data for key in ("ssv", "rawSsv", "timetableSsv"))
+    return False
+
+
+def normalize_action_callback_data(domain: str, data: Any) -> Tuple[Any, Optional[str]]:
+    """
+    Tolerant Reader for action callback payloads.
+    - Passes through already-parsed structured JSON objects untouched.
+    - Parses raw Nexacro SSV strings or SSV envelopes for PORTAL and TIMETABLE.
+    - Returns (normalized_data, error_message_if_invalid).
+    """
+    if not _has_ssv_payload(data):
+        return data, None
+
+    if domain == "PORTAL":
+        parsed = parse_academic_basic_info(data)
+        if parsed is None:
+            return (
+                None,
+                "포털 ERP 세션이 만료되었거나 학적 데이터를 불러오지 못했습니다. 포털 연동을 다시 확인해 주세요.",
+            )
+        return parsed, None
+
+    if domain == "TIMETABLE":
+        courses = parse_timetable_courses(data)
+        if courses is None:
+            return (
+                None,
+                "포털 ERP 세션이 만료되었거나 시간표 데이터를 불러오지 못했습니다. 포털 연동을 다시 확인해 주세요.",
+            )
+        return {"courses": courses}, None
+
+    return data, None

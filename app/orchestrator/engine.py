@@ -13,6 +13,7 @@ from app.core.anonymizer import (
     sanitize_academic_record,
     build_anonymized_academic_summary,
 )
+from app.core.ssv_parser import normalize_action_callback_data
 from app.llm.client import llm_client
 from app.llm.schemas import ChatRequest, AgentStreamEvent, ChatActionCallbackRequest
 from app.orchestrator.prompts import (
@@ -1632,8 +1633,32 @@ class AgentOrchestrator:
             yield AgentStreamEvent(event_type="DONE")
             return
 
-        # 2. Action execution succeeded -> Synthesize Card & Grounding
-        data = callback.data or {}
+        # 2. Action execution succeeded -> Normalize SSV/JSON, Synthesize Card & Grounding
+        raw_data = callback.data or {}
+        data, parse_error = normalize_action_callback_data(domain, raw_data)
+        if parse_error:
+            logger.warning(f"[ACTION_RESUME_PARSE_FAILED] action_id={callback.action_id} domain={domain} error={parse_error}")
+            yield AgentStreamEvent(
+                event_type="STATUS",
+                status_id=f"tool_{domain.lower()}",
+                status_title=f"{domain_display_name} 조회 실패",
+                status_category=domain,
+                status_state="failed",
+            )
+            fail_card = CardSynthesizer.synthesize_for_domain(
+                domain=domain,
+                data={"status": "FETCH_FAILED", "message": parse_error},
+                query=callback.original_message or "",
+            )
+            if fail_card:
+                yield AgentStreamEvent(event_type="CARD", card=fail_card)
+            yield AgentStreamEvent(
+                event_type="TOKEN",
+                content=f"{parse_error}\n포털 계정 연동 상태를 확인한 뒤 다시 시도해 주세요.",
+            )
+            yield AgentStreamEvent(event_type="DONE")
+            return
+
         is_empty_data = False
         if domain == "TIMETABLE":
             raw_courses = data if isinstance(data, list) else (
@@ -1658,7 +1683,6 @@ class AgentOrchestrator:
             status_state="completed",
         )
 
-        data = callback.data or {}
         card = CardSynthesizer.synthesize_for_domain(
             domain=domain,
             data=data,
@@ -1689,25 +1713,18 @@ class AgentOrchestrator:
                 tool_summary_lines.append("- 이번 학기 등록된 수강신청 내역이 없습니다.")
 
         elif domain == "PORTAL":
-            tool_summary_lines.append("\n[학교 종합정보시스템(ERP) 학적 기본 데이터]:")
             if isinstance(data, dict):
-                advisor_name = data.get("advisorProfessorName") or data.get("advisor") or data.get("profNm")
-                std_nm = data.get("studentName") or data.get("name") or "학생"
-                std_no = data.get("studentId") or data.get("stdNo") or ""
-                dept = data.get("department") or data.get("dept") or ""
-                status = data.get("academicStatus") or data.get("status") or "재학"
-                credits = data.get("earnedCredits") or data.get("credits") or ""
-                gpa = data.get("gradeAverage") or data.get("gpa") or ""
-
-                if std_nm: tool_summary_lines.append(f"- 성명: {std_nm}")
-                if std_no: tool_summary_lines.append(f"- 학번: {std_no}")
-                if dept: tool_summary_lines.append(f"- 소속: {dept}")
-                if status: tool_summary_lines.append(f"- 학적상태: {status}")
-                if credits: tool_summary_lines.append(f"- 취득학점: {credits}학점")
-                if gpa: tool_summary_lines.append(f"- 평점평균: {gpa}")
-                if advisor_name: tool_summary_lines.append(f"- 지도교수: {advisor_name} 교수님")
+                clean_record = sanitize_academic_record(data)
+                advisor_name = (
+                    clean_record.get("advisor")
+                    or data.get("advisorProfessorName")
+                    or data.get("advisor")
+                    or data.get("profNm")
+                )
+                tool_summary_lines.append(build_anonymized_academic_summary(clean_record))
             else:
-                tool_summary_lines.append(f"- 데이터: {str(data)}")
+                tool_summary_lines.append("\n[학교 종합정보시스템(ERP) 학적 기본 데이터]:")
+                tool_summary_lines.append(f"- 데이터: {sanitize_text(str(data))}")
 
         elif domain == "LMS":
             tool_summary_lines.append("\n[이러닝(LMS) 과제 및 강의 데이터]:")
