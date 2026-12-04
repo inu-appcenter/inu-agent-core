@@ -624,7 +624,8 @@ class CardSynthesizer:
         if isinstance(contacts, dict):
             contacts = [contacts]
 
-        for c in contacts[:4]:
+        seen = set()
+        for c in contacts:
             if isinstance(c, dict):
                 # College office contact vs individual directory entry
                 dept_name = c.get("departmentName") or c.get("deptName")
@@ -633,6 +634,11 @@ class CardSynthesizer:
                 name = dept_name if is_office else (indiv_name or dept_name or "연락처")
 
                 phone = c.get("officePhoneNumber") or c.get("phoneNumber") or c.get("phone") or c.get("tel") or ""
+                dedup_key = (str(name).strip(), str(phone).strip())
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+
                 location = c.get("officeLocation") or c.get("office") or c.get("location") or ""
                 college = c.get("collegeName")
                 position = c.get("position")
@@ -647,7 +653,7 @@ class CardSynthesizer:
                 if c.get("email"):
                     sub_parts.append(f"✉️ {c.get('email')}")
 
-                sub = " | ".join(sub_parts) if sub_parts else "연락처 정보"
+                sub = " · ".join(sub_parts) if sub_parts else "연락처 정보"
                 link_target = f"tel:{phone}" if phone else c.get("homepageUrl")
 
                 items.append(
@@ -658,6 +664,8 @@ class CardSynthesizer:
                         link=link_target,
                     )
                 )
+                if len(items) >= 4:
+                    break
 
         if not items:
             return None
@@ -729,8 +737,13 @@ class CardSynthesizer:
     def _build_lost_property_card(cls, data: Optional[Any] = None) -> Optional[ListCard]:
         if not data:
             return None
-        lp_raw = data.get("rawData") if isinstance(data.get("rawData"), dict) else (data.get("uiComponent", {}).get("data") if isinstance(data.get("uiComponent"), dict) else data)
-        items_list = lp_raw.get("items") or data.get("items") or (data if isinstance(data, list) else [])
+        if isinstance(data, dict):
+            lp_raw = data.get("rawData") if isinstance(data.get("rawData"), dict) else (data.get("uiComponent", {}).get("data") if isinstance(data.get("uiComponent"), dict) else data)
+            items_list = lp_raw.get("items") or data.get("items") or []
+        elif isinstance(data, list):
+            items_list = data
+        else:
+            items_list = []
         if not items_list:
             return None
         items = []
@@ -739,7 +752,12 @@ class CardSynthesizer:
                 title = lp.get("title") or lp.get("name") or "습득물/분실물"
                 loc = lp.get("location") or lp.get("place") or ""
                 date = lp.get("date") or lp.get("createDate") or ""
-                sub = f"위치: {loc} | 날짜: {date}".strip(" |") if (loc or date) else "학내 분실물 안내"
+                sub_parts = []
+                if loc:
+                    sub_parts.append(f"위치: {loc}")
+                if date:
+                    sub_parts.append(f"날짜: {date}")
+                sub = " · ".join(sub_parts) if sub_parts else "학내 분실물 안내"
                 items.append(
                     ListItem(
                         title=str(title),
@@ -972,6 +990,14 @@ class CardSynthesizer:
         q = data_root.get("query") or data_root.get("q") or query or ""
         total_count = data_root.get("totalCount", 0)
         items: List[ListItem] = []
+        seen_search_items = set()
+
+        def _append_search_item(item: ListItem) -> None:
+            key = (item.title.strip(), (item.subtitle or "").strip())
+            if key in seen_search_items:
+                return
+            seen_search_items.add(key)
+            items.append(item)
 
         # 1. Directory (교직원 / 학과 연락처)
         dir_sec = data_root.get("directory")
@@ -982,7 +1008,7 @@ class CardSynthesizer:
                 phone = d.get("phoneNumber") or ""
                 pos = d.get("position") or d.get("duties") or ""
                 sub = f"📞 {phone}  {pos}".strip() if phone else pos
-                items.append(
+                _append_search_item(
                     ListItem(
                         title=f"{name} ({aff})" if aff else name,
                         subtitle=sub or None,
@@ -1000,10 +1026,10 @@ class CardSynthesizer:
                 notice_id = n.get("id")
                 # INTIP 내부 상세 페이지 경로 (/home/notice/{id}) 우선 연결하여 외부 브라우저 이탈 방지
                 notice_url = f"/home/notice/{notice_id}" if notice_id else (n.get("url") or "")
-                items.append(
+                _append_search_item(
                     ListItem(
                         title=str(title),
-                        subtitle=f"{writer} | {date_val}" if date_val else writer,
+                        subtitle=f"{writer} · {date_val}" if date_val else writer,
                         tag="학교공지",
                         link=notice_url,
                     )
@@ -1017,10 +1043,10 @@ class CardSynthesizer:
                 dept = dn.get("department") or "학과"
                 date_val = dn.get("createDate") or ""
                 url = dn.get("url")
-                items.append(
+                _append_search_item(
                     ListItem(
                         title=str(title),
-                        subtitle=f"{dept} | {date_val}" if date_val else dept,
+                        subtitle=f"{dept} · {date_val}" if date_val else dept,
                         tag="학과공지",
                         link=url,
                     )
@@ -1034,7 +1060,7 @@ class CardSynthesizer:
                 start = s.get("startDate") or ""
                 end = s.get("endDate") or ""
                 date_str = f"{start} ~ {end}" if start and end else (start or end)
-                items.append(
+                _append_search_item(
                     ListItem(
                         title=str(content),
                         subtitle=f"📅 {date_str}" if date_str else None,
@@ -1051,8 +1077,8 @@ class CardSynthesizer:
                 prof = c.get("professor") or ""
                 room = c.get("timeRoom") or ""
                 credit = c.get("credit")
-                sub = f"{prof} 교수 | {room} ({credit}학점)" if prof else room
-                items.append(
+                sub = f"{prof} 교수 · {room} ({credit}학점)" if prof else room
+                _append_search_item(
                     ListItem(
                         title=str(c_name),
                         subtitle=sub.strip() if sub else None,
@@ -1067,10 +1093,11 @@ class CardSynthesizer:
                 name = cl.get("name") or "동아리"
                 cat = cl.get("category") or ""
                 room = cl.get("room") or ""
-                items.append(
+                club_sub = " · ".join(p for p in (cat, room) if p) or None
+                _append_search_item(
                     ListItem(
                         title=str(name),
-                        subtitle=f"{cat} | {room}".strip(" |") or None,
+                        subtitle=club_sub,
                         tag="동아리",
                     )
                 )
@@ -1083,7 +1110,7 @@ class CardSynthesizer:
                 board = p.get("board") or "커뮤니티"
                 likes = p.get("likeCount", 0)
                 comments = p.get("commentCount", 0)
-                items.append(
+                _append_search_item(
                     ListItem(
                         title=str(title),
                         subtitle=f"👍 {likes}  💬 {comments}",

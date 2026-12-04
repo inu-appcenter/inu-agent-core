@@ -47,6 +47,7 @@ def resolve_tool_display_name(category: str, name: str) -> str:
         "TIMETABLE": "학사 강의 시간표 정보",
         "DIRECTORY": "교내 부서/학과 연락처",
         "WEATHER": "캠퍼스 날씨 정보",
+        "COURSE": "개설 교과목 및 강의계획서",
         "INU_AI_KNOWLEDGE": "인천대학교 학칙·규정 지식베이스",
         "REMINDER": "맞춤 푸시 알림 예약 및 관리",
         "DAILY_BRIEF": "데일리 브리프 아침 일정 설정",
@@ -69,7 +70,9 @@ def resolve_tool_display_name(category: str, name: str) -> str:
         return "학사 강의 시간표 정보"
     elif "cafeteria" in name_lower or "menu" in name_lower:
         return "학생식당 메뉴 정보"
-    elif "bus" in name_lower:
+    elif "syllabus" in name_lower or "course" in name_lower:
+        return "개설 교과목 및 강의계획서"
+    elif "bus" in name_lower and "syllabus" not in name_lower:
         return "인천시 실시간 시내버스 도착 정보"
     elif "notice" in name_lower:
         return "학교 공식 공지사항"
@@ -140,6 +143,10 @@ class AgentOrchestrator:
             ("리마인더", "알림 등록", "매일 아침", "reminder"): ["action_manage_reminder"],
             ("맞춤 알림", "내 설정", "데일리 브리프 설정", "settings"): ["action_my_settings"],
             ("성적", "평점", "gpa", "취득학점", "성적표"): ["action_portal_get_grade_report"],
+            ("이번 학기 성적", "이번학기 성적", "학기 성적", "학기별 성적"): ["action_portal_get_semester_grades"],
+            ("시간표", "수강신청", "수업시간표", "내 시간표"): ["action_portal_get_student_timetable"],
+            ("기숙사", "생활관", "사생", "배정 호실", "유니돔"): ["action_portal_get_dormitory_student_info"],
+            ("내 좌석", "좌석 예약", "좌석 상태", "내 열람실", "배정된 좌석", "좌석 확인", "좌석 연장"): ["action_lib_get_my_seat"],
         }
         for keywords, tool_aliases in intent_tool_map.items():
             if any(kw in q_lower for kw in keywords):
@@ -1088,34 +1095,57 @@ class AgentOrchestrator:
                             emitted_cards.add(tool.category)
             else:
                 has_dispatched_action = False
-                action_category = "TIMETABLE" if is_timetable_tool else tool.category
+                q_lower = request.message.lower()
+                is_explicit_portal_timetable = (
+                    not is_app
+                    and (
+                        (isinstance(tool, ClientActionTool) and "student_timetable" in tool.name.lower())
+                        or (tool.category == "PORTAL" and any(k in q_lower for k in ["시간표", "수강신청", "수업시간표"]))
+                    )
+                )
+                action_category = "PORTAL" if is_explicit_portal_timetable else ("TIMETABLE" if is_timetable_tool else tool.category)
 
                 # Case A-1: Local Action Runner Environment (Mobile App WebView or PC Chrome Extension) -> Dispatch On-Demand P2P Scraping Action
-                if has_action_runner and not is_timetable_tool:
+                if has_action_runner and (not is_timetable_tool or is_explicit_portal_timetable):
                     if action_category not in emitted_actions:
                         try:
                             action_tool_to_exec = tool
-                            if not isinstance(tool, ClientActionTool):
-                                t_lower = tool.name.lower()
+                            t_lower = tool.name.lower()
+                            if tool.category == "PORTAL" and (not isinstance(tool, ClientActionTool) or t_lower == "action_portal_get_academic_record"):
                                 fallback_alias = None
-                                if tool.category == "PORTAL":
-                                    if "grade" in t_lower:
-                                        fallback_alias = "action_portal_get_grade_report"
-                                    elif "dorm" in t_lower:
-                                        fallback_alias = "action_portal_get_dormitory_student_info"
-                                    elif "tuition" in t_lower:
-                                        fallback_alias = "action_portal_get_tuition"
-                                    elif "scholarship" in t_lower:
-                                        fallback_alias = "action_portal_get_scholarship"
-                                    else:
-                                        fallback_alias = "action_portal_get_academic_record"
-                                elif tool.category == "LMS":
-                                    fallback_alias = "action_lms_get_upcoming_assignments"
-                                if fallback_alias:
+                                if "timetable" in t_lower or any(k in q_lower for k in ["시간표", "수강신청", "수업시간표"]):
+                                    fallback_alias = "action_portal_get_student_timetable"
+                                elif "semester_grade" in t_lower or any(k in q_lower for k in ["이번 학기 성적", "이번학기 성적", "학기 성적", "학기별 성적"]):
+                                    fallback_alias = "action_portal_get_semester_grades"
+                                elif "grade" in t_lower or any(k in q_lower for k in ["성적", "성적표", "평점", "gpa", "취득학점"]):
+                                    fallback_alias = "action_portal_get_grade_report"
+                                elif "scholarship" in t_lower or any(k in q_lower for k in ["장학금", "장학"]):
+                                    fallback_alias = "action_portal_get_scholarship"
+                                elif "tuition" in t_lower or any(k in q_lower for k in ["등록금", "고지서", "납부"]):
+                                    fallback_alias = "action_portal_get_tuition"
+                                elif "dorm" in t_lower or any(k in q_lower for k in ["기숙사", "생활관", "사생", "배정 호실"]):
+                                    fallback_alias = "action_portal_get_dormitory_student_info"
+                                elif not isinstance(tool, ClientActionTool):
+                                    fallback_alias = "action_portal_get_academic_record"
+                                if fallback_alias and fallback_alias != t_lower:
                                     mapped = tool_registry.get_tool(fallback_alias)
                                     if mapped:
                                         action_tool_to_exec = mapped
                                         logger.info(f"[ACTION_FALLBACK_MAP] {tool.name} -> {mapped.name}")
+                            elif not isinstance(tool, ClientActionTool) and tool.category == "LMS":
+                                fallback_alias = (
+                                    "action_lms_get_courses"
+                                    if any(k in q_lower for k in ["수강 중", "수강중", "과목 목록", "강좌 목록", "듣는 강의", "수강 과목"])
+                                    else "action_lms_get_upcoming_assignments"
+                                )
+                                mapped = tool_registry.get_tool(fallback_alias)
+                                if mapped:
+                                    action_tool_to_exec = mapped
+                                    logger.info(f"[ACTION_FALLBACK_MAP] {tool.name} -> {mapped.name}")
+
+                            if not is_app and isinstance(action_tool_to_exec, ClientActionTool) and "student_timetable" in action_tool_to_exec.name.lower():
+                                action_category = "PORTAL"
+                                is_explicit_portal_timetable = True
 
                             action_instruction = await action_tool_to_exec.execute({}, exec_context)
                             if hasattr(action_instruction, "action_id"):
@@ -1133,7 +1163,7 @@ class AgentOrchestrator:
                             logger.warning(f"Failed to generate client action for {tool.name}: {ex}")
 
                     if has_dispatched_action:
-                        if is_timetable_tool:
+                        if is_timetable_tool and not is_explicit_portal_timetable:
                             summary_out = (
                                 f"\n[TIMETABLE_STATUS]: 학생의 모바일 단말기(앱)에 최신 학교 시스템 조회 지침(Action: {tool.name})을 성공적으로 전달했습니다. "
                                 "현재 세션에 사전 동기화된 이번 학기 수강신청/시간표 데이터가 없습니다. "
@@ -1320,6 +1350,47 @@ class AgentOrchestrator:
 
         # Case B: Server OpenAPI / Direct Tools / MCP Tools
         elif tool.category != "INU_AI_KNOWLEDGE":
+            q_lower_b = request.message.lower()
+            client_ctx_b = request.client_context or {}
+            has_action_runner_b = bool(
+                client_ctx_b.get("hasActionRunner")
+                or client_ctx_b.get("hasExtension")
+                or client_ctx_b.get("isApp")
+            )
+            if (
+                has_action_runner_b
+                and tool.category == "LIBRARY"
+                and not isinstance(tool, ClientActionTool)
+                and any(
+                    k in q_lower_b
+                    for k in ["내 좌석", "내 도서관", "좌석 예약 상태", "좌석 상태", "배정된 좌석", "이용 중인 좌석", "좌석 연장"]
+                )
+            ):
+                my_seat_tool = tool_registry.get_tool("action_lib_get_my_seat")
+                if my_seat_tool and "LIBRARY" not in emitted_actions:
+                    try:
+                        seat_instruction = await my_seat_tool.execute({}, exec_context)
+                        if hasattr(seat_instruction, "action_id"):
+                            if getattr(request, "session_id", None):
+                                seat_instruction.session_id = request.session_id
+                            yield (AgentStreamEvent(event_type="ACTION_REQUIRED", action=seat_instruction), "", None, None)
+                            emitted_actions.add("LIBRARY")
+                            yield (
+                                AgentStreamEvent(
+                                    event_type="STATUS",
+                                    status_id=tool_id,
+                                    status_title="학산도서관 내 좌석 정보 조회 중...",
+                                    status_category="LIBRARY",
+                                    status_state="running",
+                                ),
+                                "\n[LIBRARY_STATUS]: 단말기에서 학산도서관 내 좌석 배정 상태를 조회 중입니다.\n",
+                                None,
+                                None,
+                            )
+                            return
+                    except Exception as ex:
+                        logger.warning(f"Failed to remap library tool to LIB_GET_MY_SEAT: {ex}")
+
             yield (
                 AgentStreamEvent(
                     event_type="STATUS",
@@ -1411,6 +1482,15 @@ class AgentOrchestrator:
                 if isinstance(res, dict) and "error" in res:
                     err_msg = res.get("error", "알 수 없는 통신 오류")
                     is_val_err = res.get("is_validation_error") or ("올바르지 않습니다" in err_msg or "파라미터" in err_msg)
+                    is_auth_err = (
+                        tool.category in ("REMINDER", "DAILY_BRIEF", "KEYWORD", "SETTINGS")
+                        and (
+                            res.get("status_code") == 401
+                            or bool(res.get("auth_required"))
+                            or "401" in str(err_msg)
+                            or "unauthorized" in str(err_msg).lower()
+                        )
+                    )
                     if is_val_err:
                         status_state = "failed"
                         status_title = f"{tool_display_name} 입력값 오류"
@@ -1419,6 +1499,24 @@ class AgentOrchestrator:
                             f"서버 반환 메시지: {err_msg}\n"
                             f"💡 [자가 수정(Self-Correction) 지침]: 도구 파라미터가 유효하지 않아 호출에 실패했습니다. "
                             f"위 오류 메시지와 도구 스키마(inputSchema)의 허용 값/형식을 확인하고, 올바른 값으로 즉시 수정하여 도구를 다시 호출하세요.\n"
+                        )
+                    elif is_auth_err:
+                        status_state = "completed"
+                        status_title = f"{tool_display_name} 로그인 필요"
+                        if tool.category not in emitted_cards:
+                            auth_card = CardSynthesizer.synthesize_for_domain(
+                                domain=tool.category,
+                                tool_name=tool.name,
+                                data={"status_code": 401},
+                                query=request.message,
+                            )
+                            if auth_card:
+                                yield (AgentStreamEvent(event_type="CARD", card=auth_card), "", None, None)
+                                emitted_cards.add(tool.category)
+                        summary_out = (
+                            f"\n[인증 필요 (401 Unauthorized)]: {tool_display_name} 기능은 로그인이 필요합니다.\n"
+                            "⚠️ 핵심 응답 지침: 현재 로그인되어 있지 않아 해당 개인화 기능을 사용할 수 없습니다. "
+                            "일시적 통신 지연이나 미지원 기능으로 오안내하지 말고, 로그인 후 이용할 수 있음을 안내하세요.\n"
                         )
                     elif is_timetable_tool or tool.category == "TIMETABLE":
                         # TIMETABLE failure or 401 is NOT a fatal system crash! It simply means no registered timetable or auth needed in current session.

@@ -286,6 +286,12 @@ def get_system_prompt_for_client(client: str, tool_summary: str = "") -> str:
 - 인천대학교 생활관(유니돔) 학생과 소통 중입니다.
 - 기숙사 식단, 외박 신청, 상벌점 안내, 세탁실 이용 등을 친절하게 안내하세요.
 """
+    elif client.upper() == "WEB":
+        base_prompt += """
+[현재 접속 채널: WEB (챗불이 웹 에이전트)]
+- 독립 웹 브라우저 환경에서 학생과 소통 중입니다.
+- 공지사항 및 학사일정 마크다운 링크는 `/home/...` 상대 경로 대신 반드시 `https://intip.inuappcenter.kr/home/...` 전체 URL로 작성하세요.
+"""
     else:
         base_prompt += """
 [현재 접속 채널: INTIP]

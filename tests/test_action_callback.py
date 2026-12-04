@@ -425,3 +425,199 @@ def test_cafeteria_card_formats_clean_subtitle_without_raw_pipes():
     assert "1141kcal" not in subtitle
     assert "1코너(백반): 곤드레표고밥, 미역국" in subtitle
     assert "2코너(일품): 돈까스" in subtitle
+
+
+def test_resolve_tool_display_name_syllabus_not_bus():
+    """
+    Verify that 'syllabus' does not accidentally match the 'bus' display name branch.
+    """
+    from app.orchestrator.engine import resolve_tool_display_name
+
+    course_label = resolve_tool_display_name("COURSE", "api_getSyllabus")
+    unknown_label = resolve_tool_display_name("UNKNOWN", "api_getSyllabus")
+    bus_label = resolve_tool_display_name("UNKNOWN", "api_getBusArrivals")
+
+    assert "버스" not in course_label
+    assert "버스" not in unknown_label
+    assert "강의계획서" in unknown_label
+    assert "버스" in bus_label
+
+
+@pytest.mark.asyncio
+async def test_portal_routing_maps_all_six_intents():
+    """
+    Verify that when hasActionRunner=True and LLM picks generic academic/portal tool,
+    all 6 personalized portal intents route to their dedicated PORTAL_GET_* actions.
+    """
+    from app.tools.base import BaseTool
+    from app.tools.registry import tool_registry
+
+    class DummyAcademicTool(BaseTool):
+        name = "api_academic"
+        description = "원격 학적 조회"
+        category = "PORTAL"
+
+        def get_schema(self):
+            return {
+                "type": "function",
+                "function": {
+                    "name": self.name,
+                    "description": self.description,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+
+        async def execute(self, arguments, context=None):
+            return {"uiComponent": {"type": "PORTAL_AUTH_REQUIRED"}}
+
+    had_existing = tool_registry.get_tool("api_academic")
+    tool_registry.register(DummyAcademicTool())
+
+    cases = [
+        ("내 시간표 알려줘", "portal_get_student_timetable"),
+        ("전체 성적표 알려줘", "portal_get_grade_report"),
+        ("이번 학기 성적 확인해줘", "portal_get_semester_grades"),
+        ("장학금 수혜 내역 조회해줘", "portal_get_scholarship"),
+        ("등록금 납부 내역 확인해줘", "portal_get_tuition"),
+        ("기숙사 사생 정보 알려줘", "portal_get_dormitory_student_info"),
+    ]
+
+    try:
+        for query_text, expected_action_substr in cases:
+            mock_tool_call = {
+                "id": "call_api_academic_routing",
+                "type": "function",
+                "function": {"name": "api_academic", "arguments": {}},
+            }
+
+            with patch("app.orchestrator.engine.llm_client.stream_chat_with_tools") as mock_tool_stream, \
+                 patch("app.orchestrator.engine.llm_client.stream_chat") as mock_chat_stream:
+
+                async def tool_gen(*args, **kwargs):
+                    yield ("done", {"thought": "포털 조회", "content": "", "tool_calls": [mock_tool_call]})
+
+                async def second_tool_gen(*args, **kwargs):
+                    yield ("done", {"thought": "", "content": "", "tool_calls": []})
+
+                mock_tool_stream.side_effect = [tool_gen(), second_tool_gen()]
+
+                async def chat_gen(*args, **kwargs):
+                    yield "조회 중입니다."
+
+                mock_chat_stream.side_effect = chat_gen
+
+                response = client.post(
+                    "/api/v1/chat/stream",
+                    json={
+                        "message": query_text,
+                        "client": "WEB",
+                        "clientContext": {
+                            "isApp": False,
+                            "hasActionRunner": True,
+                            "hasExtension": True,
+                        },
+                    },
+                )
+                assert response.status_code == 200
+                assert "ACTION_REQUIRED" in response.text
+                assert expected_action_substr in response.text.lower(), (
+                    f"Expected '{expected_action_substr}' for '{query_text}', got: {response.text}"
+                )
+    finally:
+        if had_existing:
+            tool_registry.register(had_existing)
+        else:
+            tool_registry._tools.pop("api_academic", None)
+
+
+def test_directory_and_lost_property_cards_dedup_and_no_pipes():
+    """
+    Verify directory card deduplicates identical entries and both directory
+    and lost property cards use ' · ' instead of raw '|' delimiters.
+    """
+    from app.orchestrator.card_synthesizer import CardSynthesizer
+
+    dir_card = CardSynthesizer._build_directory_card(
+        [
+            {"name": "박문주", "phoneNumber": "032-835-8400", "officeLocation": "7호관 410호"},
+            {"name": "박문주", "phoneNumber": "032-835-8400", "officeLocation": "7호관 410호"},
+        ]
+    )
+    assert dir_card is not None
+    assert len(dir_card.items) == 1
+    assert "|" not in dir_card.items[0].subtitle
+
+    lost_card = CardSynthesizer._build_lost_property_card(
+        [{"title": "검정 지갑", "location": "학산도서관 1층", "date": "2026-12-04"}]
+    )
+    assert lost_card is not None
+    assert "|" not in lost_card.items[0].subtitle
+
+
+@pytest.mark.asyncio
+async def test_401_tool_error_emits_auth_required_not_server_delay():
+    """
+    Verify that Case B tool returning 401 error emits AUTH_REQUIRED card
+    and informs user that login is required instead of reporting server delay.
+    """
+    from app.tools.base import BaseTool
+    from app.tools.registry import tool_registry
+
+    class Dummy401ReminderTool(BaseTool):
+        name = "api_getReminders_test"
+        description = "리마인더 조회"
+        category = "REMINDER"
+
+        def get_schema(self):
+            return {
+                "type": "function",
+                "function": {
+                    "name": self.name,
+                    "description": self.description,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+
+        async def execute(self, arguments, context=None):
+            return {"error": "API request failed with status 401", "status_code": 401}
+
+    tool_registry.register(Dummy401ReminderTool())
+    captured_messages = []
+
+    try:
+        mock_tool_call = {
+            "id": "call_401_reminder",
+            "type": "function",
+            "function": {"name": "api_getReminders_test", "arguments": {}},
+        }
+
+        with patch("app.orchestrator.engine.llm_client.stream_chat_with_tools") as mock_tool_stream, \
+             patch("app.orchestrator.engine.llm_client.stream_chat") as mock_chat_stream:
+
+            async def tool_gen(*args, **kwargs):
+                yield ("done", {"thought": "리마인더 조회", "content": "", "tool_calls": [mock_tool_call]})
+
+            async def second_tool_gen(*args, **kwargs):
+                yield ("done", {"thought": "", "content": "", "tool_calls": []})
+
+            mock_tool_stream.side_effect = [tool_gen(), second_tool_gen()]
+
+            async def chat_gen(messages, *args, **kwargs):
+                captured_messages.extend(messages)
+                yield "로그인이 필요한 기능입니다."
+
+            mock_chat_stream.side_effect = chat_gen
+
+            response = client.post(
+                "/api/v1/chat/stream",
+                json={"message": "내 리마인더 알려줘", "client": "WEB"},
+            )
+            assert response.status_code == 200
+            assert "AUTH_REQUIRED" in response.text
+            assert "로그인 필요" in response.text
+
+        prompt_text = str(captured_messages)
+        assert "인증 필요 (401 Unauthorized)" in prompt_text
+        assert "일시적인 교내 서버 응답 지연" not in prompt_text
+    finally:
+        tool_registry._tools.pop("api_getReminders_test", None)
