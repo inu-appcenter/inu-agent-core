@@ -3,6 +3,7 @@ Card Synthesizer Module
 Synthesizes rich Universal SDUI Cards (ListCard, MetricCard, StatusCard, ActionCard)
 based on executed tool data or domain intents.
 """
+import re
 from typing import Optional, Dict, Any, List
 from datetime import datetime, timezone, timedelta
 from app.llm.schemas import (
@@ -216,6 +217,56 @@ class CardSynthesizer:
         )
 
     @classmethod
+    def _format_cafeteria_subtitle(cls, raw_text: str) -> str:
+        """
+        Format raw cafeteria menu lines into a clean, readable summary without raw pipe ('|') delimiters.
+        Groups bracketed corner headers like '[1코너(백반)]' into '1코너(백반): 메뉴1, 메뉴2'.
+        """
+        if not raw_text:
+            return ""
+
+        lines = [line.strip() for line in str(raw_text).splitlines()]
+        corners: List[tuple] = []
+        current_corner: Optional[str] = None
+        current_items: List[str] = []
+        plain_items: List[str] = []
+        has_corners = False
+
+        for line in lines:
+            if not line or line.startswith("*"):
+                continue
+            if re.match(r"^\d[\d,]*\s*(kcal|원)$", line, re.IGNORECASE):
+                continue
+
+            corner_match = re.match(r"^\[([^\]]+)\]$", line)
+            if corner_match:
+                has_corners = True
+                if current_corner is not None:
+                    corners.append((current_corner, current_items))
+                current_corner = corner_match.group(1).strip()
+                current_items = []
+                continue
+
+            if has_corners and current_corner is not None:
+                current_items.append(line)
+            else:
+                plain_items.append(line)
+
+        if has_corners and current_corner is not None:
+            corners.append((current_corner, current_items))
+
+        if corners:
+            parts: List[str] = []
+            for corner_name, c_items in corners[:3]:
+                if c_items:
+                    parts.append(f"{corner_name}: {', '.join(c_items[:2])}")
+                else:
+                    parts.append(corner_name)
+            return " · ".join(parts)
+
+        return ", ".join(plain_items[:4])
+
+    @classmethod
     def _build_cafeteria_card(cls, data: Optional[Any] = None) -> Optional[ListCard]:
         if not data:
             return None
@@ -236,16 +287,16 @@ class CardSynthesizer:
                 clean = str(menu_text).strip()
                 if clean and clean != "-" and clean != "운영없음" and clean != "식단 없음":
                     label = meal_names[idx] if idx < len(meal_names) else f"식단 {idx+1}"
-                    menu_lines = [l.strip() for l in clean.split("\n") if l.strip() and not l.strip().startswith("*")]
-                    preview = " | ".join(menu_lines[:4])
-                    items.append(
-                        ListItem(
-                            title=f"{label} 식단",
-                            subtitle=preview,
-                            tag=label,
-                            link="/home/menu",
+                    preview = cls._format_cafeteria_subtitle(clean)
+                    if preview:
+                        items.append(
+                            ListItem(
+                                title=f"{label} 식단",
+                                subtitle=preview,
+                                tag=label,
+                                link="/home/menu",
+                            )
                         )
-                    )
         # Case B: List of dicts
         elif isinstance(raw_list, list):
             for m in raw_list[:5]:
@@ -255,26 +306,30 @@ class CardSynthesizer:
                         for m_lbl, m_field in [("조식", "breakfast"), ("중식", "lunch"), ("석식", "dinner")]:
                             m_val = str(m.get(m_field) or "").strip()
                             if m_val and m_val != "-":
-                                items.append(
-                                    ListItem(
-                                        title=f"{caf} {m_lbl}",
-                                        subtitle=m_val.replace("\n", " | "),
-                                        tag=m_lbl,
-                                        link="/home/menu",
+                                preview = cls._format_cafeteria_subtitle(m_val)
+                                if preview:
+                                    items.append(
+                                        ListItem(
+                                            title=f"{caf} {m_lbl}",
+                                            subtitle=preview,
+                                            tag=m_lbl,
+                                            link="/home/menu",
+                                        )
                                     )
-                                )
                     else:
                         corner = m.get("name") or m.get("cornerName") or m.get("restaurant") or "식당"
                         menu_text = m.get("menu") or m.get("menuName") or ""
                         if menu_text and menu_text != "-":
-                            items.append(
-                                ListItem(
-                                    title=str(corner),
-                                    subtitle=str(menu_text).replace("\n", " | "),
-                                    tag=m.get("mealLabel", "식단"),
-                                    link="/home/menu",
+                            preview = cls._format_cafeteria_subtitle(str(menu_text))
+                            if preview:
+                                items.append(
+                                    ListItem(
+                                        title=str(corner),
+                                        subtitle=preview,
+                                        tag=m.get("mealLabel", "식단"),
+                                        link="/home/menu",
+                                    )
                                 )
-                            )
 
         if not items:
             return None
@@ -442,11 +497,17 @@ class CardSynthesizer:
             or []
         )
 
-        for s in schedules[:4]:
+        seen = set()
+        for s in schedules:
             if isinstance(s, dict):
                 title = s.get("title") or s.get("content") or "학사일정"
                 start = s.get("start") or s.get("startDate") or ""
                 end = s.get("end") or s.get("endDate") or ""
+                dedup_key = (str(title).strip(), str(start).strip(), str(end).strip())
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+
                 date_str = f"{start} ~ {end}" if end and end != start else str(start)
                 cal_link = f"/home/calendar?date={start}" if start else "/home/calendar"
                 items.append(
@@ -457,6 +518,8 @@ class CardSynthesizer:
                         link=cal_link,
                     )
                 )
+                if len(items) >= 4:
+                    break
 
         if not items:
             return None

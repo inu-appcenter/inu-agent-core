@@ -386,3 +386,42 @@ async def test_action_callback_timetable_raw_ssv_envelope():
         assert "7호관 304호" in text
         assert "취소된과목" not in text
         assert "DONE" in text
+
+
+def test_schedule_card_deduplicates_identical_entries():
+    """
+    Verify that _build_schedule_card removes duplicate schedule items
+    with identical title, startDate, and endDate.
+    """
+    from app.orchestrator.card_synthesizer import CardSynthesizer
+
+    schedules = [
+        {"title": "2학기 기말시험", "startDate": "2026-12-08", "endDate": "2026-12-14"},
+        {"title": "2학기 기말시험", "startDate": "2026-12-08", "endDate": "2026-12-14"},
+        {"title": "2학기 보강주간", "startDate": "2026-12-15", "endDate": "2026-12-21"},
+        {"title": "2학기 보강주간", "startDate": "2026-12-15", "endDate": "2026-12-21"},
+    ]
+    card = CardSynthesizer._build_schedule_card(schedules)
+    assert card is not None
+    assert len(card.items) == 2
+    assert [item.title for item in card.items] == ["2학기 기말시험", "2학기 보강주간"]
+
+
+def test_cafeteria_card_formats_clean_subtitle_without_raw_pipes():
+    """
+    Verify that _build_cafeteria_card formats corner menus cleanly without raw '|' delimiters
+    and omits standalone kcal/price lines.
+    """
+    from app.orchestrator.card_synthesizer import CardSynthesizer
+
+    raw_menu = "[1코너(백반)]\n곤드레표고밥\n미역국\n1141kcal\n\n[2코너(일품)]\n돈까스\n"
+    card = CardSynthesizer._build_cafeteria_card(
+        [{"cafeteria": "학생식당", "lunch": raw_menu}]
+    )
+    assert card is not None
+    assert len(card.items) == 1
+    subtitle = card.items[0].subtitle
+    assert "|" not in subtitle
+    assert "1141kcal" not in subtitle
+    assert "1코너(백반): 곤드레표고밥, 미역국" in subtitle
+    assert "2코너(일품): 돈까스" in subtitle
