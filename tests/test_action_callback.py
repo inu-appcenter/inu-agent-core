@@ -174,6 +174,7 @@ async def test_chat_stream_dispatches_action_required_for_extension_runner():
         assert "ACTION_REQUIRED" in response.text
         assert "p2p_action_waiting" in response.text
         assert "portal_get_academic_record" in response.text.lower()
+        assert "PORTAL_AUTH_REQUIRED" not in response.text
 
 
 @pytest.mark.asyncio
@@ -248,6 +249,7 @@ async def test_chat_stream_maps_server_direct_portal_tool_to_client_action():
             assert "ACTION_REQUIRED" in response.text
             assert "p2p_action_waiting" in response.text
             assert "portal_get_academic_record" in response.text.lower()
+            assert "PORTAL_AUTH_REQUIRED" not in response.text
     finally:
         if had_existing:
             tool_registry.register(had_existing)

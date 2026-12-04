@@ -708,6 +708,11 @@ class AgentOrchestrator:
                 logger.info("Multi-hop contact lookup successfully found results in Directory. Proceeding directly to synthesis.")
                 break
 
+            # On-demand P2P Action이 발송되었으면 추가 ReAct hop을 돌지 않고 즉시 클라이언트 콜백 대기로 전환
+            if has_action_runner and any(c != "TIMETABLE" for c in emitted_actions):
+                logger.info(f"P2P action(s) {list(emitted_actions)} dispatched. Breaking ReAct loop to await client callback.")
+                break
+
         # 4. Response Streaming Strategy
         # Case 1: Pure Academic Regulation / Graduation query -> INUChat Direct Pass-through
         other_campus_domains = {
