@@ -149,6 +149,11 @@ class AgentOrchestrator:
 
         client_ctx = request.client_context or {}
         is_app = bool(client_ctx.get("isApp", False))
+        has_action_runner = bool(
+            client_ctx.get("hasActionRunner")
+            or client_ctx.get("hasExtension")
+            or is_app
+        )
         raw_token = (
             client_ctx.get("auth")
             or client_ctx.get("authorization")
@@ -950,6 +955,11 @@ class AgentOrchestrator:
 
             client_ctx = request.client_context or {}
             is_app = bool(client_ctx.get("isApp", False))
+            has_action_runner = bool(
+                client_ctx.get("hasActionRunner")
+                or client_ctx.get("hasExtension")
+                or is_app
+            )
             portal_meta = client_ctx.get("portal") if isinstance(client_ctx.get("portal"), dict) else {}
             is_portal_linked = portal_meta.get("linked") is True
 
@@ -1073,8 +1083,8 @@ class AgentOrchestrator:
                 has_dispatched_action = False
                 action_category = "TIMETABLE" if is_timetable_tool else tool.category
 
-                # Case A-1: Mobile App Environment (ReactNativeWebView) -> Dispatch On-Demand P2P Scraping Action (Academic only)
-                if is_app and not is_timetable_tool:
+                # Case A-1: Local Action Runner Environment (Mobile App WebView or PC Chrome Extension) -> Dispatch On-Demand P2P Scraping Action
+                if has_action_runner and not is_timetable_tool:
                     if action_category not in emitted_actions:
                         try:
                             action_instruction = await tool.execute({}, exec_context)

@@ -125,3 +125,51 @@ async def test_action_callback_failure_handling():
     text = response.text
     assert "포털 로그인 세션이 만료되었습니다." in text
     assert "DONE" in text
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_dispatches_action_required_for_extension_runner():
+    """
+    Verify that PC Chrome Extension (hasActionRunner=True, isApp=False) triggers ACTION_REQUIRED
+    just like the mobile app environment.
+    """
+    mock_tool_call = {
+        "id": "call_portal_ext_1",
+        "type": "function",
+        "function": {
+            "name": "action_portal_get_academic_record",
+            "arguments": {},
+        },
+    }
+
+    with patch("app.orchestrator.engine.llm_client.stream_chat_with_tools") as mock_tool_stream, \
+         patch("app.orchestrator.engine.llm_client.stream_chat") as mock_chat_stream:
+
+        async def tool_gen(*args, **kwargs):
+            yield ("done", {"thought": "포털 학적 조회 실행", "content": "", "tool_calls": [mock_tool_call]})
+
+        async def second_tool_gen(*args, **kwargs):
+            yield ("done", {"thought": "", "content": "포털에서 조회 중입니다.", "tool_calls": []})
+
+        mock_tool_stream.side_effect = [tool_gen(), second_tool_gen()]
+
+        async def chat_gen(*args, **kwargs):
+            yield "기기에서 학적 정보를 조회하고 있습니다."
+
+        mock_chat_stream.side_effect = chat_gen
+
+        response = client.post(
+            "/api/v1/chat/stream",
+            json={
+                "message": "내 학적 정보 조회해줘",
+                "client": "INTIP",
+                "clientContext": {
+                    "isApp": False,
+                    "hasActionRunner": True,
+                    "hasExtension": True,
+                },
+            },
+        )
+        assert response.status_code == 200
+        assert "ACTION_REQUIRED" in response.text
+        assert "portal_get_academic_record" in response.text.lower()
