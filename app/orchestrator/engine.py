@@ -777,7 +777,7 @@ class AgentOrchestrator:
         # Case 2: On-Demand P2P Action Dispatched -> Complete first stream and await Client Callback (Native App only)
         # Note: TIMETABLE is excluded from pausing the stream so that fallback card + alternative guidance text is immediately synthesized!
         action_wait_cats = [c for c in emitted_actions if c != "TIMETABLE"]
-        if is_app and action_wait_cats:
+        if has_action_runner and action_wait_cats:
             first_action_cat = action_wait_cats[0]
             logger.info(
                 f"[WAITING_FOR_ACTION_CALLBACK] query='{request.message[:40]}' "
@@ -1262,13 +1262,13 @@ class AgentOrchestrator:
             if has_dispatched_action:
                 status_state = "running"
                 status_title = f"{tool_display_name} 조회 중..."
-            elif domain_data or (not is_app and is_timetable_tool):
+            elif domain_data or (not has_action_runner and is_timetable_tool):
                 status_state = "completed"
                 status_title = f"{tool_display_name} 확인 완료"
-            elif not is_app and is_portal_linked:
+            elif not has_action_runner and is_portal_linked:
                 status_state = "completed"
                 status_title = f"{tool_display_name} 확인 완료"
-            elif not is_app and not is_portal_linked:
+            elif not has_action_runner and not is_portal_linked:
                 status_state = "completed"
                 status_title = f"{tool_display_name} 연동 안내"
             else:

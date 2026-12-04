@@ -172,4 +172,5 @@ async def test_chat_stream_dispatches_action_required_for_extension_runner():
         )
         assert response.status_code == 200
         assert "ACTION_REQUIRED" in response.text
+        assert "p2p_action_waiting" in response.text
         assert "portal_get_academic_record" in response.text.lower()
