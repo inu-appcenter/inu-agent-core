@@ -174,3 +174,82 @@ async def test_chat_stream_dispatches_action_required_for_extension_runner():
         assert "ACTION_REQUIRED" in response.text
         assert "p2p_action_waiting" in response.text
         assert "portal_get_academic_record" in response.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_maps_server_direct_portal_tool_to_client_action():
+    """
+    Verify that when the LLM picks a SERVER_DIRECT portal tool (e.g. api_academic),
+    hasActionRunner=True automatically maps it to ClientActionTool and emits ACTION_REQUIRED.
+    """
+    from app.tools.base import BaseTool
+    from app.tools.registry import tool_registry
+
+    class DummyServerPortalTool(BaseTool):
+        name = "api_academic"
+        description = "원격 학적 조회"
+        category = "PORTAL"
+
+        def get_schema(self):
+            return {
+                "type": "function",
+                "function": {
+                    "name": self.name,
+                    "description": self.description,
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+
+        async def execute(self, arguments, context=None):
+            return {"uiComponent": {"type": "PORTAL_AUTH_REQUIRED"}}
+
+    had_existing = tool_registry.get_tool("api_academic")
+    tool_registry.register(DummyServerPortalTool())
+
+    try:
+        mock_tool_call = {
+            "id": "call_api_academic_1",
+            "type": "function",
+            "function": {
+                "name": "api_academic",
+                "arguments": {},
+            },
+        }
+
+        with patch("app.orchestrator.engine.llm_client.stream_chat_with_tools") as mock_tool_stream, \
+             patch("app.orchestrator.engine.llm_client.stream_chat") as mock_chat_stream:
+
+            async def tool_gen(*args, **kwargs):
+                yield ("done", {"thought": "학적 조회", "content": "", "tool_calls": [mock_tool_call]})
+
+            async def second_tool_gen(*args, **kwargs):
+                yield ("done", {"thought": "", "content": "", "tool_calls": []})
+
+            mock_tool_stream.side_effect = [tool_gen(), second_tool_gen()]
+
+            async def chat_gen(*args, **kwargs):
+                yield "조회 중입니다."
+
+            mock_chat_stream.side_effect = chat_gen
+
+            response = client.post(
+                "/api/v1/chat/stream",
+                json={
+                    "message": "내 학적 정보 알려줘",
+                    "client": "INTIP",
+                    "clientContext": {
+                        "isApp": False,
+                        "hasActionRunner": True,
+                        "hasExtension": True,
+                    },
+                },
+            )
+            assert response.status_code == 200
+            assert "ACTION_REQUIRED" in response.text
+            assert "p2p_action_waiting" in response.text
+            assert "portal_get_academic_record" in response.text.lower()
+    finally:
+        if had_existing:
+            tool_registry.register(had_existing)
+        else:
+            tool_registry._tools.pop("api_academic", None)

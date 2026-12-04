@@ -25,6 +25,7 @@ from app.orchestrator.retriever import tool_retriever
 from app.orchestrator.card_synthesizer import CardSynthesizer
 from app.orchestrator.router import AgentRouter
 from app.tools.base import BaseTool
+from app.tools.action_tool import ClientActionTool
 from app.tools.registry import tool_registry
 from app.tools.coercer import SchemaCoercer
 from app.orchestrator.drill_down import DrillDownEvaluator
@@ -1087,7 +1088,30 @@ class AgentOrchestrator:
                 if has_action_runner and not is_timetable_tool:
                     if action_category not in emitted_actions:
                         try:
-                            action_instruction = await tool.execute({}, exec_context)
+                            action_tool_to_exec = tool
+                            if not isinstance(tool, ClientActionTool):
+                                t_lower = tool.name.lower()
+                                fallback_alias = None
+                                if tool.category == "PORTAL":
+                                    if "grade" in t_lower:
+                                        fallback_alias = "action_portal_get_grade_report"
+                                    elif "dorm" in t_lower:
+                                        fallback_alias = "action_portal_get_dormitory_student_info"
+                                    elif "tuition" in t_lower:
+                                        fallback_alias = "action_portal_get_tuition"
+                                    elif "scholarship" in t_lower:
+                                        fallback_alias = "action_portal_get_scholarship"
+                                    else:
+                                        fallback_alias = "action_portal_get_academic_record"
+                                elif tool.category == "LMS":
+                                    fallback_alias = "action_lms_get_upcoming_assignments"
+                                if fallback_alias:
+                                    mapped = tool_registry.get_tool(fallback_alias)
+                                    if mapped:
+                                        action_tool_to_exec = mapped
+                                        logger.info(f"[ACTION_FALLBACK_MAP] {tool.name} -> {mapped.name}")
+
+                            action_instruction = await action_tool_to_exec.execute({}, exec_context)
                             if hasattr(action_instruction, "action_id"):
                                 if getattr(request, "session_id", None):
                                     action_instruction.session_id = request.session_id
