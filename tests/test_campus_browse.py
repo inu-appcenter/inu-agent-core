@@ -365,3 +365,25 @@ async def test_starinu_landing_page_chains_hop2_automatically():
     assert hop2_action is not None
     assert hop2_action["auth_domain"] == "STARINU"
     assert "icmpNsbjtPgm" in hop2_action["request"]["url"]
+
+
+@pytest.mark.asyncio
+async def test_format_browse_snapshot_preserves_text_with_many_links():
+    from app.orchestrator.engine import AgentOrchestrator
+
+    many_links = [
+        {"text": f"메뉴{i}", "url": f"https://starinu.inu.ac.kr/menu/redirect.do?url=/ptfol/menu/{i}/index.do"}
+        for i in range(70)
+    ]
+    raw_snapshot = {
+        "authRequired": False,
+        "title": "STARinU 학생역량관리시스템",
+        "url": "https://starinu.inu.ac.kr/index.do?paramStart=paramStart",
+        "links": many_links,
+        "text": "일반 비교과\nD-15 2027학년도 1학기 국제학생회(33기)\nD-25 2026년 안전지킴이 교육\n진로/취창업 비교과\nD-26 2026 실리콘밸리 테커 SW부트캠프",
+    }
+    formatted = AgentOrchestrator._format_browse_snapshot(raw_snapshot)
+    assert "2027학년도 1학기 국제학생회(33기)" in formatted
+    assert "2026년 안전지킴이 교육" in formatted
+    assert "2026 실리콘밸리 테커 SW부트캠프" in formatted
+    assert formatted.index("[페이지 본문]") < formatted.index("[주요 링크]")

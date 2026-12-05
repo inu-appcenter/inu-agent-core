@@ -2708,6 +2708,61 @@ class AgentOrchestrator:
             logger.error(f"[ACTION_RESUME_ERROR] Synthesis error: {e}", exc_info=True)
             yield AgentStreamEvent(event_type="ERROR", error=str(e))
 
+    @staticmethod
+    def _format_browse_snapshot(raw_snapshot: Any) -> str:
+        """
+        Format a BROWSER_SNAPSHOT payload so page body text always precedes links
+        and never gets truncated away when a page has many navigation links.
+        """
+        if isinstance(raw_snapshot, dict) and ("text" in raw_snapshot or "links" in raw_snapshot):
+            parts: List[str] = []
+            url = str(raw_snapshot.get("url") or "").strip()
+            title = str(raw_snapshot.get("title") or "").strip()
+            if url:
+                parts.append(f"URL: {url}")
+            if title:
+                parts.append(f"Title: {title}")
+
+            body_text = str(raw_snapshot.get("text") or "").strip()
+            if body_text:
+                lines = [ln.strip() for ln in body_text.splitlines() if ln.strip()]
+                cleaned_body = "\n".join(lines)[:4500]
+                parts.append(f"[페이지 본문]\n{cleaned_body}")
+
+            raw_links = raw_snapshot.get("links")
+            if isinstance(raw_links, list) and raw_links:
+                seen_urls = set()
+                link_lines: List[str] = []
+                for lk in raw_links:
+                    if not isinstance(lk, dict):
+                        continue
+                    lk_url = str(lk.get("url") or "").strip()
+                    lk_text = str(lk.get("text") or "").strip()
+                    if not lk_url or lk_url in seen_urls:
+                        continue
+                    seen_urls.add(lk_url)
+                    link_lines.append(f"- {lk_text or '(링크)'}: {lk_url}")
+                    if len(link_lines) >= 35:
+                        break
+                if link_lines:
+                    links_block = "\n".join(link_lines)[:2000]
+                    parts.append(f"[주요 링크]\n{links_block}")
+
+            formatted = "\n\n".join(parts)
+        elif isinstance(raw_snapshot, (dict, list)):
+            formatted = json.dumps(raw_snapshot, ensure_ascii=False)[:6500]
+        else:
+            formatted = str(raw_snapshot)[:6500]
+
+        sanitized = sanitize_text(formatted)
+        sanitized = re.sub(r"\b(?:19|20)\d{7}\b", "[학번 마스킹]", sanitized)
+        sanitized = re.sub(
+            r"([가-힣]{2,4})\s*(?:\([^)]{1,15}\))?\s*님(?=\s*(?:환영|안녕|로그아웃|마이페이지|\||$))",
+            "[사용자]님",
+            sanitized,
+        )
+        return sanitized[:6500]
+
     async def _resume_browse_action(
         self,
         callback: ChatActionCallbackRequest,
@@ -2772,17 +2827,7 @@ class AgentOrchestrator:
         )
 
         raw_snapshot = callback.data if callback.data is not None else {}
-        if isinstance(raw_snapshot, (dict, list)):
-            snapshot_str = json.dumps(raw_snapshot, ensure_ascii=False)
-        else:
-            snapshot_str = str(raw_snapshot)
-        sanitized_snapshot = sanitize_text(snapshot_str)
-        sanitized_snapshot = re.sub(r"\b(?:19|20)\d{7}\b", "[학번 마스킹]", sanitized_snapshot)
-        sanitized_snapshot = re.sub(
-            r"([가-힣]{2,4})\s*(?:\([^)]{1,15}\))?\s*님(?=\s*(?:환영|안녕|로그아웃|마이페이지|\||$))",
-            "[사용자]님",
-            sanitized_snapshot,
-        )[:4000]
+        sanitized_snapshot = self._format_browse_snapshot(raw_snapshot)
 
         saved_state: Optional[Dict[str, Any]] = None
         if callback.session_id:
