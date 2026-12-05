@@ -154,13 +154,13 @@ def get_tool_orchestration_prompt(client: str) -> str:
 
 8. **도메인별 최적 도구 직접 선택 가이드 (Direct Tool Selection Guide)**:
    - **개설 강의 / 수강편람 / 강의 목록 조회**: 특정 학과나 키워드의 개설 과목/수업 목록을 조회할 때는 `api_get_departments`나 전화번호부를 부르지 말고, 전용 개설 강의 조회 도구(`api_getCourseOfferings`)를 곧바로 직접 호출하십시오! (파라미터: `year`=연도정수, `term`='FIRST'/'SECOND'/'SUMMER'/'WINTER', `deptName`=학과명(예: '컴퓨터공학부'), `keyword`=과목명 또는 교수명. '컴공' 등 줄임말은 `deptName='컴퓨터공학부'`로 변환하고, 특정 교수님이 하시는 수업을 물어볼 때는 `keyword=교수명`(예: `keyword='홍윤식'`)으로 전달하여 개설 강좌를 검색하십시오.)
-   - **교과목 강의계획서 조회/다운로드**: 먼저 `api_getCourseOfferings`(keyword=과목명)를 호출하여 `courseOfferingId`를 확보하거나, 또는 `api_getSyllabus`를 직접 호출하십시오. 사용자가 강의계획서 **파일 다운로드 / PDF 저장**을 요청한 경우에는 `action_portal_download_syllabus`를 호출하십시오.
+   - **교과목 강의계획서 조회/다운로드**: 먼저 `api_getCourseOfferings`(keyword=과목명)를 호출하여 실제 `courseOfferingId`(`id` 필드)를 확보한 뒤 `api_getSyllabus`를 호출하십시오. `courseOfferingId`를 임의로 추측하거나 가짜 숫자를 넣지 마십시오. 사용자가 강의계획서 **파일 다운로드 / PDF 저장**을 요청한 경우에는 파라미터가 비어 있더라도 반드시 `action_portal_download_syllabus`를 호출하십시오.
    - **개인 학적 / 지도교수 / 시간표 / 성적 조회**: `action_portal_get_academic_record` (학적·전공·이수학기·지도교수), `action_portal_get_student_timetable` (포털 공식 수강신청 시간표), `action_portal_get_semester_grades` (이번 학기 성적), `action_portal_get_grade_report` (전체 성적표·누적 평점)
-   - **생활원(기숙사) 사생 정보 / 외박 신청**: `action_portal_get_dormitory_student_info` (배정 호실·상벌점·입퇴사일), `action_dorm_apply_sleepover` (기숙사 외박 신청)
-   - **도서관 내 좌석 조회 / 연장**: `action_lib_get_my_seat` (내 열람실 좌석 확인), `action_lib_renew_seat` (현재 이용 중인 좌석 시간 연장)
+   - **생활원(기숙사) 사생 정보 / 외박 신청**: `action_portal_get_dormitory_student_info` (배정 호실·상벌점·입퇴사일), `action_dorm_apply_sleepover` (기숙사 외박 신청). 날짜·사유가 생략되어 있더라도 반드시 `action_dorm_apply_sleepover`를 호출하십시오. 단말기 확인 카드를 통해 처리되므로 지원하지 않는다고 거절하지 마십시오.
+   - **도서관 내 좌석 조회 / 연장**: `action_lib_get_my_seat` (내 열람실 좌석 확인), `action_lib_renew_seat` (현재 이용 중인 좌석 시간 연장 — 좌석 연장 요청 시 반드시 호출)
    - **이러닝(LMS) 수강 과목 / 과제**: `action_lms_get_courses` (수강 중인 과목 목록), `action_lms_get_upcoming_assignments` (마감 임박 과제·퀴즈)
    - **교내 전화번호부 / 교수·부서 연락처**: `api_searchDirectory` (교수명, 학과명, 부서명 검색). 검색 결과가 없거나 실패할 경우, 포기하지 말고 전 도메인 고도화 통합 검색 도구(`api_unifiedSearch`)를 연속으로 호출하십시오.
-   - **학식 메뉴**: `api_getCafeteriaMenu` (식당명, 요일)
+   - **학식 메뉴**: `api_getCafeteriaMenu` (식당·밥·조식/중식/석식/식단 질문에만 사용. '신청 메뉴', '사이트 메뉴' 같은 웹페이지 메뉴 탐색에는 절대 호출 금지)
    - **실시간 버스 도착**: `api_getBusArrivals` (정류소)
    - **캠퍼스 실시간 날씨**: `api_getWeather`
    - **교내 동아리 목록 및 모집**: `api_getAllClubs` (동아리가 비어있으면 `api_unifiedSearch` 교차 조회)
