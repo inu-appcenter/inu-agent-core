@@ -122,6 +122,20 @@ class OpenApiTool(BaseTool):
                     headers_no_auth.pop("Authorization", None)
                     response = await _send(headers_no_auth)
 
+                # Fallback: if /api/course-offerings returns 400 on deptName, retry once via keyword
+                if (
+                    self.method == "GET"
+                    and self.path == "/api/course-offerings"
+                    and response.status_code == 400
+                    and query_params.get("deptName")
+                ):
+                    logger.info(f"OpenApiTool [{self.name}] got 400 on deptName={query_params.get('deptName')}, retrying via keyword...")
+                    retry_params = dict(query_params)
+                    bad_dept = retry_params.pop("deptName")
+                    if not retry_params.get("keyword"):
+                        retry_params["keyword"] = bad_dept
+                    response = await client.get(full_url, params=retry_params, headers=headers)
+
                 if response.status_code >= 400:
                     logger.warning(f"OpenApiTool [{self.name}] failed with status {response.status_code}: {response.text}")
                     return {
