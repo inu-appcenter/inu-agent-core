@@ -832,6 +832,8 @@ class CardSynthesizer:
         college = data.get("collegeName") or data.get("colgNm") or ""
         status = data.get("enrollmentStatus") or data.get("status") or data.get("academicStatus") or "재학"
         change = data.get("latestEnrollmentChange") or data.get("flSchregModGbn") or ""
+        if change and change in status:
+            change = ""
         semester = data.get("completedSemesterCount") or data.get("completedSemesterName") or (f"{data.get('grade')}학년" if data.get("grade") else "")
         credits = data.get("acquiredCredits") or data.get("totalCredits") or data.get("credits") or ""
         gpa = data.get("gradeAverage") or data.get("gpa") or data.get("mrksAvg") or ""

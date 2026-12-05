@@ -865,3 +865,88 @@ async def test_inuchat_pure_query_fast_paths_directly_to_stream_execute():
         assert "DONE" in response.text
         mock_exec.assert_not_called()
         mock_stream_exec.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_action_callback_graduation_query_chains_to_inuchat_with_anonymized_context():
+    """
+    Verify PORTAL academic callback for graduation requirement query chains directly
+    into INUChat stream_execute with anonymized academic context (Zero-PII).
+    """
+    from app.tools.registry import tool_registry
+
+    inuchat_tool = tool_registry.get_tool("inuai_knowledge_search")
+    assert inuchat_tool is not None
+
+    rs = "\x1e"
+    us = "\x1f"
+    academic_ssv = (
+        f"SSV:utf-8{rs}"
+        f"ErrorCode:int=0{rs}"
+        f"Dataset:DS_SREG101{rs}"
+        f"_RowType_{us}stuno:string(20){us}korNm:string(20){us}hgCd:string(10){us}schregStGbn:string(4){us}acqHp:string(10){us}mrksAvg:string(10){us}mrksCptnTmCnt:string(10){us}profNm:string(20){rs}"
+        f"N{us}202001518{us}홍길동{us}0000077{us}10{us}140{us}4.24{us}8{us}박문주{rs}"
+    )
+
+    captured_questions = []
+
+    async def fake_stream_execute(params, *args, **kwargs):
+        captured_questions.append(params.get("question", ""))
+        yield ("컴퓨터공학부 2020학번 졸업요건 안내입니다.", False, "컴퓨터공학부 2020학번 졸업요건 안내입니다.", [])
+        yield (
+            "",
+            True,
+            "컴퓨터공학부 2020학번 졸업요건 안내입니다.",
+            [{"title": "컴퓨터공학부 졸업요건", "url": "https://www.inu.ac.kr/grad"}],
+        )
+
+    callback_payload = {
+        "action_id": "act_portal_get_academic_record_grad",
+        "session_id": "session_grad_chain_1",
+        "success": True,
+        "original_message": "내 졸업요건 알려줘",
+        "client": "INTIP",
+        "data": {
+            "actionId": "PORTAL_GET_ACADEMIC_RECORD",
+            "ssv": academic_ssv,
+            "commonCodes": "",
+            "departments": {"0000077": "컴퓨터공학부"},
+        },
+    }
+
+    with patch.object(inuchat_tool, "stream_execute", side_effect=fake_stream_execute):
+        response = client.post("/api/v1/chat/action-callback", json=callback_payload)
+        assert response.status_code == 200
+        text = response.text
+        assert "ACADEMIC_INFO" in text
+        assert "컴퓨터공학부 2020학번 졸업요건 안내입니다." in text
+        assert "INU_AI_KNOWLEDGE" in text
+        assert "DONE" in text
+
+    assert len(captured_questions) == 1
+    q_sent = captured_questions[0]
+    assert "홍길동" not in q_sent
+    assert "202001518" not in q_sent
+    assert "2020학번" in q_sent
+    assert "컴퓨터공학부" in q_sent
+    assert "140학점" in q_sent
+
+
+def test_academic_card_deduplicates_status_and_change_label():
+    """
+    Verify _build_academic_card omits duplicate latestEnrollmentChange when it is already
+    contained in enrollmentStatus (e.g. '재학(졸업유예)').
+    """
+    from app.orchestrator.card_synthesizer import CardSynthesizer
+
+    card = CardSynthesizer._build_academic_card(
+        {
+            "departmentName": "컴퓨터공학부",
+            "enrollmentStatus": "재학(졸업유예)",
+            "latestEnrollmentChange": "졸업유예",
+            "acquiredCredits": "140",
+        }
+    )
+    assert card is not None
+    assert card.data["enrollmentStatus"] == "재학(졸업유예)"
+    assert card.data["latestEnrollmentChange"] == ""

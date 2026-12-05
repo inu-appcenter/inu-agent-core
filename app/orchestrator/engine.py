@@ -1971,6 +1971,7 @@ class AgentOrchestrator:
         # Build domain summary for LLM grounding
         tool_summary_lines: List[str] = []
         advisor_name: Optional[str] = None
+        clean_record: Optional[Dict[str, Any]] = None
 
         if domain == "TIMETABLE":
             tool_summary_lines.append("\n[학교 포털 수강신청 시간표 공식 데이터]:")
@@ -2013,6 +2014,86 @@ class AgentOrchestrator:
 
         orig_query = callback.original_message or ""
         is_contact_query = any(kw in orig_query for kw in ["연락처", "전화번호", "전화", "연구실", "번호", "이메일", "메일", "교수님", "교수", "담임교수", "지도교수", "과사", "사무실", "찾아줘"])
+        is_regulation_query = any(
+            kw in orig_query
+            for kw in [
+                "졸업요건", "졸업 요건", "졸업기준", "졸업 기준", "졸업학점", "졸업 학점",
+                "졸업 가능", "졸업가능", "졸업논문", "졸업시험", "조기졸업",
+                "복수전공", "부전공", "연계전공", "전과", "학칙", "규정",
+                "휴학", "복학", "제적", "학사경고", "재수강", "이수학점",
+                "교양", "전공필수", "전필", "전선",
+            ]
+        )
+
+        # 3-A. Multi-Hop Chaining: Regulation/Graduation query -> INUChat Knowledge RAG with anonymized context
+        if domain == "PORTAL" and is_regulation_query and clean_record:
+            inuchat_tool = tool_registry.get_tool("inuai_knowledge_search")
+            if inuchat_tool and hasattr(inuchat_tool, "stream_execute"):
+                ac_parts = []
+                if clean_record.get("entryYear"):
+                    ac_parts.append(f"입학연도={clean_record['entryYear']}학번")
+                if clean_record.get("departmentName"):
+                    ac_parts.append(f"학과={clean_record['departmentName']}")
+                if clean_record.get("enrollmentStatus"):
+                    ac_parts.append(f"학적상태={clean_record['enrollmentStatus']}")
+                if clean_record.get("acquiredCredits"):
+                    ac_parts.append(f"취득학점={clean_record['acquiredCredits']}학점")
+                if clean_record.get("gradeAverage"):
+                    ac_parts.append(f"평점평균={clean_record['gradeAverage']}")
+
+                clean_q = sanitize_text(orig_query)
+                inu_question = (
+                    f"{clean_q}\n\n[비식별 학적 참고정보: {', '.join(ac_parts)}]"
+                    if ac_parts
+                    else clean_q
+                )
+                dept_label = clean_record.get("departmentName") or "소속 학과"
+                entry_label = f"{clean_record['entryYear']}학번" if clean_record.get("entryYear") else ""
+                status_prefix = f"{dept_label} {entry_label}".strip()
+
+                logger.info(f"[MULTI_HOP_CHAIN] Chaining PORTAL -> inuai_knowledge_search ({status_prefix})")
+                yield AgentStreamEvent(
+                    event_type="STATUS",
+                    status_id="inuchat_chain_search",
+                    status_title=f"{status_prefix} 학칙·졸업요건 지식베이스 검색 중...",
+                    status_category="INU_AI_KNOWLEDGE",
+                    status_state="running",
+                )
+
+                tokens_emitted = 0
+                try:
+                    async for token, is_done, full_acc, citations in inuchat_tool.stream_execute({"question": inu_question}):
+                        if token:
+                            tokens_emitted += 1
+                            yield AgentStreamEvent(event_type="TOKEN", content=token)
+                        if is_done:
+                            yield AgentStreamEvent(
+                                event_type="STATUS",
+                                status_id="inuchat_chain_search",
+                                status_title=f"{status_prefix} 학칙·졸업요건 지식베이스 확인 완료",
+                                status_category="INU_AI_KNOWLEDGE",
+                                status_state="completed",
+                            )
+                            if citations:
+                                cit_card = CardSynthesizer.synthesize_for_domain(
+                                    domain="INU_AI_KNOWLEDGE",
+                                    data={"citations": citations, "rag_answer": full_acc},
+                                    query=orig_query,
+                                )
+                                if cit_card:
+                                    yield AgentStreamEvent(event_type="CARD", card=cit_card)
+                    if tokens_emitted > 0:
+                        yield AgentStreamEvent(event_type="DONE")
+                        return
+                except Exception as ex:
+                    logger.warning(f"Error chaining PORTAL -> inuai_knowledge_search: {ex}")
+                    yield AgentStreamEvent(
+                        event_type="STATUS",
+                        status_id="inuchat_chain_search",
+                        status_title="학칙·졸업요건 지식베이스 조회 실패",
+                        status_category="INU_AI_KNOWLEDGE",
+                        status_state="failed",
+                    )
 
         # 3. Multi-Hop Chaining: Contact query + Advisor Professor found
         if is_contact_query and advisor_name:
