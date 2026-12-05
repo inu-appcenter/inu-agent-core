@@ -13,7 +13,10 @@
     ],
     "entry_urls": {
       "메인": "https://starinu.inu.ac.kr/index.do?paramStart=paramStart",
-      "비교과 프로그램": "https://starinu.inu.ac.kr/index.do?paramStart=paramStart"
+      "교내비교과": "https://starinu.inu.ac.kr/menu/redirect.do?url=/ptfol/html/imng_html.do",
+      "자율비교과": "https://starinu.inu.ac.kr/menu/redirect.do?url=/ptfol/imng/outsiNsbjt/findOutsiNsbjtTotalBoardList.do",
+      "소그룹학습지원": "https://starinu.inu.ac.kr/menu/redirect.do?url=/ptfol/grLrn/stGrp/stRcri/index.do",
+      "취/창업 동아리": "https://starinu.inu.ac.kr/menu/redirect.do?url=/ptfol/ncEm/club/aply/index.do"
     },
     "fast_tools": []
   },
