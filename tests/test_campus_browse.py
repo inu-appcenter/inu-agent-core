@@ -333,6 +333,10 @@ async def test_starinu_landing_page_chains_hop2_automatically():
                     "url": "https://starinu.inu.ac.kr/menu/redirect.do?url=/ptfol/html/imng_html.do",
                 },
                 {
+                    "text": "비교과신청",
+                    "url": "https://starinu.inu.ac.kr/ptfol/imng/icmpNsbjtPgm/findIcmpNsbjtPgmList.do",
+                },
+                {
                     "text": "자율비교과",
                     "url": "https://starinu.inu.ac.kr/menu/redirect.do?url=/ptfol/imng/outsiNsbjt/findOutsiNsbjtTotalBoardList.do",
                 },
@@ -360,4 +364,4 @@ async def test_starinu_landing_page_chains_hop2_automatically():
 
     assert hop2_action is not None
     assert hop2_action["auth_domain"] == "STARINU"
-    assert "/ptfol/html/imng_html.do" in hop2_action["request"]["url"]
+    assert "icmpNsbjtPgm" in hop2_action["request"]["url"]
