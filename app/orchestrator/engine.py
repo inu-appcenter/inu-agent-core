@@ -194,13 +194,22 @@ class AgentOrchestrator:
 
         if (
             any(k in q_lower for k in ["강의계획서", "실라버스", "수업계획", "syllabus"])
-            and any(k in q_lower for k in ["다운로드", "다운", "pdf", "저장"])
+            and any(k in q_lower for k in ["다운로드", "다운", "pdf", "저장", "다운받"])
         ):
             dl_tool = tool_registry.get_tool("action_portal_download_syllabus")
             if dl_tool:
-                candidate_tools = [t for t in candidate_tools if t.name != dl_tool.name]
+                candidate_tools = [
+                    t for t in candidate_tools
+                    if t.name not in (dl_tool.name, "api_getSyllabus")
+                ]
                 candidate_tools.insert(0, dl_tool)
                 existing_tool_names.add(dl_tool.name)
+
+        if (
+            any(k in q_lower for k in ["신청 메뉴", "사이트 메뉴", "페이지 메뉴", "starinu", "스타인유"])
+            and not any(k in q_lower for k in ["학식", "식당", "밥", "식단", "조식", "중식", "석식", "아침", "점심", "저녁"])
+        ):
+            candidate_tools = [t for t in candidate_tools if t.category.upper() != "CAFETERIA"]
 
         client_ctx = request.client_context or {}
         is_app = bool(client_ctx.get("isApp", False))

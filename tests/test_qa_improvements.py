@@ -165,6 +165,7 @@ def test_orchestration_prompt_includes_v2_guardrails():
     assert "신청 메뉴" in orch
     assert "action_dorm_apply_sleepover" in orch
     assert "courseOfferingId" in orch
+    assert "즉시 `action_portal_download_syllabus`를 호출" in orch
 
 
 @pytest.mark.asyncio
