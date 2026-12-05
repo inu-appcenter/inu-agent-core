@@ -182,7 +182,7 @@ class AgentOrchestrator:
         }
         for keywords, tool_aliases in intent_tool_map.items():
             if any(kw in q_lower for kw in keywords):
-                is_front_priority = "starinu" in keywords
+                is_front_priority = "starinu" in keywords or "외박" in keywords
                 for tool_alias in reversed(tool_aliases) if is_front_priority else tool_aliases:
                     target_t = tool_registry.get_tool(tool_alias)
                     if target_t and target_t.name not in existing_tool_names:
@@ -191,6 +191,16 @@ class AgentOrchestrator:
                         else:
                             candidate_tools.append(target_t)
                         existing_tool_names.add(target_t.name)
+
+        if (
+            any(k in q_lower for k in ["강의계획서", "실라버스", "수업계획", "syllabus"])
+            and any(k in q_lower for k in ["다운로드", "다운", "pdf", "저장"])
+        ):
+            dl_tool = tool_registry.get_tool("action_portal_download_syllabus")
+            if dl_tool:
+                candidate_tools = [t for t in candidate_tools if t.name != dl_tool.name]
+                candidate_tools.insert(0, dl_tool)
+                existing_tool_names.add(dl_tool.name)
 
         client_ctx = request.client_context or {}
         is_app = bool(client_ctx.get("isApp", False))
@@ -209,6 +219,18 @@ class AgentOrchestrator:
             or ""
         )
         clean_token = str(raw_token).replace("Bearer ", "").strip() if raw_token else ""
+
+        if not is_app and not clean_token and has_action_runner:
+            candidate_tools = [
+                t for t in candidate_tools
+                if isinstance(t, ClientActionTool) or t.category not in ("TIMETABLE", "TIMETABLE_GAP")
+            ]
+            if any(k in q_lower for k in ["시간표", "수강신청", "수업시간표", "첫 수업", "수업 시간", "공강"]):
+                portal_tt_tool = tool_registry.get_tool("action_portal_get_student_timetable")
+                if portal_tt_tool:
+                    candidate_tools = [t for t in candidate_tools if t.name != portal_tt_tool.name]
+                    candidate_tools.insert(0, portal_tt_tool)
+                    existing_tool_names.add(portal_tt_tool.name)
 
         portal_meta = client_ctx.get("portal") if isinstance(client_ctx.get("portal"), dict) else {}
         logger.info(
@@ -1208,8 +1230,20 @@ class AgentOrchestrator:
             )
             return
 
-        # Case A: Client Action (LMS, Portal ERP)
-        if tool.category in ["LMS", "PORTAL"]:
+        # Case A: Client Action (LMS, Portal ERP, or Web unauthenticated timetable queries)
+        _pre_ctx = request.client_context or {}
+        _pre_is_app = bool(_pre_ctx.get("isApp", False))
+        _pre_has_runner = bool(_pre_ctx.get("hasActionRunner") or _pre_ctx.get("hasExtension") or _pre_is_app)
+        _pre_has_token = bool(exec_context.get("auth"))
+        _is_tt_candidate = (
+            tool.category in ["TIMETABLE", "TIMETABLE_GAP"]
+            or "timetable" in tool.name.lower()
+            or "sukang" in tool.name.lower()
+            or "tlsn" in tool.name.lower()
+        )
+        if tool.category in ["LMS", "PORTAL"] or (
+            not _pre_is_app and not _pre_has_token and _pre_has_runner and _is_tt_candidate
+        ):
             yield (
                 AgentStreamEvent(
                     event_type="STATUS",
@@ -1282,6 +1316,7 @@ class AgentOrchestrator:
                             tool_name=tool.name,
                             data=domain_data,
                             query=request.message,
+                            is_app=is_app,
                         )
                         if card:
                             yield (AgentStreamEvent(event_type="CARD", card=card), "", None, None)
@@ -1399,6 +1434,13 @@ class AgentOrchestrator:
                                 if mapped:
                                     action_tool_to_exec = mapped
                                     logger.info(f"[ACTION_FALLBACK_MAP] {tool.name} -> {mapped.name}")
+                            elif not isinstance(tool, ClientActionTool) and (
+                                tool.category in ("TIMETABLE", "TIMETABLE_GAP") or is_timetable_tool
+                            ):
+                                mapped = tool_registry.get_tool("action_portal_get_student_timetable")
+                                if mapped:
+                                    action_tool_to_exec = mapped
+                                    logger.info(f"[ACTION_FALLBACK_MAP] {tool.name} -> {mapped.name}")
 
                             if not is_app and isinstance(action_tool_to_exec, ClientActionTool) and "student_timetable" in action_tool_to_exec.name.lower():
                                 action_category = "PORTAL"
@@ -1434,6 +1476,7 @@ class AgentOrchestrator:
                                     tool_name=tool.name,
                                     data=None,
                                     query=request.message,
+                                    is_app=is_app,
                                 )
                                 if fallback_card:
                                     yield (AgentStreamEvent(event_type="CARD", card=fallback_card), "", None, None)
@@ -1455,6 +1498,7 @@ class AgentOrchestrator:
                                     tool_name=tool.name,
                                     data=None,
                                     query=request.message,
+                                    is_app=is_app,
                                 )
                             else:
                                 fetch_fail_card = CardSynthesizer.synthesize_for_domain(
@@ -1842,12 +1886,19 @@ class AgentOrchestrator:
                         )
                     elif is_timetable_tool or tool.category == "TIMETABLE":
                         # TIMETABLE failure or 401 is NOT a fatal system crash! It simply means no registered timetable or auth needed in current session.
+                        _tt_ctx = request.client_context or {}
+                        _tt_is_app = bool(_tt_ctx.get("isApp", False))
                         status_state = "empty"
                         status_title = f"{tool_display_name} 결과 없음"
+                        tt_guidance_line = (
+                            "💡 지침: 학생에게 오늘 예정된 수업이 없거나 시간표가 등록되지 않았음을 친절히 안내하고, '인팁 앱의 [시간표] 탭에서 이번 학기 시간표를 추가하거나 확인할 수 있어요'라고 안내하세요.\n"
+                            if _tt_is_app
+                            else "💡 지침: 학생에게 오늘 예정된 수업이 없거나 포털에 등록된 수강신청 내역이 없음을 안내하세요. 웹 환경에서는 모바일 앱 전용 시간표 탭을 안내하지 마세요.\n"
+                        )
                         summary_out = (
                             "\n[INTIP 인팁 시간표 조회 결과]:\n"
                             "- 오늘 등록된 수업/강의 일정이 없습니다 (또는 인팁 앱에 시간표가 등록되어 있지 않습니다).\n"
-                            "💡 지침: 학생에게 오늘 예정된 수업이 없거나 시간표가 등록되지 않았음을 친절히 안내하고, '인팁 앱의 [시간표] 탭에서 이번 학기 시간표를 추가하거나 확인할 수 있어요'라고 안내하세요.\n"
+                            + tt_guidance_line +
                             "⚠️ 최우선 복합 질의 지침: 사용자가 함께 질문한 다른 내용(예: 버스 도착 정보, 학식, 날씨, 공지 등)이 있다면 절대로 포기하지 말고 해당 도구를 계속 호출하여 정상적으로 안내를 완료하세요!\n"
                         )
                         if "TIMETABLE" not in emitted_cards:
@@ -1856,6 +1907,7 @@ class AgentOrchestrator:
                                 tool_name=tool.name,
                                 data=None,
                                 query=request.message,
+                                is_app=_tt_is_app,
                             )
                             if fallback_card:
                                 yield (AgentStreamEvent(event_type="CARD", card=fallback_card), "", None, None)
@@ -2157,10 +2209,12 @@ class AgentOrchestrator:
             status_state="completed",
         )
 
+        cb_is_app = bool((callback.client_context or {}).get("isApp", False))
         card = CardSynthesizer.synthesize_for_domain(
             domain=domain,
             data=data,
             query=callback.original_message or "",
+            is_app=cb_is_app,
         )
         if card:
             yield AgentStreamEvent(event_type="CARD", card=card)

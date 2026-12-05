@@ -28,6 +28,7 @@ class CardSynthesizer:
         tool_name: str = "",
         data: Optional[Any] = None,
         query: str = "",
+        is_app: bool = True,
     ) -> Optional[GenerativeCard]:
         """
         Synthesize an SDUI card based on tool execution data or domain context.
@@ -78,7 +79,7 @@ class CardSynthesizer:
         elif domain == "CAFETERIA":
             return cls._build_cafeteria_card(data)
         elif domain == "TIMETABLE":
-            return cls._build_timetable_card(data)
+            return cls._build_timetable_card(data, is_app=is_app)
         elif domain == "GRADE":
             return cls._build_grade_card(data)
         elif domain == "NOTICE":
@@ -403,7 +404,7 @@ class CardSynthesizer:
         )
 
     @classmethod
-    def _build_timetable_card(cls, data: Optional[Any] = None) -> Optional[ListCard]:
+    def _build_timetable_card(cls, data: Optional[Any] = None, is_app: bool = True) -> Optional[ListCard]:
         items: List[ListItem] = []
         raw_items = []
         if isinstance(data, list):
@@ -469,19 +470,33 @@ class CardSynthesizer:
                     )
 
         if not items:
-            items.append(
-                ListItem(
-                    title="등록된 수업이 없습니다",
-                    subtitle="인팁 [시간표] 탭에서 이번 학기 시간표를 추가해보세요.",
-                    tag="안내",
-                    link="/timetable",
+            if is_app:
+                items.append(
+                    ListItem(
+                        title="등록된 수업이 없습니다",
+                        subtitle="인팁 [시간표] 탭에서 이번 학기 시간표를 추가해보세요.",
+                        tag="안내",
+                        link="/timetable",
+                    )
                 )
-            )
+            else:
+                items.append(
+                    ListItem(
+                        title="등록된 수업이 없습니다",
+                        subtitle="포털에 등록된 이번 학기 수강신청 내역이 없습니다.",
+                        tag="안내",
+                        link=None,
+                    )
+                )
 
         return ListCard(
             title="🗓️ 나의 수업 시간표",
             items=items[:5],
-            footer_text="시간표 탭에서 전체 시간표를 확인하거나 수정할 수 있습니다.",
+            footer_text=(
+                "시간표 탭에서 전체 시간표를 확인하거나 수정할 수 있습니다."
+                if is_app
+                else "수강신청 내역은 학교 포털 종합정보시스템(ERP)에서 확인할 수 있습니다."
+            ),
         )
 
     @classmethod

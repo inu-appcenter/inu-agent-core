@@ -6,10 +6,13 @@ Regression tests for QA report improvements:
 4. Retriever lexical boost gating (preventing '메뉴' keyword bleed)
 5. Out-of-scope guardrail context & category-specific refusal messages
 """
+from unittest.mock import AsyncMock, MagicMock, patch
+import httpx
 import pytest
 
 from app.tools.coercer import SchemaCoercer
 from app.tools.base import BaseTool
+from app.tools.openapi import OpenApiTool
 from app.orchestrator.card_synthesizer import CardSynthesizer
 from app.orchestrator.retriever import SemanticToolRetriever
 from app.orchestrator.prompts import (
@@ -143,3 +146,65 @@ def test_out_of_scope_guardrail_library_python_and_other_univ_message():
     msg = get_out_of_scope_refusal_message(reason)
     assert "타 대학" in msg
     assert "코딩, 수학 문제 풀이" not in msg
+
+
+def test_empty_timetable_card_respects_is_app_flag():
+    web_card = CardSynthesizer.synthesize_for_domain("TIMETABLE", data=[], is_app=False)
+    assert web_card is not None
+    assert web_card.items[0].subtitle == "포털에 등록된 이번 학기 수강신청 내역이 없습니다."
+    assert web_card.items[0].link is None
+    assert "인팁" not in web_card.items[0].subtitle
+
+    app_card = CardSynthesizer.synthesize_for_domain("TIMETABLE", data=[], is_app=True)
+    assert app_card is not None
+    assert "인팁 [시간표] 탭" in app_card.items[0].subtitle
+
+
+def test_orchestration_prompt_includes_v2_guardrails():
+    orch = get_tool_orchestration_prompt("INTIP")
+    assert "신청 메뉴" in orch
+    assert "action_dorm_apply_sleepover" in orch
+    assert "courseOfferingId" in orch
+
+
+@pytest.mark.asyncio
+async def test_openapi_course_offerings_retries_400_deptname_as_keyword():
+    tool = OpenApiTool(
+        name="api_getCourseOfferings",
+        description="개설 교과목 조회",
+        method="GET",
+        path="/api/course-offerings",
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "year": {"type": "integer"},
+                "term": {"type": "string"},
+                "deptName": {"type": "string"},
+                "keyword": {"type": "string"},
+            },
+        },
+        category="COURSE",
+    )
+
+    resp_400 = MagicMock(spec=httpx.Response)
+    resp_400.status_code = 400
+    resp_400.text = '{"data":-1,"msg":"잘못된 입력값입니다."}'
+
+    resp_200 = MagicMock(spec=httpx.Response)
+    resp_200.status_code = 200
+    resp_200.json.return_value = {"data": {"content": []}}
+
+    mock_client = AsyncMock()
+    mock_client.get = AsyncMock(side_effect=[resp_400, resp_200])
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch("app.tools.openapi.httpx.AsyncClient", return_value=mock_client):
+        res = await tool.execute({"year": 2026, "term": "SECOND", "deptName": "일어일문학과"}, {})
+
+    assert mock_client.get.call_count == 2
+    second_params = mock_client.get.call_args_list[1].kwargs["params"]
+    assert "deptName" not in second_params
+    assert second_params["keyword"] == "일어일문학과"
+    assert isinstance(res, dict) and "error" not in res
+
