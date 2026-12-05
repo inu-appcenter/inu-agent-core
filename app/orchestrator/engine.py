@@ -1416,6 +1416,31 @@ class AgentOrchestrator:
                             return
                     except Exception as ex:
                         logger.warning(f"Failed to execute ClientActionTool {tool.name}: {ex}")
+            elif isinstance(tool, ClientActionTool):
+                if tool.category not in emitted_cards:
+                    auth_card = CardSynthesizer.synthesize_for_domain(
+                        domain="PORTAL",
+                        tool_name=tool.name,
+                        data="AUTH_REQUIRED",
+                        query=request.message,
+                    )
+                    if auth_card:
+                        yield (AgentStreamEvent(event_type="CARD", card=auth_card), "", None, None)
+                        emitted_cards.add(tool.category)
+                yield (
+                    AgentStreamEvent(
+                        event_type="STATUS",
+                        status_id=tool_id,
+                        status_title=f"{tool_display_name} 연동 필요",
+                        status_category=tool.category,
+                        status_state="completed",
+                    ),
+                    f"\n[{tool.category}_STATUS]: {tool_display_name} 기능은 포털 계정 연동(모바일 앱 또는 Chrome 확장 프로그램)이 필요합니다. "
+                    "화면에 표시된 [포털 계정 연동하기] 카드를 통해 1회 연동을 완료한 뒤 이용할 수 있음을 안내하세요.\n",
+                    None,
+                    None,
+                )
+                return
 
             if (
                 has_action_runner_b
@@ -1610,6 +1635,8 @@ class AgentOrchestrator:
                         )
 
                 elif res is not None:
+                    if hasattr(res, "model_dump"):
+                        res = res.model_dump()
                     summary_out, status_state, status_title, ac_data_out, tool_data = (
                         GenericMcpDataSerializer.serialize_for_llm(
                             tool_name=tool.name,
@@ -1621,11 +1648,13 @@ class AgentOrchestrator:
                         )
                     )
             except Exception as ex:
-                logger.warning(f"Error executing tool {tool.name}: {ex}")
+                ex_msg = str(ex).strip()
+                ex_detail = f"{type(ex).__name__}: {ex_msg}" if ex_msg else type(ex).__name__
+                logger.warning(f"Error executing tool {tool.name}: {ex_detail}")
                 status_state = "failed"
-                status_title = f"{tool_display_name} 조회 실패 ({str(ex)})"
+                status_title = f"{tool_display_name} 조회 실패 ({ex_detail})"
                 summary_out = (
-                    f"\n[시스템 오류 고지]: {tool_display_name} 조회 중 일시적인 교내 통신 오류({str(ex)})가 발생하여 실시간 정보를 가져오지 못했습니다.\n"
+                    f"\n[시스템 오류 고지]: {tool_display_name} 조회 중 일시적인 교내 통신 오류({ex_detail})가 발생하여 실시간 정보를 가져오지 못했습니다.\n"
                     f"⚠️ 핵심 응답 지침: 절대로 임의의 가상 정보를 지어내지 말고, '현재 교내 시스템 일시 오류로 실시간 정보를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요'라고 사실대로 사용자에게 안내하세요.\n"
                 )
 

@@ -46,7 +46,7 @@ class InuAiKnowledgeTool(BaseTool):
 
         logger.info(f"Calling InuChat RAG Knowledge Tool for: '{question[:50]}'")
         try:
-            async with httpx.AsyncClient(timeout=25.0) as client:
+            async with httpx.AsyncClient(timeout=18.0) as client:
                 resp = await client.post(
                     self.endpoint,
                     json={"question": question, "history": []},
@@ -67,8 +67,10 @@ class InuAiKnowledgeTool(BaseTool):
                     logger.warning(f"InuChat returned status {resp.status_code}: {resp.text[:100]}")
                     return {"success": False, "error": f"HTTP {resp.status_code}"}
         except Exception as e:
-            logger.error(f"InuChat request failed: {e}", exc_info=True)
-            return {"success": False, "error": str(e)}
+            err_msg = str(e).strip()
+            err_detail = f"{type(e).__name__}: {err_msg}" if err_msg else type(e).__name__
+            logger.error(f"InuChat request failed: {err_detail}", exc_info=True)
+            return {"success": False, "error": err_detail}
 
     async def stream_execute(self, params: Dict[str, Any], context: Optional[Dict[str, Any]] = None):
         """
@@ -82,7 +84,7 @@ class InuAiKnowledgeTool(BaseTool):
         logger.info(f"Stream calling InuChat RAG Knowledge Tool for: '{question[:50]}'")
         accumulated = []
         try:
-            async with httpx.AsyncClient(timeout=40.0) as client:
+            async with httpx.AsyncClient(timeout=28.0) as client:
                 async with client.stream(
                     "POST",
                     self.endpoint,

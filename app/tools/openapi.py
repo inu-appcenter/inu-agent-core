@@ -174,8 +174,10 @@ class OpenApiTool(BaseTool):
 
                 return data
             except Exception as e:
-                logger.error(f"Failed to execute OpenApiTool [{self.name}]: {e}", exc_info=True)
-                return {"error": f"통신 오류가 발생했습니다: {str(e)}"}
+                err_msg = str(e).strip()
+                err_detail = f"{type(e).__name__}: {err_msg}" if err_msg else type(e).__name__
+                logger.error(f"Failed to execute OpenApiTool [{self.name}]: {err_detail}", exc_info=True)
+                return {"error": f"통신 오류가 발생했습니다: {err_detail}"}
 
 
 class OpenApiConnector:
@@ -263,6 +265,10 @@ class OpenApiConnector:
                         tool_name = self._sanitize_tool_name(op_id, path)
                 else:
                     tool_name = self._sanitize_tool_name(op_id, path)
+
+                p_lower = path.lower()
+                if any(blk in p_lower for blk in ["/api/members", "/api/admin"]) or "getallmember" in tool_name.lower():
+                    continue
 
                 params_schema = self._build_params_schema(op.get("parameters", []), path=path)
                 requires_auth = self._check_auth_required(op, root_security=root_security)

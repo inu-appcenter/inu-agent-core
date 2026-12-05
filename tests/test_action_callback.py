@@ -734,3 +734,82 @@ async def test_client_action_lib_my_seat_dispatches_action_required():
         assert response.status_code == 200
         assert "ACTION_REQUIRED" in response.text
         assert "lib_get_my_seat" in response.text.lower()
+
+
+@pytest.mark.asyncio
+async def test_client_action_lib_my_seat_without_runner_does_not_crash():
+    """
+    Verify calling action_lib_get_my_seat without an action runner (isApp=False, hasActionRunner=False)
+    emits PORTAL_AUTH_REQUIRED instead of crashing on ClientActionInstruction JSON serialization.
+    """
+    mock_tool_call = {
+        "id": "call_lib_my_seat_no_runner",
+        "type": "function",
+        "function": {
+            "name": "action_lib_get_my_seat",
+            "arguments": {},
+        },
+    }
+
+    with patch("app.orchestrator.engine.llm_client.stream_chat_with_tools") as mock_tool_stream, \
+         patch("app.orchestrator.engine.llm_client.stream_chat") as mock_chat_stream:
+
+        async def tool_gen(*args, **kwargs):
+            yield ("done", {"thought": "도서관 내 좌석 조회", "content": "", "tool_calls": [mock_tool_call]})
+
+        async def second_tool_gen(*args, **kwargs):
+            yield ("done", {"thought": "", "content": "", "tool_calls": []})
+
+        mock_tool_stream.side_effect = [tool_gen(), second_tool_gen()]
+
+        async def chat_gen(*args, **kwargs):
+            yield "포털 계정 연동이 필요합니다."
+
+        mock_chat_stream.side_effect = chat_gen
+
+        response = client.post(
+            "/api/v1/chat/stream",
+            json={
+                "message": "내 도서관 열람실 좌석 예약 상태 확인해줘",
+                "client": "INTIP",
+                "clientContext": {"isApp": False, "hasActionRunner": False},
+            },
+        )
+        assert response.status_code == 200
+        assert "not JSON serializable" not in response.text
+        assert "PORTAL_AUTH_REQUIRED" in response.text
+        assert "DONE" in response.text
+
+
+@pytest.mark.asyncio
+async def test_empty_exception_message_preserves_exception_type():
+    """
+    Verify empty-string exceptions like httpx.ReadTimeout('') preserve exception class name.
+    """
+    import httpx
+    from app.tools.mcp_connector import McpRemoteTool
+    from app.tools.openapi import OpenApiTool
+
+    mcp_tool = McpRemoteTool(
+        name="unifiedSearch",
+        description="통합 검색",
+        input_schema={"type": "object", "properties": {}},
+        mcp_url="https://example.com/mcp",
+        category="SEARCH",
+    )
+    openapi_tool = OpenApiTool(
+        name="api_getCourseOfferings",
+        description="개설 강의",
+        method="GET",
+        path="/api/course-offerings",
+        parameters_schema={"type": "object", "properties": {}},
+        category="COURSE",
+    )
+
+    with patch("httpx.AsyncClient.post", side_effect=httpx.ReadTimeout("")):
+        mcp_res = await mcp_tool.execute({}, {})
+    assert "ReadTimeout" in mcp_res["error"]
+
+    with patch("httpx.AsyncClient.get", side_effect=httpx.ReadTimeout("")):
+        api_res = await openapi_tool.execute({}, {})
+    assert "ReadTimeout" in api_res["error"]

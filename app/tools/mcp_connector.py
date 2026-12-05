@@ -80,7 +80,7 @@ class McpRemoteTool(BaseTool):
 
         logger.info(f"Executing McpRemoteTool [{self.name}] on {self.mcp_url} (Auth: {bool(clean_token)})")
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=12.0) as client:
             try:
                 resp = await client.post(self.mcp_url, json=payload, headers=headers)
                 if resp.status_code == 401 and clean_token:
@@ -122,8 +122,10 @@ class McpRemoteTool(BaseTool):
                     "rawData": result.get("_rawData"),
                 }
             except Exception as e:
-                logger.error(f"Failed to execute McpRemoteTool [{self.name}]: {e}", exc_info=True)
-                return {"error": str(e)}
+                err_msg = str(e).strip()
+                err_detail = f"{type(e).__name__}: {err_msg}" if err_msg else type(e).__name__
+                logger.error(f"Failed to execute McpRemoteTool [{self.name}]: {err_detail}", exc_info=True)
+                return {"error": err_detail}
 
 
 class McpConnector:
