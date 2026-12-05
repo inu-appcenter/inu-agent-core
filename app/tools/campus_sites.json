@@ -1,0 +1,169 @@
+[
+  {
+    "site_id": "starinu",
+    "name": "STARinU (인천대학교 학생역량관리시스템)",
+    "base_url": "https://starinu.inu.ac.kr/index.do?paramStart=paramStart",
+    "allowed_hosts": ["starinu.inu.ac.kr"],
+    "auth_type": "PORTAL_SSO",
+    "description": "인천대학교 비교과 프로그램 신청/수료, 자율비교과 등록, 유니포인트(마일리지) 현황, 6C 핵심역량 진단, INU SURPRISE 인증제, 진로·상담 신청을 제공하는 학생역량관리시스템",
+    "keywords": [
+      "starinu", "스타인유", "비교과", "마일리지", "유니포인트",
+      "자율비교과", "핵심역량", "6c", "역량진단", "surprise",
+      "진로", "상담", "수료증", "비교과 프로그램"
+    ],
+    "entry_urls": {
+      "메인": "https://starinu.inu.ac.kr/index.do?paramStart=paramStart",
+      "비교과 프로그램": "https://starinu.inu.ac.kr/index.do?paramStart=paramStart"
+    },
+    "fast_tools": []
+  },
+  {
+    "site_id": "inu_main",
+    "name": "인천대학교 대표 홈페이지",
+    "base_url": "https://www.inu.ac.kr",
+    "allowed_hosts": ["www.inu.ac.kr", "inu.ac.kr"],
+    "auth_type": "NONE",
+    "description": "인천대학교 공식 공지사항, 학사안내, 장학안내, 대학/학과 소개, 조직도, 캠퍼스맵, 등록금/휴복학 등 일반 안내",
+    "keywords": [
+      "인천대", "홈페이지", "공지사항", "학사안내", "장학안내",
+      "조직도", "캠퍼스맵", "휴학", "복학", "전과", "다전공", "부전공"
+    ],
+    "entry_urls": {
+      "메인": "https://www.inu.ac.kr/inu/index.do",
+      "공지사항": "https://www.inu.ac.kr/inu/1534/subview.do",
+      "학사안내": "https://www.inu.ac.kr/inu/659/subview.do"
+    },
+    "fast_tools": ["api_notice", "api_unifiedSearch", "inuai_knowledge_search"]
+  },
+  {
+    "site_id": "portal",
+    "name": "인천대학교 통합정보시스템 (포털 / ERP)",
+    "base_url": "https://portal.inu.ac.kr",
+    "allowed_hosts": ["portal.inu.ac.kr", "erp.inu.ac.kr"],
+    "auth_type": "PORTAL_SSO",
+    "description": "학적 기본 정보, 수강신청 내역, 이번 학기 성적, 전체 성적표, 장학금 수혜 내역, 등록금 고지서/납부 내역, 생활원 사생 정보 조회",
+    "keywords": [
+      "포털", "종합정보시스템", "erp", "학적", "성적", "학점",
+      "수강신청", "시간표", "등록금", "고지서", "장학금", "지도교수"
+    ],
+    "entry_urls": {
+      "포털 로그인": "https://portal.inu.ac.kr:444/enview/user/login.face"
+    },
+    "fast_tools": [
+      "action_portal_get_academic_record",
+      "action_portal_get_student_timetable",
+      "action_portal_get_grade_report",
+      "action_portal_get_semester_grades",
+      "action_portal_get_scholarship",
+      "action_portal_get_tuition",
+      "action_portal_get_dormitory_student_info"
+    ]
+  },
+  {
+    "site_id": "lms",
+    "name": "인천대학교 이러닝 (LMS)",
+    "base_url": "https://lms.inu.ac.kr",
+    "allowed_hosts": ["lms.inu.ac.kr"],
+    "auth_type": "PORTAL_SSO",
+    "description": "수강 중인 온라인 강좌, 주차별 강의 영상, 과제 제출 및 마감 기한, 퀴즈, 출석 현황 확인",
+    "keywords": [
+      "lms", "이러닝", "사이버강의", "과제", "퀴즈", "출석", "강의영상"
+    ],
+    "entry_urls": {
+      "메인": "https://lms.inu.ac.kr"
+    },
+    "fast_tools": ["action_lms_get_courses", "action_lms_get_upcoming_assignments"]
+  },
+  {
+    "site_id": "library",
+    "name": "인천대학교 학산도서관",
+    "base_url": "https://lib.inu.ac.kr",
+    "allowed_hosts": ["lib.inu.ac.kr"],
+    "auth_type": "PORTAL_SSO",
+    "description": "학산도서관 열람실 좌석 현황 및 예약/연장, 스터디룸 예약, 도서 검색 및 대출 현황, 전자저널/학위논문 이용",
+    "keywords": [
+      "도서관", "학산도서관", "열람실", "좌석", "스터디룸", "대출", "반납", "전자저널", "자료검색"
+    ],
+    "entry_urls": {
+      "메인": "https://lib.inu.ac.kr",
+      "좌석현황": "https://lib.inu.ac.kr/relation/seat"
+    },
+    "fast_tools": ["library_seat_tool", "action_lib_get_my_seat", "action_lib_renew_seat"]
+  },
+  {
+    "site_id": "dorm",
+    "name": "인천대학교 생활원 (기숙사)",
+    "base_url": "https://dorm.inu.ac.kr",
+    "allowed_hosts": ["dorm.inu.ac.kr"],
+    "auth_type": "NONE",
+    "description": "인천대학교 기숙사(생활원) 입사·퇴사 모집 공지, 생활 수칙, 상벌점 기준, 기숙사 식당 식단 및 시설 안내",
+    "keywords": [
+      "기숙사", "생활원", "유니돔", "입사", "퇴사", "외박", "상벌점", "제1기숙사", "제2기숙사", "제3기숙사"
+    ],
+    "entry_urls": {
+      "메인": "https://dorm.inu.ac.kr",
+      "공지사항": "https://dorm.inu.ac.kr/dorm/5011/subview.do"
+    },
+    "fast_tools": ["action_portal_get_dormitory_student_info", "action_dorm_apply_sleepover"]
+  },
+  {
+    "site_id": "job",
+    "name": "인천대학교 취업경력개발원",
+    "base_url": "https://job.inu.ac.kr",
+    "allowed_hosts": ["job.inu.ac.kr"],
+    "auth_type": "PORTAL_SSO",
+    "description": "교내외 채용정보, 추천채용, 취업지원 프로그램, 진로·취업 상담, 현장실습 및 일경험 안내",
+    "keywords": [
+      "취업", "취업경력개발원", "채용", "추천채용", "인턴", "현장실습", "취업상담", "자기소개서", "면접"
+    ],
+    "entry_urls": {
+      "메인": "https://job.inu.ac.kr"
+    },
+    "fast_tools": []
+  },
+  {
+    "site_id": "global",
+    "name": "인천대학교 국제교류원",
+    "base_url": "https://global.inu.ac.kr",
+    "allowed_hosts": ["global.inu.ac.kr"],
+    "auth_type": "NONE",
+    "description": "교환학생, 방문학생, 해외 어학연수, 해외 파견 장학 프로그램, 외국인 유학생 학사 및 비자 안내",
+    "keywords": [
+      "국제교류원", "교환학생", "어학연수", "해외파견", "유학생", "글로벌", "파견"
+    ],
+    "entry_urls": {
+      "메인": "https://global.inu.ac.kr"
+    },
+    "fast_tools": []
+  },
+  {
+    "site_id": "admission",
+    "name": "인천대학교 입학안내",
+    "base_url": "https://admission.inu.ac.kr",
+    "allowed_hosts": ["admission.inu.ac.kr"],
+    "auth_type": "NONE",
+    "description": "수시모집, 정시모집, 편입학, 재외국민 전형 요강 및 입시 결과 안내",
+    "keywords": [
+      "입학", "입학처", "수시", "정시", "편입", "편입학", "모집요강", "입결"
+    ],
+    "entry_urls": {
+      "메인": "https://admission.inu.ac.kr"
+    },
+    "fast_tools": []
+  },
+  {
+    "site_id": "grad",
+    "name": "인천대학교 일반대학원",
+    "base_url": "https://grad.inu.ac.kr",
+    "allowed_hosts": ["grad.inu.ac.kr"],
+    "auth_type": "NONE",
+    "description": "일반대학원 입학, 학사 일정, 학위논문 심사, 대학원 장학 및 연구 지원 안내",
+    "keywords": [
+      "대학원", "일반대학원", "석사", "박사", "학위논문", "논문심사"
+    ],
+    "entry_urls": {
+      "메인": "https://grad.inu.ac.kr"
+    },
+    "fast_tools": []
+  }
+]
