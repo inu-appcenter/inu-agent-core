@@ -1117,6 +1117,89 @@ class AgentOrchestrator:
             logger.error(f"[AGENT_ERROR] Error in orchestrator stream: {e}", exc_info=True)
             yield AgentStreamEvent(event_type="ERROR", error=str(e))
 
+    async def _prepare_client_action_instruction(
+        self,
+        action_tool: ClientActionTool,
+        tool_args: Optional[Dict[str, Any]],
+        request: ChatRequest,
+        exec_context: Dict[str, Any],
+    ):
+        """
+        Build a ClientActionInstruction and resolve missing syllabus subjectCode via course offerings when needed.
+        Returns (instruction, unresolved_notice).
+        """
+        resolved_args = dict(tool_args or {})
+        resolved_course_title = ""
+
+        if action_tool.name == "action_portal_download_syllabus" and not str(resolved_args.get("subjectCode") or "").strip():
+            kw = str(
+                resolved_args.get("keyword")
+                or resolved_args.get("courseName")
+                or request.message
+                or ""
+            )
+            for noise in [
+                "강의계획서", "실라버스", "수업계획서", "수업계획", "syllabus",
+                "다운로드", "다운받아줘", "다운받", "다운", "pdf", "PDF",
+                "파일로", "파일", "저장해줘", "저장", "가능해?", "가능해",
+                "해줘", "로줘", "줘", "부탁해", "부탁", "알려줘", "보여줘",
+            ]:
+                kw = kw.replace(noise, " ")
+            kw = " ".join(kw.split()).strip()
+            course_tool = tool_registry.get_tool("api_getCourseOfferings") or tool_registry.get_tool("course")
+            matched_item = None
+            if kw and course_tool:
+                now_kst = datetime.now(timezone(timedelta(hours=9)))
+                default_term = "FIRST" if now_kst.month <= 6 else "SECOND"
+                alt_term = "SECOND" if default_term == "FIRST" else "FIRST"
+                for try_term in (default_term, alt_term):
+                    try:
+                        c_res = await course_tool.execute(
+                            {"year": now_kst.year, "term": try_term, "keyword": kw, "size": 5},
+                            exec_context,
+                        )
+                        c_data = c_res.get("data") if isinstance(c_res, dict) else None
+                        c_items = (
+                            c_data.get("content")
+                            if isinstance(c_data, dict)
+                            else (c_res.get("content") if isinstance(c_res, dict) else None)
+                        )
+                        if isinstance(c_items, list) and c_items:
+                            kw_compact = kw.replace(" ", "").lower()
+                            exact = [
+                                it for it in c_items
+                                if isinstance(it, dict) and str(it.get("courseTitle") or "").replace(" ", "").lower() == kw_compact
+                            ]
+                            matched_item = exact[0] if exact else c_items[0]
+                            break
+                    except Exception as c_ex:
+                        logger.warning(f"Course lookup for syllabus download failed ({try_term}): {c_ex}")
+            if isinstance(matched_item, dict):
+                subj_code = str(
+                    matched_item.get("subjectNumber")
+                    or matched_item.get("courseCode")
+                    or matched_item.get("subjectCode")
+                    or ""
+                ).strip()
+                if subj_code:
+                    resolved_args["subjectCode"] = subj_code
+                    resolved_args["yy"] = str(matched_item.get("year") or datetime.now(timezone(timedelta(hours=9))).year)
+                    term_val = str(matched_item.get("term") or "").upper()
+                    resolved_args["tmGbn"] = "1" if term_val == "FIRST" else "2"
+                    resolved_course_title = str(matched_item.get("courseTitle") or "").strip()
+            if not str(resolved_args.get("subjectCode") or "").strip():
+                notice = (
+                    f"\n[SYLLABUS_DOWNLOAD_UNRESOLVED]: 요청하신 '{kw or request.message}' 과목의 정확한 교과목 코드(subjectCode)를 "
+                    "개설강의 목록에서 찾지 못해 다운로드를 실행할 수 없습니다. 정확한 과목명이나 학수번호를 알려주시거나 포털 종합정보시스템(ERP)에서 직접 확인하도록 안내하세요.\n"
+                )
+                return None, notice
+
+        client_inst = await action_tool.execute(resolved_args, exec_context)
+        if resolved_course_title and getattr(client_inst, "download_metadata", None) is not None:
+            safe_title = re.sub(r'[\\/:*?"<>|]+', "_", resolved_course_title)
+            client_inst.download_metadata["file_name"] = f"{safe_title}_강의계획서.pdf"
+        return client_inst, ""
+
     async def _execute_tool(
         self,
         tool: BaseTool,
@@ -1486,7 +1569,23 @@ class AgentOrchestrator:
                                 action_category = "PORTAL"
                                 is_explicit_portal_timetable = True
 
-                            action_instruction = await action_tool_to_exec.execute({}, exec_context)
+                            action_instruction, unresolved_notice = await self._prepare_client_action_instruction(
+                                action_tool_to_exec, tool_args, request, exec_context
+                            )
+                            if unresolved_notice:
+                                yield (
+                                    AgentStreamEvent(
+                                        event_type="STATUS",
+                                        status_id=tool_id,
+                                        status_title=f"{tool_display_name} 과목 코드 확인 필요",
+                                        status_category=tool.category,
+                                        status_state="empty",
+                                    ),
+                                    unresolved_notice,
+                                    None,
+                                    None,
+                                )
+                                return
                             if hasattr(action_instruction, "action_id"):
                                 if getattr(request, "session_id", None):
                                     action_instruction.session_id = request.session_id
@@ -1716,7 +1815,23 @@ class AgentOrchestrator:
             if has_action_runner_b and isinstance(tool, ClientActionTool):
                 if tool.category not in emitted_actions:
                     try:
-                        client_inst = await tool.execute(tool_args or {}, exec_context)
+                        client_inst, unresolved_notice = await self._prepare_client_action_instruction(
+                            tool, tool_args, request, exec_context
+                        )
+                        if unresolved_notice:
+                            yield (
+                                AgentStreamEvent(
+                                    event_type="STATUS",
+                                    status_id=tool_id,
+                                    status_title=f"{tool_display_name} 과목 코드 확인 필요",
+                                    status_category=tool.category,
+                                    status_state="empty",
+                                ),
+                                unresolved_notice,
+                                None,
+                                None,
+                            )
+                            return
                         if hasattr(client_inst, "action_id"):
                             if getattr(request, "session_id", None):
                                 client_inst.session_id = request.session_id
