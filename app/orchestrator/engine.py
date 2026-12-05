@@ -2499,7 +2499,7 @@ class AgentOrchestrator:
         if not callback.success:
             err_msg = callback.error_message or "학교 웹사이트 백그라운드 탐색 중 오류가 발생했습니다."
             err_code_upper = str(callback.error_code or "").upper()
-            if err_code_upper in ("AUTH_REQUIRED", "NO_CREDENTIALS") or "로그인이 필요" in err_msg:
+            if err_code_upper in ("AUTH_REQUIRED", "NO_CREDENTIALS") or "로그인이 필요" in err_msg or "연동이 필요" in err_msg:
                 yield AgentStreamEvent(
                     event_type="STATUS",
                     status_id=status_id,
@@ -2507,9 +2507,16 @@ class AgentOrchestrator:
                     status_category="CAMPUS_BROWSE",
                     status_state="completed",
                 )
+                auth_card = CardSynthesizer.synthesize_for_domain(
+                    domain="PORTAL",
+                    data="AUTH_REQUIRED",
+                    query=callback.original_message or "",
+                )
+                if auth_card:
+                    yield AgentStreamEvent(event_type="CARD", card=auth_card)
                 yield AgentStreamEvent(
                     event_type="TOKEN",
-                    content="해당 페이지 탐색을 위해 인천대학교 포털 계정 연동(로그인)이 필요합니다. 로그인 후 다시 시도해 주세요.",
+                    content="포털 계정 연동이 필요합니다. 화면의 [포털 계정 연동하기] 버튼을 눌러 1회 연동을 완료한 뒤 다시 질문해 주세요.",
                 )
                 yield AgentStreamEvent(event_type="DONE")
                 return
@@ -2541,7 +2548,13 @@ class AgentOrchestrator:
             snapshot_str = json.dumps(raw_snapshot, ensure_ascii=False)
         else:
             snapshot_str = str(raw_snapshot)
-        sanitized_snapshot = sanitize_text(snapshot_str)[:4000]
+        sanitized_snapshot = sanitize_text(snapshot_str)
+        sanitized_snapshot = re.sub(r"\b(?:19|20)\d{7}\b", "[학번 마스킹]", sanitized_snapshot)
+        sanitized_snapshot = re.sub(
+            r"([가-힣]{2,4})\s*(?:\([^)]{1,15}\))?\s*님(?=\s*(?:환영|안녕|로그아웃|마이페이지|\||$))",
+            "[사용자]님",
+            sanitized_snapshot,
+        )[:4000]
 
         saved_state: Optional[Dict[str, Any]] = None
         if callback.session_id:
@@ -2580,6 +2593,15 @@ class AgentOrchestrator:
                     "content": f"[단말기 탐색 결과]:\n{sanitized_snapshot}",
                 })
 
+            messages.append({
+                "role": "system",
+                "content": (
+                    "현재 스냅샷이 메인 화면/메뉴 목록이고 실제 개별 프로그램이나 게시글 데이터가 아직 없다면, "
+                    "링크 목록(links)만 안내하고 멈추지 말고 가장 관련 있는 세부 페이지 URL을 골라 "
+                    "`campus_client_browse`를 한 번 더 호출하세요."
+                ),
+            })
+
             browse_tools = [
                 t for t in [
                     tool_registry.get_tool("lookup_campus_sites"),
@@ -2610,6 +2632,53 @@ class AgentOrchestrator:
                     yield AgentStreamEvent(event_type="THINKING", thinking=thought)
 
                 tool_calls = response.get("tool_calls") or []
+                if not tool_calls and step == 0 and current_hop == 1 and isinstance(raw_snapshot, dict):
+                    snap_url = str(raw_snapshot.get("url") or "").lower()
+                    snap_links = raw_snapshot.get("links") or []
+                    if "starinu.inu.ac.kr/index.do" in snap_url and isinstance(snap_links, list):
+                        q_low = orig_query.lower()
+                        if "자율" in q_low:
+                            preferred_tokens = ["outsi", "자율비교과"]
+                        elif "소그룹" in q_low or "스터디" in q_low:
+                            preferred_tokens = ["strcri", "소그룹"]
+                        elif "동아리" in q_low:
+                            preferred_tokens = ["club", "동아리"]
+                        elif "마일리지" in q_low or "유니포인트" in q_low:
+                            preferred_tokens = ["mileage", "point", "마일리지", "유니포인트", "imng"]
+                        else:
+                            preferred_tokens = ["imng", "교내비교과", "비교과신청", "비교과"]
+
+                        target_link_url = None
+                        for tok in preferred_tokens:
+                            for lk in snap_links:
+                                if not isinstance(lk, dict):
+                                    continue
+                                lk_url = str(lk.get("url") or "")
+                                lk_text = str(lk.get("text") or "").lower()
+                                if lk_url and lk_url not in visited_urls and (tok in lk_url.lower() or tok in lk_text):
+                                    target_link_url = lk_url
+                                    break
+                            if target_link_url:
+                                break
+
+                        if target_link_url:
+                            from uuid import uuid4
+                            yield AgentStreamEvent(
+                                event_type="THINKING",
+                                thinking="STARinU 메인 화면에서 실제 비교과 프로그램 목록 페이지로 한 단계 더 진입합니다.",
+                            )
+                            tool_calls = [{
+                                "id": f"call_auto_starinu_hop2_{uuid4().hex[:6]}",
+                                "type": "function",
+                                "function": {
+                                    "name": "campus_client_browse",
+                                    "arguments": {
+                                        "url": target_link_url,
+                                        "goal": orig_query,
+                                    },
+                                },
+                            }]
+
                 if not tool_calls:
                     break
 
