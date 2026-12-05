@@ -718,6 +718,21 @@ class AgentOrchestrator:
 
                 # Match tool from registry (Direct, Case-Insensitive, Category, or Alias)
                 target_tool = tool_registry.get_tool(fn_name)
+                # Redirect server-side syllabus/course tool calls to ClientActionTool when syllabus PDF download is requested
+                _dl_q = request.message.lower()
+                if (
+                    target_tool
+                    and not isinstance(target_tool, ClientActionTool)
+                    and (target_tool.category.upper() == "COURSE" or "syllabus" in target_tool.name.lower())
+                    and any(k in _dl_q for k in ["강의계획서", "실라버스", "수업계획", "syllabus"])
+                    and any(k in _dl_q for k in ["다운로드", "다운", "pdf", "저장", "다운받"])
+                ):
+                    _client_ctx_dl = request.client_context or {}
+                    if _client_ctx_dl.get("hasActionRunner") or _client_ctx_dl.get("hasExtension") or _client_ctx_dl.get("isApp"):
+                        _dl_override = tool_registry.get_tool("action_portal_download_syllabus")
+                        if _dl_override:
+                            logger.info(f"[SYLLABUS_DL_REDIRECT] {target_tool.name} -> {_dl_override.name}")
+                            target_tool = _dl_override
                 if not target_tool:
                     fn_lower = fn_name.lower().replace("-", "_")
                     for t in tool_registry.list_tools():
