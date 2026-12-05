@@ -950,3 +950,64 @@ def test_academic_card_deduplicates_status_and_change_label():
     assert card is not None
     assert card.data["enrollmentStatus"] == "재학(졸업유예)"
     assert card.data["latestEnrollmentChange"] == ""
+
+
+@pytest.mark.asyncio
+async def test_action_callback_semester_grades_ssv_envelope():
+    """
+    Verify semester grades callback parses DS_SCOR400V and DS_SCOR300V1 into
+    grade ListCard and grounds LLM with actual course grades instead of ACADEMIC_INFO.
+    """
+    rs = "\x1e"
+    us = "\x1f"
+    sem_ssv = (
+        f"SSV:utf-8{rs}"
+        f"ErrorCode:int=0{rs}"
+        f"Dataset:DS_SCOR400V{rs}"
+        f"_RowType_{us}yy:string(10){us}tmGbn:string(10){us}aplyHp:string(10){us}acqHp:string(10){us}avgMrks:string(10){us}sumMrksAvg:string(10){us}totRank:string(10){rs}"
+        f"N{us}2026{us}20{us}15{us}15{us}4.35{us}4.24{us}5/80{rs}"
+    )
+    crs_ssv = (
+        f"SSV:utf-8{rs}"
+        f"ErrorCode:int=0{rs}"
+        f"Dataset:DS_SCOR300V1{rs}"
+        f"_RowType_{us}yy:string(10){us}tmGbn:string(10){us}scCd:string(20){us}scNm:string(40){us}hp:string(10){us}mrksGrdGbn:string(10){us}mrks:string(10){us}mrksDipsYn:string(4){rs}"
+        f"N{us}2026{us}20{us}CSE401{us}캡스톤디자인{us}3{us}A+{us}4.50{us}0{rs}"
+    )
+
+    callback_payload = {
+        "action_id": "act_portal_get_semester_grades_abc12345",
+        "session_id": "session_grade_1",
+        "success": True,
+        "original_message": "이번 학기 성적 나왔는지 확인해줘",
+        "client": "INTIP",
+        "data": {
+            "actionId": "act_portal_get_semester_grades_abc12345",
+            "yy": "2026",
+            "tmGbn": "20",
+            "semesterGradesSsv": sem_ssv,
+            "courseGradesSsv": crs_ssv,
+        },
+    }
+
+    captured_messages = []
+
+    with patch("app.orchestrator.engine.llm_client.stream_chat") as mock_stream:
+        async def mock_token_gen(messages):
+            captured_messages.extend(messages)
+            yield "2026년 2학기 성적이 공시되었습니다."
+
+        mock_stream.side_effect = mock_token_gen
+
+        response = client.post("/api/v1/chat/action-callback", json=callback_payload)
+        assert response.status_code == 200
+        text = response.text
+        assert "학기별·과목별 성적 조회 결과" in text
+        assert "캡스톤디자인" in text
+        assert "ACADEMIC_INFO" not in text
+        assert "DONE" in text
+
+    prompt_blob = str(captured_messages)
+    assert "캡스톤디자인" in prompt_blob
+    assert "A+" in prompt_blob
+    assert "성적 조회를 지원하지 않습니다" in prompt_blob

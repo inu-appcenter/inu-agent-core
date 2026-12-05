@@ -1850,6 +1850,8 @@ class AgentOrchestrator:
         act_id_lower = callback.action_id.lower()
         if any(kw in act_id_lower for kw in ["timetable", "sreg", "tlsn"]):
             domain = "TIMETABLE"
+        elif any(kw in act_id_lower for kw in ["grade", "mrks"]):
+            domain = "GRADE"
         elif any(kw in act_id_lower for kw in ["lms", "assign", "course"]):
             domain = "LMS"
         elif any(kw in act_id_lower for kw in ["library", "lib", "seat"]):
@@ -1943,6 +1945,11 @@ class AgentOrchestrator:
             ) if isinstance(data, dict) else []
             if not raw_courses:
                 is_empty_data = True
+        elif domain == "GRADE":
+            sem_grades = data.get("semesterGrades", []) if isinstance(data, dict) else []
+            crs_grades = data.get("courseGrades", []) if isinstance(data, dict) else []
+            if not sem_grades and not crs_grades:
+                is_empty_data = True
         elif domain == "LMS":
             events = data.get("events", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
             if not events:
@@ -1989,6 +1996,56 @@ class AgentOrchestrator:
                         tool_summary_lines.append(f"- {c_name}: 담당교수={prof}, 시간={time_str}, 강의실={room}")
             else:
                 tool_summary_lines.append("- 이번 학기 등록된 수강신청 내역이 없습니다.")
+
+        elif domain == "GRADE":
+            tool_summary_lines.append("\n[학교 종합정보시스템(ERP) 성적 공식 조회 데이터]:")
+            if isinstance(data, dict):
+                target_yy = data.get("targetYear", "")
+                target_tm = data.get("targetSemester", "")
+                sem_grades = data.get("semesterGrades") or []
+                crs_grades = data.get("courseGrades") or []
+                credit_sum = data.get("creditSummary") or {}
+
+                target_courses = [
+                    c for c in crs_grades
+                    if (not target_yy or c.get("year") == target_yy)
+                    and (not target_tm or c.get("semester") == target_tm)
+                ]
+                if target_yy and target_tm:
+                    from app.core.ssv_parser import format_tm_gbn
+                    term_label = f"{target_yy}년 {format_tm_gbn(target_tm)}"
+                    if target_courses:
+                        tool_summary_lines.append(f"- {term_label} 성적 공시 여부: 공시됨 ({len(target_courses)}과목)")
+                    else:
+                        tool_summary_lines.append(f"- {term_label} 성적 공시 여부: 아직 {term_label} 성적이 공시되지 않았습니다 (0과목).")
+
+                if credit_sum:
+                    tool_summary_lines.append(
+                        f"- 누적 취득학점 요약: 총 {credit_sum.get('totalCredits', '0')}학점 "
+                        f"(전공 {credit_sum.get('majorCredits', '0')}학점, 교양 {credit_sum.get('generalCredits', '0')}학점)"
+                    )
+
+                if sem_grades:
+                    tool_summary_lines.append("- 최근 학기별 성적:")
+                    for sg in sem_grades[-4:]:
+                        tool_summary_lines.append(
+                            f"  • {sg.get('semesterName')}: 신청 {sg.get('appliedCredits')}학점 / 취득 {sg.get('acquiredCredits')}학점, "
+                            f"평점평균 {sg.get('averageScore')} (누적 평점 {sg.get('cumulativeAverageScore')})"
+                        )
+
+                display_courses = target_courses if target_courses else crs_grades[-10:]
+                if display_courses:
+                    tool_summary_lines.append("- 과목별 성적 내역:")
+                    for cg in display_courses[:10]:
+                        tool_summary_lines.append(
+                            f"  • [{cg.get('semesterName')}] {cg.get('courseName')} ({cg.get('credits')}학점): "
+                            f"등급 {cg.get('grade') or '-'} (평점 {cg.get('score') or '-'})"
+                        )
+
+                tool_summary_lines.append(
+                    "- [응답 지침]: 위 공식 성적 조회 데이터를 바탕으로 이번 학기 성적 공시 여부와 성적 내역을 직접 안내하세요. "
+                    "절대로 '성적 조회를 지원하지 않습니다'라고 답하지 마세요."
+                )
 
         elif domain == "PORTAL":
             if isinstance(data, dict):

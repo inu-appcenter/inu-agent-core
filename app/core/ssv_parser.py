@@ -337,16 +337,27 @@ def _format_timetable_slots(time_info_raw: str) -> Tuple[str, str]:
     return ", ".join(t for t in time_parts if t), ", ".join(dedup_rooms)
 
 
+def format_tm_gbn(tm_gbn: str) -> str:
+    return {
+        "10": "1학기",
+        "20": "2학기",
+        "30": "여름학기",
+        "40": "겨울학기",
+    }.get(str(tm_gbn or "").strip(), f"{tm_gbn}학기" if tm_gbn else "")
+
+
 def parse_timetable_courses(data: Any) -> Optional[List[Dict[str, Any]]]:
     """
-    Parse DS_LIST timetable rows from an SSV envelope.
+    Parse DS_COUR760V2 or DS_LIST timetable rows from an SSV envelope.
     Excludes cancelled/deleted enrollments.
     """
     ssv, _, _ = _extract_ssv_envelope(data)
     if not ssv or "ErrorCode:int=0" not in ssv:
         return None
 
-    rows = parse_ssv_rows(ssv, "DS_LIST")
+    rows = parse_ssv_rows(ssv, "DS_COUR760V2")
+    if not rows:
+        rows = parse_ssv_rows(ssv, "DS_LIST")
     courses: List[Dict[str, Any]] = []
     for row in rows:
         status = row.get("delGbn", "신청").strip() or "신청"
@@ -357,8 +368,8 @@ def parse_timetable_courses(data: Any) -> Optional[List[Dict[str, Any]]]:
         if not course_name:
             continue
 
-        prof_name = row.get("profNm", "").strip()
-        time_info_raw = row.get("timeInfo", "").strip()
+        prof_name = _first_value(row, ["profEmpNm", "profNm"])
+        time_info_raw = _first_value(row, ["suupTime", "timeInfo"])
         formatted_time, formatted_room = _format_timetable_slots(time_info_raw)
 
         courses.append(
@@ -377,6 +388,89 @@ def parse_timetable_courses(data: Any) -> Optional[List[Dict[str, Any]]]:
     return courses
 
 
+def parse_grade_report(data: Any) -> Optional[Dict[str, Any]]:
+    """
+    Parse semesterGradesSsv (DS_SCOR400V), courseGradesSsv (DS_SCOR300V1),
+    and creditSummarySsv (DS_SCOR300V2) from an ERP batch envelope.
+    """
+    if isinstance(data, str) and data.strip().startswith("{"):
+        try:
+            data = json.loads(data.strip())
+        except Exception:
+            return None
+    if not isinstance(data, dict):
+        return None
+
+    sem_ssv = data.get("semesterGradesSsv") if isinstance(data.get("semesterGradesSsv"), str) else ""
+    crs_ssv = data.get("courseGradesSsv") if isinstance(data.get("courseGradesSsv"), str) else ""
+    credit_ssv = data.get("creditSummarySsv") if isinstance(data.get("creditSummarySsv"), str) else ""
+
+    has_valid_sem = bool(sem_ssv and "ErrorCode:int=0" in sem_ssv)
+    has_valid_crs = bool(crs_ssv and "ErrorCode:int=0" in crs_ssv)
+    if not has_valid_sem and not has_valid_crs:
+        return None
+
+    semester_grades: List[Dict[str, Any]] = []
+    if has_valid_sem:
+        for r in parse_ssv_rows(sem_ssv, "DS_SCOR400V"):
+            yy = r.get("yy", "").strip()
+            tm = r.get("tmGbn", "").strip()
+            semester_grades.append(
+                {
+                    "year": yy,
+                    "semester": tm,
+                    "semesterName": f"{yy}년 {format_tm_gbn(tm)}".strip(),
+                    "appliedCredits": r.get("aplyHp", "0").strip(),
+                    "acquiredCredits": r.get("acqHp", "0").strip(),
+                    "averageScore": r.get("avgMrks", "0.0").strip(),
+                    "cumulativeAverageScore": r.get("sumMrksAvg", "0.0").strip(),
+                    "rank": r.get("totRank", "").strip(),
+                }
+            )
+
+    course_grades: List[Dict[str, Any]] = []
+    if has_valid_crs:
+        for r in parse_ssv_rows(crs_ssv, "DS_SCOR300V1"):
+            yy = r.get("yy", "").strip()
+            tm = r.get("tmGbn", "").strip()
+            course_name = r.get("scNm", "").strip()
+            if not course_name:
+                continue
+            course_grades.append(
+                {
+                    "year": yy,
+                    "semester": tm,
+                    "semesterName": f"{yy}년 {format_tm_gbn(tm)}".strip(),
+                    "courseCode": r.get("scCd", "").strip(),
+                    "courseName": course_name,
+                    "credits": r.get("hp", "0").strip(),
+                    "grade": r.get("mrksGrdGbn", "").strip(),
+                    "score": r.get("mrks", "").replace(NULL_MARKER, "").strip(),
+                    "isExcluded": r.get("mrksDipsYn", "").strip() == "1",
+                }
+            )
+
+    credit_summary: Dict[str, str] = {}
+    if credit_ssv and "ErrorCode:int=0" in credit_ssv:
+        c_rows = parse_ssv_rows(credit_ssv, "DS_SCOR300V2")
+        if c_rows:
+            cr = c_rows[0]
+            credit_summary = {
+                "totalCredits": _first_value(cr, ["scoTot", "hpTot"]) or "0",
+                "majorCredits": cr.get("scoMj", "0").strip(),
+                "generalCredits": cr.get("scoCul", "0").strip(),
+            }
+
+    return {
+        "reportType": "GRADE_REPORT",
+        "targetYear": str(data.get("yy") or "").strip(),
+        "targetSemester": str(data.get("tmGbn") or "").strip(),
+        "semesterGrades": semester_grades,
+        "courseGrades": course_grades,
+        "creditSummary": credit_summary,
+    }
+
+
 def _has_ssv_payload(data: Any) -> bool:
     if isinstance(data, str):
         stripped = data.strip()
@@ -389,7 +483,10 @@ def _has_ssv_payload(data: Any) -> bool:
                 pass
         return True
     if isinstance(data, dict):
-        return any(key in data for key in ("ssv", "rawSsv", "timetableSsv"))
+        return any(
+            key in data
+            for key in ("ssv", "rawSsv", "timetableSsv", "semesterGradesSsv", "courseGradesSsv", "scholarshipSsv")
+        )
     return False
 
 
@@ -397,7 +494,7 @@ def normalize_action_callback_data(domain: str, data: Any) -> Tuple[Any, Optiona
     """
     Tolerant Reader for action callback payloads.
     - Passes through already-parsed structured JSON objects untouched.
-    - Parses raw Nexacro SSV strings or SSV envelopes for PORTAL and TIMETABLE.
+    - Parses raw Nexacro SSV strings or SSV envelopes for PORTAL, GRADE, and TIMETABLE.
     - Returns (normalized_data, error_message_if_invalid).
     """
     if not _has_ssv_payload(data):
@@ -409,6 +506,15 @@ def normalize_action_callback_data(domain: str, data: Any) -> Tuple[Any, Optiona
             return (
                 None,
                 "포털 ERP 세션이 만료되었거나 학적 데이터를 불러오지 못했습니다. 포털 연동을 다시 확인해 주세요.",
+            )
+        return parsed, None
+
+    if domain == "GRADE":
+        parsed = parse_grade_report(data)
+        if parsed is None:
+            return (
+                None,
+                "포털 ERP 세션이 만료되었거나 성적 데이터를 불러오지 못했습니다. 포털 연동을 다시 확인해 주세요.",
             )
         return parsed, None
 

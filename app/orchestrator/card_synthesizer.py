@@ -73,6 +73,8 @@ class CardSynthesizer:
             return cls._build_cafeteria_card(data)
         elif domain == "TIMETABLE":
             return cls._build_timetable_card(data)
+        elif domain == "GRADE":
+            return cls._build_grade_card(data)
         elif domain == "NOTICE":
             return cls._build_notice_card(data, query=query)
         elif domain == "SCHEDULE":
@@ -338,6 +340,60 @@ class CardSynthesizer:
             title="🍲 오늘의 학식 식단표",
             items=items,
             footer_text="식당 운영 상황에 따라 조기 품절될 수 있습니다.",
+        )
+
+    @classmethod
+    def _build_grade_card(cls, data: Optional[Any] = None) -> Optional[ListCard]:
+        if not data or not isinstance(data, dict):
+            return None
+
+        items: List[ListItem] = []
+        target_yy = data.get("targetYear", "")
+        target_tm = data.get("targetSemester", "")
+        crs_grades = data.get("courseGrades") or []
+        sem_grades = data.get("semesterGrades") or []
+
+        target_courses = [
+            c for c in crs_grades
+            if (not target_yy or c.get("year") == target_yy)
+            and (not target_tm or c.get("semester") == target_tm)
+        ]
+        display_courses = target_courses if target_courses else crs_grades[-5:]
+
+        for cg in display_courses[:5]:
+            if isinstance(cg, dict):
+                c_name = cg.get("courseName") or "과목"
+                sem_nm = cg.get("semesterName") or ""
+                credits = cg.get("credits") or "0"
+                grade = cg.get("grade") or "미공시"
+                score = cg.get("score") or ""
+                sub_parts = [p for p in (sem_nm, f"{credits}학점", f"평점 {score}" if score else "") if p]
+                items.append(
+                    ListItem(
+                        title=str(c_name),
+                        subtitle=" · ".join(sub_parts),
+                        tag=str(grade)[:6],
+                    )
+                )
+
+        if not items and sem_grades:
+            for sg in reversed(sem_grades[-4:]):
+                if isinstance(sg, dict):
+                    items.append(
+                        ListItem(
+                            title=str(sg.get("semesterName") or "학기 성적"),
+                            subtitle=f"취득 {sg.get('acquiredCredits', '0')}학점 · 평점 {sg.get('averageScore', '-')}",
+                            tag=str(sg.get("averageScore") or "-"),
+                        )
+                    )
+
+        if not items:
+            return None
+
+        return ListCard(
+            title="📊 학기별·과목별 성적 조회 결과",
+            items=items,
+            footer_text="인천대학교 포털 종합정보시스템(ERP) 공식 성적 데이터입니다.",
         )
 
     @classmethod
