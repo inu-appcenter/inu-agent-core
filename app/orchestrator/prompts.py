@@ -151,6 +151,10 @@ def get_tool_orchestration_prompt(client: str) -> str:
    - **내 맞춤 알림 및 데일리 브리프 설정 종합**: `action_my_settings`
    - **학칙 / 규정 / 졸업 요건**: `inuai_knowledge_search`
    - **학사일정 캘린더**: `api_getScheduleByMonth` (연도, 월)
+   - **인천대 사이트 능동 탐색 (STARinU 비교과·마일리지, 취업경력개발원, 국제교류원, 학과 페이지 등 정형 API에 없는 정보)**:
+     1. **STARinU / 비교과 프로그램 / 자율비교과 / 유니포인트·마일리지 / 6C 핵심역량** 질의는 `api_unifiedSearch`(일반 공지 검색)만으로는 실시간 모집 목록이나 개인 마일리지를 확인할 수 없습니다. 반드시 `campus_client_browse(url="https://starinu.inu.ac.kr/index.do?paramStart=paramStart", goal=...)`를 직접 호출하거나 `lookup_campus_sites` 후 `campus_client_browse`를 호출하세요.
+     2. 그 외 미지원 사이트는 `lookup_campus_sites`로 공식 사이트 URL과 인증 방식(`auth_type`: `NONE` / `PORTAL_SSO`)을 확인하세요.
+     3. `auth_type == "NONE"`인 공개 페이지는 `campus_web_fetch`로, `auth_type != "NONE"`인 로그인 필요 페이지는 `campus_client_browse`로 탐색하세요.
 
 9. **알림 및 설정 요청 시 불완전한 파라미터 처리 (Slot-Filling & Clarification Protocol)**:
    - 사용자가 알림이나 설정을 요청했으나 **'어떤 내용(주제/도메인)의 알림인지'** 명시하지 않은 불완전한 질문인 경우 (예: "매일 아침 8시30분에 알림 받고싶어", "알림 설정해줘"):

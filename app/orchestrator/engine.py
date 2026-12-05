@@ -27,11 +27,13 @@ from app.orchestrator.card_synthesizer import CardSynthesizer
 from app.orchestrator.router import AgentRouter
 from app.tools.base import BaseTool
 from app.tools.action_tool import ClientActionTool
+from app.tools.campus_client_browse import CampusClientBrowseTool
 from app.tools.registry import tool_registry
 from app.tools.coercer import SchemaCoercer
 from app.orchestrator.drill_down import DrillDownEvaluator
 from app.orchestrator.slot_filler import SlotFillingValidator
 from app.orchestrator.serializer import GenericMcpDataSerializer
+from app.orchestrator.session_store import action_session_store
 
 
 def resolve_tool_display_name(category: str, name: str) -> str:
@@ -52,6 +54,12 @@ def resolve_tool_display_name(category: str, name: str) -> str:
         return "학산도서관 내 좌석 정보"
     elif "lms_get_courses" in name_lower:
         return "이러닝(LMS) 수강 강좌 목록"
+    elif name_lower == "lookup_campus_sites":
+        return "인천대학교 공식 사이트 지도"
+    elif name_lower == "campus_web_fetch":
+        return "인천대학교 공개 웹페이지 탐색"
+    elif name_lower == "campus_client_browse":
+        return "인천대학교 인증 페이지 백그라운드 탐색"
 
     category_map = {
         "PORTAL": "포털 종합정보(ERP) 학적 데이터",
@@ -75,6 +83,7 @@ def resolve_tool_display_name(category: str, name: str) -> str:
         "CLUB": "교내 동아리 목록 정보",
         "LOST_PROPERTY": "학내 분실물 습득/신고 정보",
         "TIMETABLE_GAP": "시간표 공강 및 여유 시간 분석",
+        "CAMPUS_BROWSE": "인천대학교 사이트 능동 탐색",
     }
     if category in category_map:
         return category_map[category]
@@ -132,7 +141,7 @@ class AgentOrchestrator:
         core_categories = [
             "SEARCH", "PORTAL", "LMS", "DIRECTORY", "INU_AI_KNOWLEDGE", "LIBRARY",
             "CAFETERIA", "BUS", "TIMETABLE", "CAMPUS_WATCH", "NOTICE", "SCHEDULE",
-            "COURSE", "WEATHER", "CLUB", "LOST_PROPERTY"
+            "COURSE", "WEATHER", "CLUB", "LOST_PROPERTY", "CAMPUS_BROWSE"
         ]
         existing_cats = {t.category.upper() for t in candidate_tools}
         existing_tool_names = {t.name for t in candidate_tools}
@@ -165,13 +174,18 @@ class AgentOrchestrator:
             ("기숙사", "생활관", "사생", "배정 호실", "유니돔"): ["action_portal_get_dormitory_student_info"],
             ("외박", "외박 신청", "외박신청", "sleepover"): ["action_dorm_apply_sleepover"],
             ("내 좌석", "좌석 예약", "열람실 좌석 예약", "도서관 좌석 예약", "좌석 상태", "내 열람실", "배정된 좌석", "좌석 확인", "좌석 연장"): ["action_lib_get_my_seat"],
+            ("starinu", "스타인유", "비교과", "마일리지", "유니포인트", "자율비교과", "핵심역량", "6c"): ["lookup_campus_sites", "campus_client_browse"],
         }
         for keywords, tool_aliases in intent_tool_map.items():
             if any(kw in q_lower for kw in keywords):
-                for tool_alias in tool_aliases:
+                is_front_priority = "starinu" in keywords
+                for tool_alias in reversed(tool_aliases) if is_front_priority else tool_aliases:
                     target_t = tool_registry.get_tool(tool_alias)
                     if target_t and target_t.name not in existing_tool_names:
-                        candidate_tools.append(target_t)
+                        if is_front_priority:
+                            candidate_tools.insert(0, target_t)
+                        else:
+                            candidate_tools.append(target_t)
                         existing_tool_names.add(target_t.name)
 
         client_ctx = request.client_context or {}
@@ -237,6 +251,8 @@ class AgentOrchestrator:
         tool_summary_text = ""
         academic_data_dict = {}
         inuchat_rag_data = None
+        dispatched_browse_meta: Optional[Dict[str, Any]] = None
+        visited_browse_urls: List[str] = []
         executed_tool_signatures = set()
         successful_search_queries = set()
         failed_tool_categories: Dict[str, str] = {}
@@ -538,6 +554,31 @@ class AgentOrchestrator:
                                     "arguments": {},
                                 }
                             }]
+                    elif (
+                        has_action_runner
+                        and any(kw in q_lower for kw in ["starinu", "스타인유", "비교과", "마일리지", "유니포인트", "자율비교과", "핵심역량", "6c"])
+                        and "campus_client_browse" not in executed_tool_names
+                        and "CAMPUS_BROWSE" not in executed_categories
+                    ):
+                        browse_tool = tool_registry.get_tool("campus_client_browse")
+                        if browse_tool:
+                            logger.info("Deterministic Multi-Hop: Chaining to campus_client_browse for STARinU/extracurricular intent")
+                            yield AgentStreamEvent(
+                                event_type="THINKING",
+                                thinking="일반 공지 검색만으로는 STARinU 실시간 모집 목록과 개인 정보를 확인할 수 없어, 단말기 백그라운드 브라우저로 STARinU 사이트를 직접 탐색합니다.",
+                            )
+                            from uuid import uuid4
+                            tool_calls = [{
+                                "id": f"call_auto_starinu_{uuid4().hex[:6]}",
+                                "type": "function",
+                                "function": {
+                                    "name": browse_tool.name,
+                                    "arguments": {
+                                        "url": "https://starinu.inu.ac.kr/index.do?paramStart=paramStart",
+                                        "goal": request.message,
+                                    },
+                                }
+                            }]
                     else:
                         # No more tools needed, proceed to final response
                         break
@@ -708,6 +749,10 @@ class AgentOrchestrator:
                         inuchat_rag_data = rag_data
                     if raw_data:
                         last_tool_raw = raw_data
+                        if isinstance(raw_data, dict) and raw_data.get("_browse_action_dispatched"):
+                            dispatched_browse_meta = raw_data
+                            if raw_data.get("url"):
+                                visited_browse_urls.append(str(raw_data["url"]))
 
                 executed_categories.add(target_tool.category.upper())
                 executed_tool_names.add(target_tool.name)
@@ -763,6 +808,31 @@ class AgentOrchestrator:
                 break
 
             # On-demand P2P Action이 발송되었으면 추가 ReAct hop을 돌지 않고 즉시 클라이언트 콜백 대기로 전환
+            if dispatched_browse_meta and dispatched_browse_meta.get("session_id") and dispatched_browse_meta.get("action_id"):
+                safe_ctx = {
+                    k: v
+                    for k, v in (request.client_context or {}).items()
+                    if k not in ("auth", "authorization", "accessToken", "access_token", "token", "jwt")
+                }
+                await action_session_store.save(
+                    session_id=str(dispatched_browse_meta["session_id"]),
+                    action_id=str(dispatched_browse_meta["action_id"]),
+                    state={
+                        "original_message": request.message,
+                        "messages": messages,
+                        "hop": hop + 1,
+                        "visited_urls": visited_browse_urls,
+                        "tool_summary_text": tool_summary_text,
+                        "client": request.client,
+                        "client_context": safe_ctx,
+                    },
+                )
+                logger.info(
+                    f"[BROWSE_SUSPENDED] Saved state for session={dispatched_browse_meta['session_id']} "
+                    f"action={dispatched_browse_meta['action_id']} hop={hop + 1}"
+                )
+                break
+
             if has_action_runner and any(c != "TIMETABLE" for c in emitted_actions):
                 logger.info(f"P2P action(s) {list(emitted_actions)} dispatched. Breaking ReAct loop to await client callback.")
                 break
@@ -1036,6 +1106,101 @@ class AgentOrchestrator:
                 clarif_text,
                 None,
                 None,
+            )
+            return
+
+        # Case A-0: Authenticated Client Background Browse Tool (STARinU, Portal, LMS, etc.)
+        if isinstance(tool, CampusClientBrowseTool):
+            yield (
+                AgentStreamEvent(
+                    event_type="STATUS",
+                    status_id=tool_id,
+                    status_title=f"{tool_display_name} 준비 중...",
+                    status_category=tool.category,
+                    status_state="running",
+                ),
+                "",
+                None,
+                None,
+            )
+            client_ctx = request.client_context or {}
+            is_app = bool(client_ctx.get("isApp", False))
+            has_action_runner = bool(
+                client_ctx.get("hasActionRunner")
+                or client_ctx.get("hasExtension")
+                or is_app
+            )
+            target_url = str((tool_args or {}).get("url") or "").strip()
+            browse_goal = str((tool_args or {}).get("goal") or "페이지 주요 정보 확인").strip()
+
+            if not has_action_runner:
+                yield (
+                    AgentStreamEvent(
+                        event_type="STATUS",
+                        status_id=tool_id,
+                        status_title=f"{tool_display_name} (로그인 환경 필요)",
+                        status_category=tool.category,
+                        status_state="completed",
+                    ),
+                    (
+                        f"\n[CAMPUS_BROWSE_AUTH_REQUIRED]: '{target_url}' 페이지는 인천대학교 통합 로그인이 필요합니다. "
+                        "현재 환경(일반 웹)에서는 단말기 백그라운드 탐색기를 사용할 수 없으므로, "
+                        "인천대 캠퍼스 Chrome 확장 프로그램 또는 인팁 앱에서 이용하거나 해당 URL에 직접 접속해 확인하도록 안내하세요.\n"
+                    ),
+                    None,
+                    None,
+                )
+                return
+
+            action_instruction = await tool.execute({"url": target_url, "goal": browse_goal}, exec_context)
+            if isinstance(action_instruction, dict) and "error" in action_instruction:
+                yield (
+                    AgentStreamEvent(
+                        event_type="STATUS",
+                        status_id=tool_id,
+                        status_title=f"{tool_display_name} URL 검증 실패",
+                        status_category=tool.category,
+                        status_state="failed",
+                    ),
+                    f"\n[CAMPUS_BROWSE_ERROR]: {action_instruction['error']}\n",
+                    None,
+                    None,
+                )
+                return
+
+            from uuid import uuid4
+            resolved_session_id = getattr(request, "session_id", None) or f"sess_{uuid4().hex[:8]}"
+            action_instruction.session_id = resolved_session_id
+
+            yield (
+                AgentStreamEvent(event_type="ACTION_REQUIRED", action=action_instruction),
+                "",
+                None,
+                None,
+            )
+            emitted_actions.add("CAMPUS_BROWSE")
+
+            yield (
+                AgentStreamEvent(
+                    event_type="STATUS",
+                    status_id=tool_id,
+                    status_title=f"{tool_display_name} 실행 중...",
+                    status_category=tool.category,
+                    status_state="running",
+                ),
+                (
+                    f"\n[CAMPUS_BROWSE_DISPATCHED]: 단말기 백그라운드 브라우저에 '{target_url}' "
+                    f"(목적: {browse_goal}) 탐색 지침을 전달했습니다.\n"
+                ),
+                None,
+                None,
+                {
+                    "_browse_action_dispatched": True,
+                    "action_id": action_instruction.action_id,
+                    "session_id": resolved_session_id,
+                    "url": target_url,
+                    "goal": browse_goal,
+                },
             )
             return
 
@@ -1704,16 +1869,24 @@ class AgentOrchestrator:
                 elif res is not None:
                     if hasattr(res, "model_dump"):
                         res = res.model_dump()
-                    summary_out, status_state, status_title, ac_data_out, tool_data = (
-                        GenericMcpDataSerializer.serialize_for_llm(
-                            tool_name=tool.name,
-                            tool_category=tool.category,
-                            tool_display_name=tool_display_name,
-                            raw_res=res,
-                            args=final_args,
-                            bus_meta=bus_meta,
+                    if tool.category == "CAMPUS_BROWSE" and isinstance(res, dict):
+                        summary_out = "\n[인천대학교 사이트 능동 탐색 결과]:\n" + json.dumps(
+                            res, ensure_ascii=False, indent=2
+                        )[:3800] + "\n"
+                        status_state = "completed"
+                        status_title = f"{tool_display_name} 확인 완료"
+                        tool_data = res
+                    else:
+                        summary_out, status_state, status_title, ac_data_out, tool_data = (
+                            GenericMcpDataSerializer.serialize_for_llm(
+                                tool_name=tool.name,
+                                tool_category=tool.category,
+                                tool_display_name=tool_display_name,
+                                raw_res=res,
+                                args=final_args,
+                                bus_meta=bus_meta,
+                            )
                         )
-                    )
             except Exception as ex:
                 ex_msg = str(ex).strip()
                 ex_detail = f"{type(ex).__name__}: {ex_msg}" if ex_msg else type(ex).__name__
@@ -1848,6 +2021,11 @@ class AgentOrchestrator:
         )
 
         act_id_lower = callback.action_id.lower()
+        is_browse_action = act_id_lower.startswith("act_browse_") or "starinu" in act_id_lower
+        if is_browse_action:
+            async for ev in self._resume_browse_action(callback):
+                yield ev
+            return
         if any(kw in act_id_lower for kw in ["timetable", "sreg", "tlsn"]):
             domain = "TIMETABLE"
         elif any(kw in act_id_lower for kw in ["grade", "mrks"]):
@@ -2307,6 +2485,243 @@ class AgentOrchestrator:
             yield AgentStreamEvent(event_type="DONE")
         except Exception as e:
             logger.error(f"[ACTION_RESUME_ERROR] Synthesis error: {e}", exc_info=True)
+            yield AgentStreamEvent(event_type="ERROR", error=str(e))
+
+    async def _resume_browse_action(
+        self,
+        callback: ChatActionCallbackRequest,
+    ) -> AsyncGenerator[AgentStreamEvent, None]:
+        """
+        Resumes a suspended multi-hop campus browse flow after the client returns a BROWSER_SNAPSHOT.
+        Supports further autonomous hops (up to hop 3) or final grounded synthesis.
+        """
+        status_id = "tool_campus_browse"
+        if not callback.success:
+            err_msg = callback.error_message or "학교 웹사이트 백그라운드 탐색 중 오류가 발생했습니다."
+            err_code_upper = str(callback.error_code or "").upper()
+            if err_code_upper in ("AUTH_REQUIRED", "NO_CREDENTIALS") or "로그인이 필요" in err_msg:
+                yield AgentStreamEvent(
+                    event_type="STATUS",
+                    status_id=status_id,
+                    status_title="인천대학교 통합 로그인 필요",
+                    status_category="CAMPUS_BROWSE",
+                    status_state="completed",
+                )
+                yield AgentStreamEvent(
+                    event_type="TOKEN",
+                    content="해당 페이지 탐색을 위해 인천대학교 포털 계정 연동(로그인)이 필요합니다. 로그인 후 다시 시도해 주세요.",
+                )
+                yield AgentStreamEvent(event_type="DONE")
+                return
+
+            yield AgentStreamEvent(
+                event_type="STATUS",
+                status_id=status_id,
+                status_title="사이트 백그라운드 탐색 실패",
+                status_category="CAMPUS_BROWSE",
+                status_state="failed",
+            )
+            yield AgentStreamEvent(
+                event_type="TOKEN",
+                content=f"웹페이지 탐색 중 오류가 발생했습니다: {err_msg}",
+            )
+            yield AgentStreamEvent(event_type="DONE")
+            return
+
+        yield AgentStreamEvent(
+            event_type="STATUS",
+            status_id=status_id,
+            status_title="백그라운드 페이지 스냅샷 수신 완료",
+            status_category="CAMPUS_BROWSE",
+            status_state="completed",
+        )
+
+        raw_snapshot = callback.data if callback.data is not None else {}
+        if isinstance(raw_snapshot, (dict, list)):
+            snapshot_str = json.dumps(raw_snapshot, ensure_ascii=False)
+        else:
+            snapshot_str = str(raw_snapshot)
+        sanitized_snapshot = sanitize_text(snapshot_str)[:4000]
+
+        saved_state: Optional[Dict[str, Any]] = None
+        if callback.session_id:
+            saved_state = await action_session_store.load(callback.session_id, callback.action_id)
+            if saved_state:
+                await action_session_store.delete(callback.session_id, callback.action_id)
+
+        orig_query = (
+            (saved_state or {}).get("original_message")
+            or callback.original_message
+            or "수집된 학교 웹페이지 정보를 요약해줘."
+        )
+        prior_summary = str((saved_state or {}).get("tool_summary_text") or "")
+        visited_urls: List[str] = list((saved_state or {}).get("visited_urls") or [])
+        current_hop: int = int((saved_state or {}).get("hop") or 1)
+        accumulated_summary = f"{prior_summary}\n[단말기 백그라운드 탐색 스냅샷]:\n{sanitized_snapshot}\n"
+
+        if saved_state and isinstance(saved_state.get("messages"), list) and current_hop < 3:
+            messages: List[Dict[str, Any]] = list(saved_state["messages"])
+            # Attach snapshot to the last tool_call_id if present, otherwise append as user observation
+            last_tc_id = None
+            for msg in reversed(messages):
+                if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("tool_calls"):
+                    last_tc_id = msg["tool_calls"][-1].get("id")
+                    break
+            if last_tc_id:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": last_tc_id,
+                    "name": "campus_client_browse",
+                    "content": sanitized_snapshot,
+                })
+            else:
+                messages.append({
+                    "role": "user",
+                    "content": f"[단말기 탐색 결과]:\n{sanitized_snapshot}",
+                })
+
+            browse_tools = [
+                t for t in [
+                    tool_registry.get_tool("lookup_campus_sites"),
+                    tool_registry.get_tool("campus_web_fetch"),
+                    tool_registry.get_tool("campus_client_browse"),
+                ] if t is not None
+            ]
+            openai_tools = [t.get_schema() for t in browse_tools]
+
+            max_continue_hops = 3 - current_hop
+            for step in range(max_continue_hops):
+                response = None
+                try:
+                    response = await llm_client.chat_with_tools(
+                        messages=messages,
+                        tools=openai_tools,
+                        tool_choice="auto",
+                        temperature=0.1,
+                    )
+                except Exception as ex:
+                    logger.warning(f"[BROWSE_RESUME] chat_with_tools failed at step {step}: {ex}")
+                    break
+
+                if not response:
+                    break
+                thought = response.get("thought") or ""
+                if thought:
+                    yield AgentStreamEvent(event_type="THINKING", thinking=thought)
+
+                tool_calls = response.get("tool_calls") or []
+                if not tool_calls:
+                    break
+
+                raw_msg = response.get("raw_message") or {
+                    "role": "assistant",
+                    "content": response.get("content") or "",
+                    "tool_calls": tool_calls,
+                }
+                messages.append(raw_msg)
+
+                dispatched_next = False
+                for tc in tool_calls:
+                    tc_id = tc.get("id")
+                    fn = tc.get("function", {})
+                    fn_name = fn.get("name", "")
+                    fn_args = fn.get("arguments", {})
+                    if isinstance(fn_args, str):
+                        try:
+                            fn_args = json.loads(fn_args)
+                        except Exception:
+                            fn_args = {}
+
+                    target_tool = tool_registry.get_tool(fn_name)
+                    if not target_tool:
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "name": fn_name,
+                            "content": json.dumps({"error": f"Tool {fn_name} not found"}, ensure_ascii=False),
+                        })
+                        continue
+
+                    if isinstance(target_tool, CampusClientBrowseTool):
+                        next_url = str((fn_args or {}).get("url") or "").strip()
+                        next_goal = str((fn_args or {}).get("goal") or "세부 페이지 확인").strip()
+                        instr = await target_tool.execute({"url": next_url, "goal": next_goal}, {})
+                        if isinstance(instr, dict) and "error" in instr:
+                            messages.append({
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "name": fn_name,
+                                "content": json.dumps(instr, ensure_ascii=False),
+                            })
+                            continue
+
+                        from uuid import uuid4
+                        next_session_id = callback.session_id or f"sess_{uuid4().hex[:8]}"
+                        instr.session_id = next_session_id
+                        if next_url:
+                            visited_urls.append(next_url)
+
+                        await action_session_store.save(
+                            session_id=next_session_id,
+                            action_id=instr.action_id,
+                            state={
+                                "original_message": orig_query,
+                                "messages": messages,
+                                "hop": current_hop + step + 1,
+                                "visited_urls": visited_urls,
+                                "tool_summary_text": accumulated_summary,
+                                "client": callback.client,
+                                "client_context": (saved_state or {}).get("client_context") or {},
+                            },
+                        )
+                        yield AgentStreamEvent(event_type="ACTION_REQUIRED", action=instr)
+                        yield AgentStreamEvent(event_type="DONE")
+                        dispatched_next = True
+                        break
+
+                    # Execute server-side browse/directory tools inline
+                    res = await target_tool.execute(fn_args or {}, {"client": callback.client})
+                    res_str = json.dumps(res, ensure_ascii=False)[:3500]
+                    accumulated_summary += f"\n[{target_tool.name} 결과]:\n{res_str}\n"
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "name": fn_name,
+                        "content": res_str,
+                    })
+
+                if dispatched_next:
+                    return
+
+        cb_is_app = bool((callback.client_context or (saved_state or {}).get("client_context") or {}).get("isApp", False))
+        system_prompt = get_system_prompt_for_client(
+            callback.client, tool_summary=accumulated_summary, is_app=cb_is_app
+        )
+        synthesis_messages: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        if callback.history:
+            for h in callback.history[-6:]:
+                role = getattr(h, "role", None) or (h.get("role") if isinstance(h, dict) else "user")
+                content = getattr(h, "content", None) or (h.get("content") if isinstance(h, dict) else "")
+                if content:
+                    synthesis_messages.append({
+                        "role": "assistant" if role == "assistant" else "user",
+                        "content": content,
+                    })
+        synthesis_messages.append({"role": "user", "content": orig_query})
+
+        try:
+            tokens_emitted = 0
+            async for token in llm_client.stream_chat(messages=synthesis_messages):
+                tokens_emitted += 1
+                yield AgentStreamEvent(event_type="TOKEN", content=token)
+            if tokens_emitted == 0:
+                yield AgentStreamEvent(
+                    event_type="TOKEN",
+                    content="수집된 페이지 정보를 바탕으로 안내를 완료했습니다.",
+                )
+            yield AgentStreamEvent(event_type="DONE")
+        except Exception as e:
+            logger.error(f"[BROWSE_RESUME_ERROR] Synthesis error: {e}", exc_info=True)
             yield AgentStreamEvent(event_type="ERROR", error=str(e))
 
 

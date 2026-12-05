@@ -22,6 +22,9 @@ from app.tools.notification_tools import (
     MySettingsTool,
 )
 from app.tools.mcp_connector import McpConnector, McpRemoteTool
+from app.tools.campus_site_directory import CampusSiteDirectoryTool
+from app.tools.campus_web_fetch import CampusWebFetchTool
+from app.tools.campus_client_browse import CampusClientBrowseTool
 
 class ToolRegistry:
     def __init__(self):
@@ -215,6 +218,10 @@ class ToolRegistry:
         self.register(DailyBriefTool())
         self.register(NoticeKeywordTool())
         self.register(MySettingsTool())
+        # 4-1. Register INU Site Directory & Agentic Browse Tools
+        self.register(CampusSiteDirectoryTool())
+        self.register(CampusWebFetchTool())
+        self.register(CampusClientBrowseTool())
         # 5. Register Client Action Tools
         self.register_client_action_rules()
         # 6. Register OpenAPI Tools
