@@ -755,6 +755,30 @@ class AgentOrchestrator:
                 thinking="인천대학교 공식 학칙 및 졸업 규정 지식베이스의 정확한 내용을 전달합니다.",
             )
 
+            cached_answer = (
+                str(inuchat_rag_data.get("rag_answer") or "").strip()
+                if isinstance(inuchat_rag_data, dict)
+                else ""
+            )
+            if cached_answer:
+                yield AgentStreamEvent(event_type="TOKEN", content=cached_answer)
+                cached_citations = (
+                    inuchat_rag_data.get("citations") or []
+                    if isinstance(inuchat_rag_data, dict)
+                    else []
+                )
+                if cached_citations and "INU_AI_KNOWLEDGE" not in emitted_cards:
+                    card = CardSynthesizer.synthesize_for_domain(
+                        domain="INU_AI_KNOWLEDGE",
+                        data={"citations": cached_citations, "rag_answer": cached_answer},
+                        query=request.message,
+                    )
+                    if card:
+                        yield AgentStreamEvent(event_type="CARD", card=card)
+                        emitted_cards.add("INU_AI_KNOWLEDGE")
+                yield AgentStreamEvent(event_type="DONE")
+                return
+
             # Build enriched question with anonymized academic context (Strict Zero-PII)
             clean_message = sanitize_text(request.message)
             inu_question = clean_message

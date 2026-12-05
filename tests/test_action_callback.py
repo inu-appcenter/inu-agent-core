@@ -813,3 +813,59 @@ async def test_empty_exception_message_preserves_exception_type():
     with patch("httpx.AsyncClient.get", side_effect=httpx.ReadTimeout("")):
         api_res = await openapi_tool.execute({}, {})
     assert "ReadTimeout" in api_res["error"]
+
+
+@pytest.mark.asyncio
+async def test_inuchat_passthrough_reuses_cached_rag_answer_without_double_call():
+    """
+    Verify pure INUChat query reuses rag_answer from Case C execute()
+    without calling stream_execute() a second time.
+    """
+    from app.tools.registry import tool_registry
+
+    inuchat_tool = tool_registry.get_tool("inuai_knowledge_search")
+    assert inuchat_tool is not None
+
+    mock_tool_call = {
+        "id": "call_inuchat_1",
+        "type": "function",
+        "function": {
+            "name": "inuai_knowledge_search",
+            "arguments": {"question": "졸업 요건 알려줘"},
+        },
+    }
+
+    with patch("app.orchestrator.engine.llm_client.stream_chat_with_tools") as mock_tool_stream, \
+         patch.object(
+             inuchat_tool,
+             "execute",
+             new=AsyncMock(
+                 return_value={
+                     "success": True,
+                     "data": {
+                         "rag_answer": "총 졸업이수학점은 130학점입니다.",
+                         "question": "졸업 요건 알려줘",
+                         "citations": [{"title": "학사규정", "url": "https://www.inu.ac.kr/rule"}],
+                     },
+                 }
+             ),
+         ) as mock_exec, \
+         patch.object(inuchat_tool, "stream_execute") as mock_stream_exec:
+
+        async def tool_gen(*args, **kwargs):
+            yield ("done", {"thought": "학칙 검색", "content": "", "tool_calls": [mock_tool_call]})
+
+        async def second_tool_gen(*args, **kwargs):
+            yield ("done", {"thought": "", "content": "", "tool_calls": []})
+
+        mock_tool_stream.side_effect = [tool_gen(), second_tool_gen()]
+
+        response = client.post(
+            "/api/v1/chat/stream",
+            json={"message": "졸업 요건 알려줘", "client": "INTIP"},
+        )
+        assert response.status_code == 200
+        assert "총 졸업이수학점은 130학점입니다." in response.text
+        assert "DONE" in response.text
+        mock_exec.assert_called_once()
+        mock_stream_exec.assert_not_called()
