@@ -61,11 +61,12 @@ class OpenApiTool(BaseTool):
 
         # 2. Path parameter substitution (e.g. /api/timetables/{timeTableId})
         path_vars = re.findall(r"\{([a-zA-Z0-9_]+)\}", self.path)
+        declared_props = (self.parameters_schema or {}).get("properties") or {}
         query_params = {}
         for k, v in coerced_arguments.items():
             if k in path_vars:
                 url_path = url_path.replace(f"{{{k}}}", str(v))
-            else:
+            elif not declared_props or k in declared_props:
                 query_params[k] = v
 
         full_url = f"{base_url}{url_path}"
@@ -94,14 +95,24 @@ class OpenApiTool(BaseTool):
 
         logger.info(f"Executing OpenApiTool [{self.name}]: {self.method} {full_url} (Auth: {bool(clean_token)})")
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        timeout_sec = 20.0 if (self.category == "SEARCH" or "unified" in self.name.lower()) else 15.0
+        async with httpx.AsyncClient(timeout=timeout_sec) as client:
             try:
-                if self.method == "GET":
-                    response = await client.get(full_url, params=query_params, headers=headers)
-                elif self.method == "POST":
-                    response = await client.post(full_url, json=query_params, headers=headers)
-                else:
-                    response = await client.request(self.method, full_url, params=query_params, headers=headers)
+                async def _send(req_headers: Dict[str, str]) -> httpx.Response:
+                    if self.method == "GET":
+                        return await client.get(full_url, params=query_params, headers=req_headers)
+                    elif self.method == "POST":
+                        return await client.post(full_url, json=query_params, headers=req_headers)
+                    return await client.request(self.method, full_url, params=query_params, headers=req_headers)
+
+                try:
+                    response = await _send(headers)
+                except (httpx.ReadTimeout, httpx.ConnectTimeout) as timeout_err:
+                    if self.method == "GET":
+                        logger.warning(f"OpenApiTool [{self.name}] timed out ({type(timeout_err).__name__}), retrying once...")
+                        response = await _send(headers)
+                    else:
+                        raise
 
                 # Fallback: if 401 with token, retry once without auth headers
                 if response.status_code == 401 and clean_token:
@@ -109,12 +120,7 @@ class OpenApiTool(BaseTool):
                     headers_no_auth = dict(headers)
                     headers_no_auth.pop("Auth", None)
                     headers_no_auth.pop("Authorization", None)
-                    if self.method == "GET":
-                        response = await client.get(full_url, params=query_params, headers=headers_no_auth)
-                    elif self.method == "POST":
-                        response = await client.post(full_url, json=query_params, headers=headers_no_auth)
-                    else:
-                        response = await client.request(self.method, full_url, params=query_params, headers=headers_no_auth)
+                    response = await _send(headers_no_auth)
 
                 if response.status_code >= 400:
                     logger.warning(f"OpenApiTool [{self.name}] failed with status {response.status_code}: {response.text}")
@@ -411,6 +417,9 @@ class OpenApiConnector:
                         prop_def["description"] = f"{prop_def['description']} (허용 값: {', '.join(map(str, clean_enum[:10]))})".strip()
             if "default" in p_schema:
                 prop_def["default"] = p_schema["default"]
+            for constraint_key in ("minimum", "maximum", "minLength", "maxLength"):
+                if constraint_key in p_schema:
+                    prop_def[constraint_key] = p_schema[constraint_key]
 
             properties[p_name] = prop_def
             if p.get("required") and p_name not in required:

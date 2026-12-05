@@ -221,7 +221,7 @@ class SchemaCoercer:
             p_enum = prop.get("enum")
             p_desc = str(prop.get("description", "")).lower()
 
-            # 1. Type Coercion: Integer
+            # 1. Type Coercion: Integer / Number + JSON Schema bounds
             if p_type == "integer" and val is not None:
                 if str(val).strip().upper() in ["TODAY", "오늘", "NOW", "지금"]:
                     # If parameter is related to day of week, coerce to KST weekday (1=Mon ... 7=Sun)
@@ -234,6 +234,20 @@ class SchemaCoercer:
                         coerced[param] = int(val)
                     except (ValueError, TypeError):
                         logger.debug(f"SchemaCoercer: could not coerce {param}={val} to integer")
+                if isinstance(coerced[param], int):
+                    if prop.get("minimum") is not None and coerced[param] < int(prop["minimum"]):
+                        coerced[param] = int(prop["minimum"])
+                    if prop.get("maximum") is not None and coerced[param] > int(prop["maximum"]):
+                        coerced[param] = int(prop["maximum"])
+            elif p_type == "number" and val is not None:
+                try:
+                    coerced[param] = float(val)
+                    if prop.get("minimum") is not None and coerced[param] < float(prop["minimum"]):
+                        coerced[param] = float(prop["minimum"])
+                    if prop.get("maximum") is not None and coerced[param] > float(prop["maximum"]):
+                        coerced[param] = float(prop["maximum"])
+                except (ValueError, TypeError):
+                    logger.debug(f"SchemaCoercer: could not coerce {param}={val} to number")
 
             # 2. Type Coercion: Boolean
             elif p_type == "boolean" and val is not None:
@@ -312,4 +326,15 @@ class SchemaCoercer:
                             coerced[param] = fallback
                             break
 
-        return coerced
+            # 5. Generic sort parameter normalization (when default or enum expects date/view)
+            if param == "sort" and isinstance(coerced.get(param), str) and (
+                prop.get("default") == "date" or (p_enum and "date" in p_enum)
+            ):
+                sort_clean = coerced[param].strip().lower()
+                if sort_clean in ("latest", "recent", "newest", "desc", "date", "최신", "최신순", "날짜", "날짜순"):
+                    coerced[param] = "date"
+                elif sort_clean in ("views", "view", "popular", "view_count", "조회", "조회수", "조회순", "인기순"):
+                    coerced[param] = "view"
+
+        # Strip undeclared parameters when schema defines explicit properties
+        return {k: v for k, v in coerced.items() if k in properties}

@@ -80,9 +80,14 @@ class McpRemoteTool(BaseTool):
 
         logger.info(f"Executing McpRemoteTool [{self.name}] on {self.mcp_url} (Auth: {bool(clean_token)})")
 
-        async with httpx.AsyncClient(timeout=12.0) as client:
+        timeout_sec = 20.0 if (self.category == "SEARCH" or "unified" in self.name.lower()) else 15.0
+        async with httpx.AsyncClient(timeout=timeout_sec) as client:
             try:
-                resp = await client.post(self.mcp_url, json=payload, headers=headers)
+                try:
+                    resp = await client.post(self.mcp_url, json=payload, headers=headers)
+                except (httpx.ReadTimeout, httpx.ConnectTimeout) as timeout_err:
+                    logger.warning(f"MCP remote tool [{self.name}] timed out ({type(timeout_err).__name__}), retrying once...")
+                    resp = await client.post(self.mcp_url, json=payload, headers=headers)
                 if resp.status_code == 401 and clean_token:
                     logger.info(f"MCP remote tool [{self.name}] got 401 with token. Retrying without Auth headers...")
                     headers_no_auth = {"Content-Type": "application/json", "Accept": "application/json"}
