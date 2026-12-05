@@ -260,3 +260,104 @@ async def test_starinu_query_chains_client_browse_even_if_llm_picks_unified_sear
     assert dispatched_action["auth_domain"] == "STARINU"
     assert dispatched_action["protocol"] == "BROWSER_SNAPSHOT"
     assert "starinu.inu.ac.kr" in dispatched_action["request"]["url"]
+
+
+@pytest.mark.asyncio
+async def test_browse_auth_required_emits_portal_auth_card():
+    callback_payload = {
+        "action_id": "act_browse_starinu_authwall",
+        "session_id": "sess_auth_card",
+        "success": False,
+        "error_code": "AUTH_REQUIRED",
+        "error_message": "인천대학교 포털 계정 연동이 필요합니다.",
+        "original_message": "STARinU에서 지금 모집 중인 비교과 프로그램 확인해줘",
+        "client": "WEB",
+    }
+
+    resp = client.post("/api/v1/chat/action-callback", json=callback_payload)
+    assert resp.status_code == 200
+    assert "CARD" in resp.text
+    assert "포털 계정 연동하기" in resp.text
+    assert "DONE" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_starinu_landing_page_chains_hop2_automatically():
+    action_session_store._redis_unavailable = True
+    await action_session_store.save(
+        session_id="sess_starinu_hop2",
+        action_id="act_browse_starinu_hop1",
+        state={
+            "original_message": "STARinU에서 지금 모집 중인 비교과 프로그램 확인해줘",
+            "messages": [
+                {"role": "user", "content": "STARinU에서 지금 모집 중인 비교과 프로그램 확인해줘"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_hop1",
+                            "type": "function",
+                            "function": {
+                                "name": "campus_client_browse",
+                                "arguments": {
+                                    "url": "https://starinu.inu.ac.kr/index.do?paramStart=paramStart",
+                                    "goal": "모집 중인 비교과 확인",
+                                },
+                            },
+                        }
+                    ],
+                },
+            ],
+            "hop": 1,
+            "visited_urls": ["https://starinu.inu.ac.kr/index.do?paramStart=paramStart"],
+            "tool_summary_text": "",
+            "client": "WEB",
+            "client_context": {"hasExtension": True},
+        },
+    )
+
+    callback_payload = {
+        "action_id": "act_browse_starinu_hop1",
+        "session_id": "sess_starinu_hop2",
+        "success": True,
+        "original_message": "STARinU에서 지금 모집 중인 비교과 프로그램 확인해줘",
+        "client": "WEB",
+        "data": {
+            "url": "https://starinu.inu.ac.kr/index.do?paramStart=paramStart",
+            "title": "STARinU",
+            "text": "STARinU 메인 메뉴",
+            "links": [
+                {
+                    "text": "교내비교과",
+                    "url": "https://starinu.inu.ac.kr/menu/redirect.do?url=/ptfol/html/imng_html.do",
+                },
+                {
+                    "text": "자율비교과",
+                    "url": "https://starinu.inu.ac.kr/menu/redirect.do?url=/ptfol/imng/outsiNsbjt/findOutsiNsbjtTotalBoardList.do",
+                },
+            ],
+        },
+    }
+
+    with patch("app.orchestrator.engine.llm_client.chat_with_tools", new_callable=AsyncMock) as mock_tools:
+        mock_tools.return_value = {
+            "thought": "메뉴를 확인했습니다.",
+            "content": "",
+            "tool_calls": [],
+        }
+
+        resp = client.post("/api/v1/chat/action-callback", json=callback_payload)
+        assert resp.status_code == 200
+
+    hop2_action = None
+    for line in resp.text.splitlines():
+        if line.startswith("data: "):
+            ev = json.loads(line[6:])
+            if ev.get("event_type") == "ACTION_REQUIRED":
+                hop2_action = ev["action"]
+                break
+
+    assert hop2_action is not None
+    assert hop2_action["auth_domain"] == "STARINU"
+    assert "/ptfol/html/imng_html.do" in hop2_action["request"]["url"]
