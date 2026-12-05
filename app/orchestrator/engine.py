@@ -200,7 +200,9 @@ class AgentOrchestrator:
             if dl_tool:
                 candidate_tools = [
                     t for t in candidate_tools
-                    if t.name not in (dl_tool.name, "api_getSyllabus")
+                    if t.name == dl_tool.name or (
+                        t.category.upper() != "COURSE" and "syllabus" not in t.name.lower()
+                    )
                 ]
                 candidate_tools.insert(0, dl_tool)
                 existing_tool_names.add(dl_tool.name)
@@ -370,7 +372,15 @@ class AgentOrchestrator:
                         advisor_name = acad_disp.get("advisorProfessorName") or acad_disp.get("profNm")
 
                 # Deterministic Multi-Hop 2: 강의계획서 질의 시 개설강좌 ID 확보 후 api_getSyllabus 미실행 상태면 자동 연쇄 호출
-                is_syllabus_query = any(kw in request.message for kw in ["강의계획서", "실라버스", "수업계획", "주차별", "평가비율", "평가 비율", "수업 계획", "교재"])
+                # (단, PDF 다운로드/저장 요청은 ClientActionTool action_portal_download_syllabus로 처리하므로 제외)
+                is_syllabus_dl = (
+                    any(kw in request.message.lower() for kw in ["강의계획서", "실라버스", "수업계획", "syllabus"])
+                    and any(kw in request.message.lower() for kw in ["다운로드", "다운", "pdf", "저장", "다운받"])
+                )
+                is_syllabus_query = (
+                    not is_syllabus_dl
+                    and any(kw in request.message for kw in ["강의계획서", "실라버스", "수업계획", "주차별", "평가비율", "평가 비율", "수업 계획", "교재"])
+                )
                 target_cid = academic_data_dict.get("courseOfferingId")
 
                 if is_contact_query and advisor_name and "DIRECTORY" not in executed_categories and "api_directory" not in executed_tool_names:
@@ -525,8 +535,14 @@ class AgentOrchestrator:
                     # If the user asked a composite query with multiple distinct domains (e.g. Timetable + Bus, Cafeteria + Weather)
                     # and one domain has not been executed yet, chain to it instead of prematurely quitting!
                     is_bus_query = any(kw in request.message for kw in ["버스", "인천대입구", "정류장", "노선", "순환", "배차", "도착"])
-                    is_caf_query = any(kw in request.message for kw in ["학식", "식단", "메뉴", "밥", "식당", "조식", "중식", "석식"]) or (
-                        any(kw in request.message for kw in ["점심", "저녁", "아침"]) and any(kw in request.message for kw in ["먹", "나와", "뭐 나와", "식사"])
+                    is_site_menu_query = (
+                        any(kw in request.message.lower() for kw in ["신청 메뉴", "사이트 메뉴", "페이지 메뉴", "starinu", "스타인유"])
+                        and not any(kw in request.message for kw in ["학식", "식단", "밥", "식당", "조식", "중식", "석식", "아침", "점심", "저녁"])
+                    )
+                    is_caf_query = not is_site_menu_query and (
+                        any(kw in request.message for kw in ["학식", "식단", "메뉴", "밥", "식당", "조식", "중식", "석식"]) or (
+                            any(kw in request.message for kw in ["점심", "저녁", "아침"]) and any(kw in request.message for kw in ["먹", "나와", "뭐 나와", "식사"])
+                        )
                     )
                     is_weather_query = any(kw in request.message for kw in ["날씨", "미세먼지", "기온", "온도", "비 와", "우산"])
 

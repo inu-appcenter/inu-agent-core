@@ -206,6 +206,8 @@ class McpConnector:
                         cat = "TIMETABLE_GAP"
                     elif "timetable" in name_lower:
                         cat = "TIMETABLE"
+                    elif "syllabus" in name_lower or "course" in name_lower or "department" in name_lower:
+                        cat = "COURSE"
                     elif "cafeteria" in name_lower or "menu" in name_lower:
                         cat = "CAFETERIA"
                     elif "bus" in name_lower or "shuttle" in name_lower:
@@ -240,8 +242,6 @@ class McpConnector:
                         cat = "LMS"
                     elif "inu_ai" in name_lower or "knowledge" in name_lower:
                         cat = "INU_AI_KNOWLEDGE"
-                    elif "syllabus" in name_lower or "course" in name_lower or "department" in name_lower:
-                        cat = "COURSE"
                     elif "academic" in name_lower:
                         cat = "PORTAL"
                     else:
