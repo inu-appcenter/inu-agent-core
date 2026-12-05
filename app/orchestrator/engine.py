@@ -2795,7 +2795,11 @@ class AgentOrchestrator:
             or callback.original_message
             or "수집된 학교 웹페이지 정보를 요약해줘."
         )
-        prior_summary = str((saved_state or {}).get("tool_summary_text") or "")
+        prior_summary_raw = str((saved_state or {}).get("tool_summary_text") or "")
+        prior_summary = "\n".join(
+            line for line in prior_summary_raw.splitlines()
+            if "[CAMPUS_BROWSE_DISPATCHED]" not in line
+        ).strip()
         visited_urls: List[str] = list((saved_state or {}).get("visited_urls") or [])
         current_hop: int = int((saved_state or {}).get("hop") or 1)
         accumulated_summary = f"{prior_summary}\n[단말기 백그라운드 탐색 스냅샷]:\n{sanitized_snapshot}\n"
@@ -2874,17 +2878,27 @@ class AgentOrchestrator:
                         elif "마일리지" in q_low or "유니포인트" in q_low:
                             preferred_tokens = ["mileage", "point", "마일리지", "유니포인트", "imng"]
                         else:
-                            preferred_tokens = ["imng", "교내비교과", "비교과신청", "비교과"]
+                            preferred_tokens = [
+                                "icmpnsbjt", "비교과신청", "nsbjtpgm", "findicmp",
+                                "aply", "list", "board", "교내비교과", "imng",
+                            ]
 
                         target_link_url = None
-                        for tok in preferred_tokens:
-                            for lk in snap_links:
-                                if not isinstance(lk, dict):
-                                    continue
-                                lk_url = str(lk.get("url") or "")
-                                lk_text = str(lk.get("text") or "").lower()
-                                if lk_url and lk_url not in visited_urls and (tok in lk_url.lower() or tok in lk_text):
-                                    target_link_url = lk_url
+                        for allow_static_html in (False, True):
+                            for tok in preferred_tokens:
+                                for lk in snap_links:
+                                    if not isinstance(lk, dict):
+                                        continue
+                                    lk_url = str(lk.get("url") or "")
+                                    lk_text = str(lk.get("text") or "").lower()
+                                    if not lk_url or lk_url in visited_urls:
+                                        continue
+                                    if not allow_static_html and "/ptfol/html/" in lk_url.lower():
+                                        continue
+                                    if tok in lk_url.lower() or tok in lk_text:
+                                        target_link_url = lk_url
+                                        break
+                                if target_link_url:
                                     break
                             if target_link_url:
                                 break
@@ -2991,6 +3005,11 @@ class AgentOrchestrator:
                     return
 
         cb_is_app = bool((callback.client_context or (saved_state or {}).get("client_context") or {}).get("isApp", False))
+        accumulated_summary += (
+            "\n⚠️ 최종 답변 지침: 백그라운드 탐색은 이미 완료되었습니다. "
+            "'확인 중입니다', '잠시만 기다려 주세요' 같은 진행형 문구를 절대 출력하지 말고, "
+            "수집된 스냅샷의 실제 데이터와 링크를 바탕으로 바로 답변하세요.\n"
+        )
         system_prompt = get_system_prompt_for_client(
             callback.client, tool_summary=accumulated_summary, is_app=cb_is_app
         )
