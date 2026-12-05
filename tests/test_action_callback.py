@@ -816,10 +816,10 @@ async def test_empty_exception_message_preserves_exception_type():
 
 
 @pytest.mark.asyncio
-async def test_inuchat_passthrough_reuses_cached_rag_answer_without_double_call():
+async def test_inuchat_pure_query_fast_paths_directly_to_stream_execute():
     """
-    Verify pure INUChat query reuses rag_answer from Case C execute()
-    without calling stream_execute() a second time.
+    Verify pure INUChat query fast-paths directly to stream_execute()
+    without waiting for blocking execute(), streaming tokens immediately.
     """
     from app.tools.registry import tool_registry
 
@@ -835,37 +835,33 @@ async def test_inuchat_passthrough_reuses_cached_rag_answer_without_double_call(
         },
     }
 
+    async def fake_stream_execute(*args, **kwargs):
+        yield ("총 졸업이수학점은 ", False, "총 졸업이수학점은 ", [])
+        yield ("130학점입니다.", False, "총 졸업이수학점은 130학점입니다.", [])
+        yield (
+            "",
+            True,
+            "총 졸업이수학점은 130학점입니다.",
+            [{"title": "학사규정", "url": "https://www.inu.ac.kr/rule"}],
+        )
+
     with patch("app.orchestrator.engine.llm_client.stream_chat_with_tools") as mock_tool_stream, \
-         patch.object(
-             inuchat_tool,
-             "execute",
-             new=AsyncMock(
-                 return_value={
-                     "success": True,
-                     "data": {
-                         "rag_answer": "총 졸업이수학점은 130학점입니다.",
-                         "question": "졸업 요건 알려줘",
-                         "citations": [{"title": "학사규정", "url": "https://www.inu.ac.kr/rule"}],
-                     },
-                 }
-             ),
-         ) as mock_exec, \
-         patch.object(inuchat_tool, "stream_execute") as mock_stream_exec:
+         patch.object(inuchat_tool, "execute") as mock_exec, \
+         patch.object(inuchat_tool, "stream_execute", side_effect=fake_stream_execute) as mock_stream_exec:
 
         async def tool_gen(*args, **kwargs):
             yield ("done", {"thought": "학칙 검색", "content": "", "tool_calls": [mock_tool_call]})
 
-        async def second_tool_gen(*args, **kwargs):
-            yield ("done", {"thought": "", "content": "", "tool_calls": []})
-
-        mock_tool_stream.side_effect = [tool_gen(), second_tool_gen()]
+        mock_tool_stream.side_effect = [tool_gen()]
 
         response = client.post(
             "/api/v1/chat/stream",
             json={"message": "졸업 요건 알려줘", "client": "INTIP"},
         )
         assert response.status_code == 200
-        assert "총 졸업이수학점은 130학점입니다." in response.text
+        assert "총 졸업이수학점은 " in response.text
+        assert "130학점입니다." in response.text
+        assert "CARD" in response.text
         assert "DONE" in response.text
-        mock_exec.assert_called_once()
-        mock_stream_exec.assert_not_called()
+        mock_exec.assert_not_called()
+        mock_stream_exec.assert_called_once()

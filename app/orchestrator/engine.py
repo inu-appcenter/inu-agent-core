@@ -581,6 +581,34 @@ class AgentOrchestrator:
 
             tool_calls = filtered_calls
 
+            # Fast-Path: Pure INU_AI_KNOWLEDGE single call -> skip blocking execute() and stream immediately
+            if len(tool_calls) == 1:
+                single_fn = tool_calls[0].get("function", {}).get("name", "")
+                single_fn_lower = single_fn.lower().replace("-", "_")
+                single_tool = tool_registry.get_tool(single_fn)
+                is_single_inuchat = (
+                    (single_tool is not None and single_tool.category.upper() == "INU_AI_KNOWLEDGE")
+                    or any(k in single_fn_lower for k in ["inuchat", "knowledge", "regulation"])
+                )
+                other_campus_set = {
+                    "BUS", "CAFETERIA", "TIMETABLE", "WEATHER", "LIBRARY", "DIRECTORY", "CAMPUS_WATCH",
+                    "REMINDER", "DAILY_BRIEF", "KEYWORD", "SETTINGS"
+                }
+                has_composite_campus_kw = any(
+                    kw in request.message
+                    for kw in ["학식", "식단", "버스", "시간표", "날씨", "열람실", "좌석"]
+                )
+                if (
+                    is_single_inuchat
+                    and not executed_categories.intersection(other_campus_set)
+                    and not has_composite_campus_kw
+                ):
+                    executed_categories.add("INU_AI_KNOWLEDGE")
+                    logger.info(
+                        "Fast-path: Pure INU_AI_KNOWLEDGE selected. Skipping execute() and streaming directly via stream_execute()."
+                    )
+                    break
+
             # Append assistant's tool-calling message to history
             raw_msg = response.get("raw_message") or {
                 "role": "assistant",
@@ -807,19 +835,34 @@ class AgentOrchestrator:
 
             tokens_emitted = 0
             if inuchat_tool and hasattr(inuchat_tool, "stream_execute"):
+                yield AgentStreamEvent(
+                    event_type="STATUS",
+                    status_id="tool_inuchat",
+                    status_title="인천대학교 학칙·규정 지식베이스 검색 중...",
+                    status_category="INU_AI_KNOWLEDGE",
+                    status_state="running",
+                )
                 async for token, is_done, full_acc, citations in inuchat_tool.stream_execute({"question": inu_question}):
                     if token:
                         tokens_emitted += 1
                         yield AgentStreamEvent(event_type="TOKEN", content=token)
-                    if is_done and citations and "INU_AI_KNOWLEDGE" not in emitted_cards:
-                        card = CardSynthesizer.synthesize_for_domain(
-                            domain="INU_AI_KNOWLEDGE",
-                            data={"citations": citations, "rag_answer": full_acc},
-                            query=request.message,
+                    if is_done:
+                        yield AgentStreamEvent(
+                            event_type="STATUS",
+                            status_id="tool_inuchat",
+                            status_title="인천대학교 학칙·규정 지식베이스 확인 완료",
+                            status_category="INU_AI_KNOWLEDGE",
+                            status_state="completed",
                         )
-                        if card:
-                            yield AgentStreamEvent(event_type="CARD", card=card)
-                            emitted_cards.add("INU_AI_KNOWLEDGE")
+                        if citations and "INU_AI_KNOWLEDGE" not in emitted_cards:
+                            card = CardSynthesizer.synthesize_for_domain(
+                                domain="INU_AI_KNOWLEDGE",
+                                data={"citations": citations, "rag_answer": full_acc},
+                                query=request.message,
+                            )
+                            if card:
+                                yield AgentStreamEvent(event_type="CARD", card=card)
+                                emitted_cards.add("INU_AI_KNOWLEDGE")
 
                 if tokens_emitted == 0:
                     yield AgentStreamEvent(
