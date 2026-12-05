@@ -67,6 +67,12 @@ class CardSynthesizer:
                     ),
                 )
 
+        # Handle universal AUTH_REQUIRED sentinel across all domains (including TIMETABLE, DORM, LIBRARY, STARINU, PORTAL, LMS)
+        if data == "AUTH_REQUIRED" or (isinstance(data, dict) and data.get("auth_required")):
+            if domain == "LMS":
+                return cls._build_lms_auth_card()
+            return cls._build_portal_auth_card()
+
         if domain == "BUS":
             return cls._build_bus_card(data)
         elif domain == "CAFETERIA":

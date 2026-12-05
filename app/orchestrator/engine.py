@@ -19,6 +19,8 @@ from app.llm.schemas import ChatRequest, AgentStreamEvent, ChatActionCallbackReq
 from app.orchestrator.prompts import (
     get_tool_orchestration_prompt,
     get_system_prompt_for_client,
+    classify_out_of_scope,
+    get_out_of_scope_refusal_message,
     is_out_of_scope_question,
     OUT_OF_SCOPE_REFUSAL_MESSAGE,
 )
@@ -119,9 +121,10 @@ class AgentOrchestrator:
         SDUI generative card synthesis, and INUChat direct pass-through.
         """
         # 0. Out-of-scope hard guardrail (Coding, pure math, unrelated universities)
-        if is_out_of_scope_question(request.message):
-            logger.info(f"Out-of-scope question detected: '{request.message[:30]}...' -> streaming refusal.")
-            yield AgentStreamEvent(event_type="TOKEN", content=OUT_OF_SCOPE_REFUSAL_MESSAGE)
+        out_of_scope_reason = classify_out_of_scope(request.message)
+        if out_of_scope_reason is not None:
+            logger.info(f"Out-of-scope question detected ({out_of_scope_reason}): '{request.message[:30]}...' -> streaming refusal.")
+            yield AgentStreamEvent(event_type="TOKEN", content=get_out_of_scope_refusal_message(out_of_scope_reason))
             yield AgentStreamEvent(event_type="DONE")
             return
 
@@ -159,8 +162,8 @@ class AgentOrchestrator:
         intent_tool_map = {
             ("등록금", "고지서", "납부", "tuition"): ["action_portal_get_tuition"],
             ("장학금", "장학", "scholarship"): ["action_portal_get_scholarship"],
-            ("과제", "이러닝", "lms", "마감", "assignment"): ["action_lms_get_upcoming_assignments"],
-            ("강의계획서", "실라버스", "수업계획", "syllabus"): ["api_getCourseOfferings", "api_getSyllabus"],
+            ("과제", "이러닝", "lms", "마감", "assignment", "사이버강의", "싸강"): ["action_lms_get_courses", "action_lms_get_upcoming_assignments"],
+            ("강의계획서", "실라버스", "수업계획", "syllabus"): ["api_getCourseOfferings", "api_getSyllabus", "action_portal_download_syllabus"],
             ("개설강의", "수강편람", "개설과목", "강의목록", "수업목록", "개설 강좌"): ["api_getCourseOfferings"],
             ("동아리", "소모임", "club"): ["api_getAllClubs"],
             ("분실물", "분실", "습득", "lost"): ["api_getLostProperties"],
@@ -168,12 +171,13 @@ class AgentOrchestrator:
             ("학과 공지", "과 공지", "학부 공지", "department notice"): ["api_getDepartmentNotices"],
             ("리마인더", "알림 등록", "매일 아침", "reminder"): ["action_manage_reminder"],
             ("맞춤 알림", "내 설정", "데일리 브리프 설정", "settings"): ["action_my_settings"],
+            ("학적", "지도교수", "담임교수", "이수 학기", "이수학기"): ["action_portal_get_academic_record"],
             ("성적", "평점", "gpa", "취득학점", "성적표"): ["action_portal_get_grade_report"],
             ("이번 학기 성적", "이번학기 성적", "학기 성적", "학기별 성적"): ["action_portal_get_semester_grades"],
             ("시간표", "수강신청", "수업시간표", "내 시간표"): ["action_portal_get_student_timetable"],
             ("기숙사", "생활관", "사생", "배정 호실", "유니돔"): ["action_portal_get_dormitory_student_info"],
             ("외박", "외박 신청", "외박신청", "sleepover"): ["action_dorm_apply_sleepover"],
-            ("내 좌석", "좌석 예약", "열람실 좌석 예약", "도서관 좌석 예약", "좌석 상태", "내 열람실", "배정된 좌석", "좌석 확인", "좌석 연장"): ["action_lib_get_my_seat"],
+            ("내 좌석", "좌석 예약", "열람실 좌석 예약", "도서관 좌석 예약", "좌석 상태", "내 열람실", "배정된 좌석", "좌석 확인", "좌석 연장", "자리 연장"): ["action_lib_get_my_seat", "action_lib_renew_seat"],
             ("starinu", "스타인유", "비교과", "마일리지", "유니포인트", "자율비교과", "핵심역량", "6c"): ["lookup_campus_sites", "campus_client_browse"],
         }
         for keywords, tool_aliases in intent_tool_map.items():
@@ -1353,6 +1357,7 @@ class AgentOrchestrator:
                     and (
                         (isinstance(tool, ClientActionTool) and "student_timetable" in tool.name.lower())
                         or (tool.category == "PORTAL" and any(k in q_lower for k in ["시간표", "수강신청", "수업시간표"]))
+                        or (is_timetable_tool and not clean_token)
                     )
                 )
                 action_category = "PORTAL" if is_explicit_portal_timetable else ("TIMETABLE" if is_timetable_tool else tool.category)
@@ -2060,9 +2065,16 @@ class AgentOrchestrator:
                 )
                 if auth_card:
                     yield AgentStreamEvent(event_type="CARD", card=auth_card)
+                cb_ctx = callback.client_context or {}
+                cb_is_app = bool(cb_ctx.get("isApp", False))
+                auth_prompt_text = (
+                    "포털 계정 연동이 필요합니다. 화면의 [포털 계정 연동하기] 버튼을 눌러 1회 연동을 완료한 뒤 다시 질문해 주세요."
+                    if cb_is_app
+                    else "포털 계정 연동이 필요합니다. 화면의 연동 카드 또는 상단 [포털 연동] 버튼을 눌러 연동을 완료한 뒤 다시 질문해 주세요."
+                )
                 yield AgentStreamEvent(
                     event_type="TOKEN",
-                    content="포털 계정 연동이 필요합니다. 화면의 [포털 계정 연동하기] 버튼을 눌러 1회 연동을 완료한 뒤 다시 질문해 주세요.",
+                    content=auth_prompt_text,
                 )
                 yield AgentStreamEvent(event_type="DONE")
                 return
@@ -2514,9 +2526,16 @@ class AgentOrchestrator:
                 )
                 if auth_card:
                     yield AgentStreamEvent(event_type="CARD", card=auth_card)
+                cb_ctx = callback.client_context or {}
+                cb_is_app = bool(cb_ctx.get("isApp", False))
+                auth_prompt_text = (
+                    "포털 계정 연동이 필요합니다. 화면의 [포털 계정 연동하기] 버튼을 눌러 1회 연동을 완료한 뒤 다시 질문해 주세요."
+                    if cb_is_app
+                    else "포털 계정 연동이 필요합니다. 화면의 연동 카드 또는 상단 [포털 연동] 버튼을 눌러 연동을 완료한 뒤 다시 질문해 주세요."
+                )
                 yield AgentStreamEvent(
                     event_type="TOKEN",
-                    content="포털 계정 연동이 필요합니다. 화면의 [포털 계정 연동하기] 버튼을 눌러 1회 연동을 완료한 뒤 다시 질문해 주세요.",
+                    content=auth_prompt_text,
                 )
                 yield AgentStreamEvent(event_type="DONE")
                 return
