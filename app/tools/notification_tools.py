@@ -98,10 +98,15 @@ class ManageReminderTool(BaseTool):
             "User-Agent": "inu-agent-core/0.1.0",
         }
         clean_token = _extract_clean_token(context)
+        if not clean_token:
+            return {
+                "error": "로그인이 필요한 서비스입니다. (Status: 401)",
+                "status_code": 401,
+                "auth_required": True,
+            }
 
-        if clean_token:
-            headers["Auth"] = clean_token
-            headers["Authorization"] = f"Bearer {clean_token}"
+        headers["Auth"] = clean_token
+        headers["Authorization"] = f"Bearer {clean_token}"
 
         async with httpx.AsyncClient(timeout=10.0) as client:
             try:
@@ -202,10 +207,15 @@ class DailyBriefTool(BaseTool):
             "User-Agent": "inu-agent-core/0.1.0",
         }
         clean_token = _extract_clean_token(context)
+        if not clean_token:
+            return {
+                "error": "로그인이 필요한 서비스입니다. (Status: 401)",
+                "status_code": 401,
+                "auth_required": True,
+            }
 
-        if clean_token:
-            headers["Auth"] = clean_token
-            headers["Authorization"] = f"Bearer {clean_token}"
+        headers["Auth"] = clean_token
+        headers["Authorization"] = f"Bearer {clean_token}"
 
         async with httpx.AsyncClient(timeout=10.0) as client:
             try:
@@ -307,10 +317,15 @@ class NoticeKeywordTool(BaseTool):
             "User-Agent": "inu-agent-core/0.1.0",
         }
         clean_token = _extract_clean_token(context)
+        if not clean_token:
+            return {
+                "error": "로그인이 필요한 서비스입니다. (Status: 401)",
+                "status_code": 401,
+                "auth_required": True,
+            }
 
-        if clean_token:
-            headers["Auth"] = clean_token
-            headers["Authorization"] = f"Bearer {clean_token}"
+        headers["Auth"] = clean_token
+        headers["Authorization"] = f"Bearer {clean_token}"
 
         async with httpx.AsyncClient(timeout=10.0) as client:
             try:
@@ -371,15 +386,27 @@ class MySettingsTool(BaseTool):
             "User-Agent": "inu-agent-core/0.1.0",
         }
         clean_token = _extract_clean_token(context)
-        if clean_token:
-            headers["Auth"] = clean_token
-            headers["Authorization"] = f"Bearer {clean_token}"
+        if not clean_token:
+            return {
+                "error": "로그인이 필요한 서비스입니다. (Status: 401)",
+                "status_code": 401,
+                "auth_required": True,
+            }
+        headers["Auth"] = clean_token
+        headers["Authorization"] = f"Bearer {clean_token}"
 
         async with httpx.AsyncClient(timeout=10.0) as client:
             try:
                 kw_res = await client.get(f"{base_url}/api/keywords", headers=headers)
                 rem_res = await client.get(f"{base_url}/api/agent/reminders", headers=headers)
                 brief_res = await client.get(f"{base_url}/api/daily-brief/settings", headers=headers)
+
+                if kw_res.status_code == 401 and rem_res.status_code == 401 and brief_res.status_code == 401:
+                    return {
+                        "error": "로그인이 필요한 서비스입니다. (Status: 401)",
+                        "status_code": 401,
+                        "auth_required": True,
+                    }
 
                 keywords = kw_res.json().get("data", []) if kw_res.status_code == 200 else []
                 reminders = rem_res.json().get("data", []) if rem_res.status_code == 200 else []

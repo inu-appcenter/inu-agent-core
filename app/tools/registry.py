@@ -148,9 +148,9 @@ class ToolRegistry:
         rules = action_rule_registry.list_rules()
         registered_count = 0
         for rule in rules:
-            # Library real-time seats are handled directly by server tool LibrarySeatTool.
-            # Only personal LMS and PORTAL ERP rules use on-device client actions.
-            if rule.domain == "LIBRARY":
+            # Public reading room availability is handled directly by server tool LibrarySeatTool.
+            # Personal library seat actions (LIB_GET_MY_SEAT, LIB_RENEW_SEAT) must still be registered.
+            if rule.action_id == "LIB_GET_READING_ROOMS":
                 continue
             action_tool = ClientActionTool(rule)
             self.register(action_tool)

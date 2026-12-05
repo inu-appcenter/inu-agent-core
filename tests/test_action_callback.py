@@ -621,3 +621,116 @@ async def test_401_tool_error_emits_auth_required_not_server_delay():
         assert "일시적인 교내 서버 응답 지연" not in prompt_text
     finally:
         tool_registry._tools.pop("api_getReminders_test", None)
+
+
+def test_resolve_tool_display_name_portal_action_specific():
+    """
+    Verify portal/library/LMS actions resolve to distinct action-specific display names.
+    """
+    from app.orchestrator.engine import resolve_tool_display_name
+
+    assert resolve_tool_display_name("PORTAL", "action_portal_get_student_timetable") == "포털 수강신청 시간표"
+    assert resolve_tool_display_name("PORTAL", "action_portal_get_semester_grades") == "포털 이번 학기 성적"
+    assert resolve_tool_display_name("PORTAL", "action_portal_get_grade_report") == "포털 성적표 및 취득학점"
+    assert resolve_tool_display_name("PORTAL", "action_portal_get_scholarship") == "포털 장학금 수혜 내역"
+    assert resolve_tool_display_name("PORTAL", "action_portal_get_tuition") == "포털 등록금 납부 내역"
+    assert resolve_tool_display_name("PORTAL", "action_portal_get_dormitory_student_info") == "포털 생활원(기숙사) 정보"
+    assert resolve_tool_display_name("LIBRARY", "action_lib_get_my_seat") == "학산도서관 내 좌석 정보"
+
+
+@pytest.mark.asyncio
+async def test_action_callback_auth_required_emits_portal_auth_card():
+    """
+    Verify AUTH_REQUIRED callback failure emits PORTAL_AUTH_REQUIRED card
+    instead of ACADEMIC_FETCH_FAILED.
+    """
+    callback_payload = {
+        "action_id": "act_portal_get_scholarship_auth_fail",
+        "session_id": "session_auth_fail_1",
+        "success": False,
+        "error_code": "AUTH_REQUIRED",
+        "error_message": "포털 로그인이 필요합니다.",
+        "original_message": "장학금 내역 알려줘",
+        "client": "INTIP",
+        "client_context": {"isApp": False, "hasActionRunner": True},
+    }
+
+    response = client.post("/api/v1/chat/action-callback", json=callback_payload)
+    assert response.status_code == 200
+    text = response.text
+    assert "PORTAL_AUTH_REQUIRED" in text
+    assert "ACADEMIC_FETCH_FAILED" not in text
+    assert "포털 계정 연동하기" in text
+    assert "DONE" in text
+
+
+@pytest.mark.asyncio
+async def test_my_settings_tool_returns_401_without_token():
+    """
+    Verify MySettingsTool returns 401 auth_required error when token is missing.
+    """
+    from app.tools.notification_tools import MySettingsTool
+
+    tool = MySettingsTool()
+    res = await tool.execute({}, {})
+    assert isinstance(res, dict)
+    assert res.get("status_code") == 401
+    assert res.get("auth_required") is True
+
+
+def test_web_prompt_disallows_relative_home_links_when_not_app():
+    """
+    Verify INTIP client with isApp=False gets absolute URL instructions instead of /home/... relative paths.
+    """
+    from app.orchestrator.prompts import get_system_prompt_for_client
+
+    prompt = get_system_prompt_for_client("INTIP", is_app=False)
+    assert "https://intip.inuappcenter.kr/home/" in prompt
+    assert "isApp=false" in prompt
+
+
+@pytest.mark.asyncio
+async def test_client_action_lib_my_seat_dispatches_action_required():
+    """
+    Verify action_lib_get_my_seat dispatches ACTION_REQUIRED when hasActionRunner=True.
+    """
+    mock_tool_call = {
+        "id": "call_lib_my_seat_1",
+        "type": "function",
+        "function": {
+            "name": "action_lib_get_my_seat",
+            "arguments": {},
+        },
+    }
+
+    with patch("app.orchestrator.engine.llm_client.stream_chat_with_tools") as mock_tool_stream, \
+         patch("app.orchestrator.engine.llm_client.stream_chat") as mock_chat_stream:
+
+        async def tool_gen(*args, **kwargs):
+            yield ("done", {"thought": "도서관 내 좌석 조회", "content": "", "tool_calls": [mock_tool_call]})
+
+        async def second_tool_gen(*args, **kwargs):
+            yield ("done", {"thought": "", "content": "", "tool_calls": []})
+
+        mock_tool_stream.side_effect = [tool_gen(), second_tool_gen()]
+
+        async def chat_gen(*args, **kwargs):
+            yield "좌석 정보를 확인 중입니다."
+
+        mock_chat_stream.side_effect = chat_gen
+
+        response = client.post(
+            "/api/v1/chat/stream",
+            json={
+                "message": "내 도서관 열람실 좌석 예약 상태 확인해줘",
+                "client": "INTIP",
+                "clientContext": {
+                    "isApp": False,
+                    "hasActionRunner": True,
+                    "hasExtension": True,
+                },
+            },
+        )
+        assert response.status_code == 200
+        assert "ACTION_REQUIRED" in response.text
+        assert "lib_get_my_seat" in response.text.lower()

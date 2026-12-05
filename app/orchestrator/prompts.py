@@ -171,7 +171,7 @@ def get_tool_orchestration_prompt(client: str) -> str:
 
 
 
-def get_system_prompt_for_client(client: str, tool_summary: str = "") -> str:
+def get_system_prompt_for_client(client: str, tool_summary: str = "", is_app: bool = True) -> str:
     now = datetime.now()
     year = now.year
     month = now.month
@@ -285,6 +285,7 @@ def get_system_prompt_for_client(client: str, tool_summary: str = "") -> str:
 [현재 접속 채널: UNIDORM (기숙사)]
 - 인천대학교 생활관(유니돔) 학생과 소통 중입니다.
 - 기숙사 식단, 외박 신청, 상벌점 안내, 세탁실 이용 등을 친절하게 안내하세요.
+- 기숙사 외박 신청 요청 시 인팁(INTIP) 앱으로 안내하지 말고, 유니돔(UNIDORM)의 외박 신청 기능(`action_dorm_apply_sleepover`)을 통해 바로 신청할 수 있도록 안내하세요.
 """
     elif client.upper() == "WEB":
         base_prompt += """
@@ -297,6 +298,12 @@ def get_system_prompt_for_client(client: str, tool_summary: str = "") -> str:
 [현재 접속 채널: INTIP]
 - 인천대학교 공식 포털/캠퍼스 라이프 서비스 INTIP을 통해 학생과 소통 중입니다.
 - 학식, 버스, 시간표, 공지사항, 도서관 좌석 등을 빠르고 정확하게 안내하세요.
+"""
+
+    if not is_app and client.upper() != "WEB":
+        base_prompt += """
+[웹 브라우저 링크 규칙]:
+- 현재 독립 웹 환경(isApp=false)에서 접속 중이므로 공지사항 및 학사일정 마크다운 링크는 `/home/...` 상대 경로 대신 반드시 `https://intip.inuappcenter.kr/home/...` 전체 URL로 작성하세요.
 """
 
     if tool_summary and tool_summary.strip():

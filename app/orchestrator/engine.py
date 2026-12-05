@@ -35,6 +35,24 @@ from app.orchestrator.serializer import GenericMcpDataSerializer
 
 
 def resolve_tool_display_name(category: str, name: str) -> str:
+    name_lower = name.lower()
+    if "student_timetable" in name_lower:
+        return "포털 수강신청 시간표"
+    elif "semester_grade" in name_lower:
+        return "포털 이번 학기 성적"
+    elif "grade_report" in name_lower:
+        return "포털 성적표 및 취득학점"
+    elif "scholarship" in name_lower:
+        return "포털 장학금 수혜 내역"
+    elif "tuition" in name_lower:
+        return "포털 등록금 납부 내역"
+    elif "dormitory" in name_lower or "sleepover" in name_lower:
+        return "포털 생활원(기숙사) 정보"
+    elif "my_seat" in name_lower:
+        return "학산도서관 내 좌석 정보"
+    elif "lms_get_courses" in name_lower:
+        return "이러닝(LMS) 수강 강좌 목록"
+
     category_map = {
         "PORTAL": "포털 종합정보(ERP) 학적 데이터",
         "LMS": "이러닝(LMS) 강의 및 과제",
@@ -61,7 +79,6 @@ def resolve_tool_display_name(category: str, name: str) -> str:
     if category in category_map:
         return category_map[category]
 
-    name_lower = name.lower()
     if "unified" in name_lower or "search" in name_lower:
         return "인천대학교 전 도메인 고도화 통합 검색"
     elif "watch" in name_lower or "sniper" in name_lower:
@@ -146,7 +163,8 @@ class AgentOrchestrator:
             ("이번 학기 성적", "이번학기 성적", "학기 성적", "학기별 성적"): ["action_portal_get_semester_grades"],
             ("시간표", "수강신청", "수업시간표", "내 시간표"): ["action_portal_get_student_timetable"],
             ("기숙사", "생활관", "사생", "배정 호실", "유니돔"): ["action_portal_get_dormitory_student_info"],
-            ("내 좌석", "좌석 예약", "좌석 상태", "내 열람실", "배정된 좌석", "좌석 확인", "좌석 연장"): ["action_lib_get_my_seat"],
+            ("외박", "외박 신청", "외박신청", "sleepover"): ["action_dorm_apply_sleepover"],
+            ("내 좌석", "좌석 예약", "열람실 좌석 예약", "도서관 좌석 예약", "좌석 상태", "내 열람실", "배정된 좌석", "좌석 확인", "좌석 연장"): ["action_lib_get_my_seat"],
         }
         for keywords, tool_aliases in intent_tool_map.items():
             if any(kw in q_lower for kw in keywords):
@@ -822,7 +840,9 @@ class AgentOrchestrator:
                 "함께 조회된 다른 도구(학식, 버스 등)의 추가적인 팩트는 자연스럽게 곁들여서 하나의 친절하고 완성된 답변으로 작성하세요."
             )
 
-        final_system_prompt = get_system_prompt_for_client(request.client, tool_summary=tool_summary_text) + additional_guideline
+        final_system_prompt = get_system_prompt_for_client(
+            request.client, tool_summary=tool_summary_text, is_app=is_app
+        ) + additional_guideline
 
         synthesis_messages = [
             {"role": "system", "content": final_system_prompt}
@@ -1244,7 +1264,22 @@ class AgentOrchestrator:
 
                 # Case A-2: Web Environment (is_app is False) -> No Native Bridge, Seamless Card & Synthesis
                 else:
-                    if is_timetable_tool:
+                    if is_timetable_tool and not is_portal_linked and not is_app:
+                        if "PORTAL" not in emitted_cards:
+                            auth_card = CardSynthesizer.synthesize_for_domain(
+                                domain="PORTAL",
+                                tool_name=tool.name,
+                                data="AUTH_REQUIRED",
+                                query=request.message,
+                            )
+                            if auth_card:
+                                yield (AgentStreamEvent(event_type="CARD", card=auth_card), "", None, None)
+                                emitted_cards.add("PORTAL")
+                        summary_out = (
+                            "\n[PORTAL_STATUS]: 현재 웹 세션에는 포털 계정이 연동되어 있지 않아 시간표를 조회할 수 없습니다. "
+                            "화면에 표시된 [포털 계정 연동하기] 카드를 눌러 1회 연동을 완료하면 시간표를 바로 확인할 수 있음을 안내하세요.\n"
+                        )
+                    elif is_timetable_tool:
                         summary_out = (
                             f"\n[TIMETABLE_STATUS]: 현재 세션에는 동기화된 이번 학기 수강신청/시간표 데이터가 없습니다. (등록된 수업 없음) "
                             "(⚠️ 최우선 핵심 지침: 임의의 과목명이나 강의실을 절대로 지어내지 마세요! "
@@ -1357,13 +1392,38 @@ class AgentOrchestrator:
                 or client_ctx_b.get("hasExtension")
                 or client_ctx_b.get("isApp")
             )
+            if has_action_runner_b and isinstance(tool, ClientActionTool):
+                if tool.category not in emitted_actions:
+                    try:
+                        client_inst = await tool.execute(tool_args or {}, exec_context)
+                        if hasattr(client_inst, "action_id"):
+                            if getattr(request, "session_id", None):
+                                client_inst.session_id = request.session_id
+                            yield (AgentStreamEvent(event_type="ACTION_REQUIRED", action=client_inst), "", None, None)
+                            emitted_actions.add(tool.category)
+                            yield (
+                                AgentStreamEvent(
+                                    event_type="STATUS",
+                                    status_id=tool_id,
+                                    status_title=f"{tool_display_name} 조회 중...",
+                                    status_category=tool.category,
+                                    status_state="running",
+                                ),
+                                f"\n[{tool.category}_STATUS]: 단말기에서 {tool_display_name} 요청을 실행 중입니다.\n",
+                                None,
+                                None,
+                            )
+                            return
+                    except Exception as ex:
+                        logger.warning(f"Failed to execute ClientActionTool {tool.name}: {ex}")
+
             if (
                 has_action_runner_b
                 and tool.category == "LIBRARY"
                 and not isinstance(tool, ClientActionTool)
                 and any(
                     k in q_lower_b
-                    for k in ["내 좌석", "내 도서관", "좌석 예약 상태", "좌석 상태", "배정된 좌석", "이용 중인 좌석", "좌석 연장"]
+                    for k in ["내 좌석", "내 도서관", "좌석 예약", "열람실 좌석 예약", "도서관 좌석 예약", "좌석 상태", "배정된 좌석", "이용 중인 좌석", "좌석 연장"]
                 )
             ):
                 my_seat_tool = tool_registry.get_tool("action_lib_get_my_seat")
@@ -1706,7 +1766,30 @@ class AgentOrchestrator:
         # 1. Action execution failed on client/device
         if not callback.success:
             err_msg = callback.error_message or "학교 공식 시스템 연동 중 일시적인 오류가 발생했습니다."
+            err_code_upper = str(callback.error_code or "").upper()
             logger.warning(f"[ACTION_RESUME_FAILED] action_id={callback.action_id} error={err_msg}")
+
+            if err_code_upper in ("AUTH_REQUIRED", "NO_CREDENTIALS") or "로그인이 필요" in err_msg:
+                yield AgentStreamEvent(
+                    event_type="STATUS",
+                    status_id=f"tool_{domain.lower()}",
+                    status_title=f"{domain_display_name} 연동 필요",
+                    status_category=domain,
+                    status_state="completed",
+                )
+                auth_card = CardSynthesizer.synthesize_for_domain(
+                    domain=domain,
+                    data="AUTH_REQUIRED",
+                    query=callback.original_message or "",
+                )
+                if auth_card:
+                    yield AgentStreamEvent(event_type="CARD", card=auth_card)
+                yield AgentStreamEvent(
+                    event_type="TOKEN",
+                    content="포털 계정 연동이 필요합니다. 화면의 [포털 계정 연동하기] 버튼을 눌러 1회 연동을 완료한 뒤 다시 질문해 주세요.",
+                )
+                yield AgentStreamEvent(event_type="DONE")
+                return
 
             yield AgentStreamEvent(
                 event_type="STATUS",
@@ -1955,7 +2038,10 @@ class AgentOrchestrator:
 
         # 4. Final LLM Response Synthesis Stream
         tool_summary_text = "\n".join(tool_summary_lines)
-        system_prompt = get_system_prompt_for_client(callback.client, tool_summary=tool_summary_text)
+        cb_is_app = bool((callback.client_context or {}).get("isApp", False))
+        system_prompt = get_system_prompt_for_client(
+            callback.client, tool_summary=tool_summary_text, is_app=cb_is_app
+        )
 
         synthesis_messages: List[Dict[str, Any]] = [
             {"role": "system", "content": system_prompt}
