@@ -191,7 +191,10 @@ class SemanticToolRetriever:
 
             doc_text = self.tool_lexical_texts[idx]
             lexical_hits = sum(1 for cw in expanded_words if cw in doc_text) if expanded_words else 0
-            lexical_boost = 0.5 * (lexical_hits / max(len(expanded_words), 1)) if expanded_words else 0.0
+            raw_lexical = 0.5 * (lexical_hits / max(len(expanded_words), 1)) if expanded_words else 0.0
+            # Gate lexical boost by dense semantic relevance so a single ambiguous word match (e.g. '메뉴')
+            # cannot pull an unrelated domain tool into top candidates.
+            lexical_boost = raw_lexical if dense_sim >= 0.35 else raw_lexical * 0.15
 
             total_score = dense_sim + lexical_boost
             if total_score >= min_threshold:
@@ -254,7 +257,8 @@ class SemanticToolRetriever:
 
             doc_text = self.tool_lexical_texts[idx]
             lexical_hits = sum(1 for cw in clean_words if cw in doc_text) if clean_words else 0
-            lexical_boost = 0.5 * (lexical_hits / max(len(clean_words), 1)) if clean_words else 0.0
+            raw_lexical = 0.5 * (lexical_hits / max(len(clean_words), 1)) if clean_words else 0.0
+            lexical_boost = raw_lexical if dense_sim >= 0.35 else raw_lexical * 0.15
 
             total_score = dense_sim + lexical_boost
             if total_score >= min_threshold:
