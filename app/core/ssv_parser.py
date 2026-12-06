@@ -453,13 +453,46 @@ def parse_grade_report(data: Any) -> Optional[Dict[str, Any]]:
     credit_summary: Dict[str, str] = {}
     if credit_ssv and "ErrorCode:int=0" in credit_ssv:
         c_rows = parse_ssv_rows(credit_ssv, "DS_SCOR300V2")
+        if not c_rows:
+            # DS_SCOR300V2 외 다른 데이터셋 이름 fallback
+            for rec in credit_ssv.split(RECORD_SEPARATOR):
+                if rec.startswith("Dataset:"):
+                    ds_name = rec[len("Dataset:"):].strip()
+                    if ds_name:
+                        c_rows = parse_ssv_rows(credit_ssv, ds_name)
+                        if c_rows:
+                            break
         if c_rows:
             cr = c_rows[0]
             credit_summary = {
-                "totalCredits": _first_value(cr, ["scoTot", "hpTot"]) or "0",
-                "majorCredits": cr.get("scoMj", "0").strip(),
-                "generalCredits": cr.get("scoCul", "0").strip(),
+                "totalCredits": _first_value(cr, ["scoTot", "hpTot", "totAcqHp"]) or "0",
+                "majorCredits": _first_value(cr, ["scoMj", "mjAcqHp"]) or "0",
+                "generalCredits": _first_value(cr, ["scoCul", "culAcqHp"]) or "0",
             }
+            for k, v in cr.items():
+                if k in ("_RowType_", "stuno", "korNm", "rrn") or not v or not v.strip():
+                    continue
+                if k not in credit_summary:
+                    credit_summary[k] = v.strip()
+
+    grad_ssv = data.get("graduationSsv") if isinstance(data.get("graduationSsv"), str) else ""
+    graduation_requirements: List[Dict[str, str]] = []
+    if grad_ssv and "ErrorCode:int=0" in grad_ssv:
+        for rec in grad_ssv.split(RECORD_SEPARATOR):
+            if rec.startswith("Dataset:"):
+                ds_name = rec[len("Dataset:"):].strip()
+                if ds_name:
+                    for row in parse_ssv_rows(grad_ssv, ds_name):
+                        clean_row = {
+                            k: v.strip()
+                            for k, v in row.items()
+                            if k not in ("_RowType_", "stuno", "korNm", "rrn", "tel", "hpNo", "email", "addr")
+                            and v and v.strip()
+                        }
+                        if clean_row:
+                            graduation_requirements.append(clean_row)
+                    if graduation_requirements:
+                        break
 
     return {
         "reportType": "GRADE_REPORT",
@@ -468,6 +501,7 @@ def parse_grade_report(data: Any) -> Optional[Dict[str, Any]]:
         "semesterGrades": semester_grades,
         "courseGrades": course_grades,
         "creditSummary": credit_summary,
+        "graduationRequirements": graduation_requirements,
     }
 
 
@@ -485,7 +519,16 @@ def _has_ssv_payload(data: Any) -> bool:
     if isinstance(data, dict):
         return any(
             key in data
-            for key in ("ssv", "rawSsv", "timetableSsv", "semesterGradesSsv", "courseGradesSsv", "scholarshipSsv")
+            for key in (
+                "ssv",
+                "rawSsv",
+                "timetableSsv",
+                "semesterGradesSsv",
+                "courseGradesSsv",
+                "creditSummarySsv",
+                "scholarshipSsv",
+                "graduationSsv",
+            )
         )
     return False
 

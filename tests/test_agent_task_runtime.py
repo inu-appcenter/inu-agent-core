@@ -16,6 +16,8 @@ from app.main import app
 from app.tools.base import BaseTool
 from app.tools.registry import tool_registry
 
+_ORIG_SELECT_TOOLS = runtime_module.AgentRuntime._select_tools
+
 client = TestClient(app)
 
 EXT_CTX = {"hasExtension": True}
@@ -420,4 +422,40 @@ def test_parse_leaked_calls_with_unquoted_values():
     calls, _ = runtime_module._parse_leaked_calls(
         'call:browser_open{url:<|"|>https://cse.inu.ac.kr<|"|>,use_device:false}', {"browser_open"})
     assert calls[0]["function"]["arguments"] == {"url": "https://cse.inu.ac.kr", "use_device": False}
+
+
+@pytest.mark.asyncio
+async def test_select_tools_uses_recent_assistant_history_for_short_followup(monkeypatch):
+    from app.agent.runtime import RunContext
+    from app.agent.state import AgentTask
+    from app.orchestrator.retriever import tool_retriever
+
+    if not tool_registry.get_tool("action_portal_get_grade_report"):
+        tool_registry.register_client_action_rules()
+    if not tool_retriever.is_indexed:
+        await tool_retriever.index_tools(tool_registry.list_tools())
+
+    monkeypatch.setattr(runtime_module.AgentRuntime, "_select_tools", _ORIG_SELECT_TOOLS)
+    rt_instance = runtime_module.AgentRuntime()
+    task = AgentTask(
+        task_id="test_followup_retrieval",
+        messages=[
+            {"role": "user", "content": "나 졸업할 수 있어?"},
+            {
+                "role": "assistant",
+                "content": (
+                    "졸업 가능 여부를 확인하려면 세부 이수 현황이 필요합니다.\n"
+                    "1. 세부 이수 현황 확인: 포털에서 전공/교양/일반선택별 취득학점을 조회해 드릴까요?\n"
+                    "2. 영어 인증 확인\n"
+                    "\"1번 해줘\"라고 말씀해 주세요."
+                ),
+            },
+            {"role": "user", "content": "1번 해줘"},
+        ],
+    )
+    ctx = RunContext(client="WEB", client_context=EXT_CTX, exec_context={}, has_action_runner=True, is_app=False)
+    selected = await rt_instance._select_tools(task, ctx)
+    names = [t.name for t in selected]
+    assert "action_portal_get_grade_report" in names
+
 

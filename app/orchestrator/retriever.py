@@ -134,15 +134,40 @@ class SemanticToolRetriever:
             role = getattr(h, "role", None) or (h.get("role") if isinstance(h, dict) else None)
             content = getattr(h, "content", None) or (h.get("content") if isinstance(h, dict) else "")
             if content:
-                # Clean and limit assistant message length to preserve entities without vector noise
+                # Clean and limit assistant message length while preserving both intro and trailing options
                 clean_content = content.replace("\n", " ").strip()
-                if role == "assistant" and len(clean_content) > 250:
-                    clean_content = clean_content[:250]
+                if role == "assistant" and len(clean_content) > 500:
+                    clean_content = f"{clean_content[:200]} ... {clean_content[-300:]}"
                 prev_turns.append(clean_content)
 
         if prev_turns:
             return f"{' '.join(prev_turns)} {q}"
         return q
+
+    @staticmethod
+    def _extract_lexical_words(query: str, augmented_query: str) -> List[str]:
+        """Extract de-particled lexical tokens; include history tokens for short follow-up queries."""
+        def _tokenize(text: str) -> List[str]:
+            raw_words = [w.strip() for w in re.findall(r"[a-zA-Z0-9가-힣]+", text.lower()) if len(w.strip()) >= 2]
+            tokens: List[str] = []
+            for w in raw_words:
+                clean = re.sub(r"(에서|으로|로|은|는|이|가|을|를|과|와|의|해줘|알려줘|조회해줘|보여줘)$", "", w)
+                tokens.append(clean if len(clean) >= 2 else w)
+            return tokens
+
+        clean_words = _tokenize(query)
+        if len(clean_words) <= 2 and augmented_query != query.strip():
+            seen = set(clean_words)
+            for w in _tokenize(augmented_query):
+                if w not in seen:
+                    seen.add(w)
+                    clean_words.append(w)
+
+        expanded_words = list(clean_words)
+        for w in clean_words:
+            if len(w) == 4 and not w.isdigit():
+                expanded_words.extend([w[:2], w[2:]])
+        return expanded_words
 
     async def retrieve(
         self,
@@ -172,18 +197,7 @@ class SemanticToolRetriever:
         dense_scores = np.dot(self.vectors, query_vec)
 
         # 2. Dynamic Lexical Match against tool metadata (Zero-Hardcoding)
-        # Extract keywords and de-particle common Korean postpositions
-        raw_words = [w.strip() for w in re.findall(r"[a-zA-Z0-9가-힣]+", query.lower()) if len(w.strip()) >= 2]
-        clean_words = []
-        for w in raw_words:
-            clean = re.sub(r"(에서|으로|로|은|는|이|가|을|를|과|와|의|해줘|알려줘|조회해줘|보여줘)$", "", w)
-            clean_words.append(clean if len(clean) >= 2 else w)
-
-        # Decompose compound words (e.g. '개설강의' -> '개설', '강의') for Korean agglutinative matching
-        expanded_words = list(clean_words)
-        for w in clean_words:
-            if len(w) == 4 and not w.isdigit():
-                expanded_words.extend([w[:2], w[2:]])
+        expanded_words = self._extract_lexical_words(query, augmented_query)
 
         scored_tools = []
         for idx, tool in enumerate(self.tools):
@@ -245,11 +259,7 @@ class SemanticToolRetriever:
             query_vec /= norm
 
         dense_scores = np.dot(self.vectors, query_vec)
-        raw_words = [w.strip() for w in re.findall(r"[a-zA-Z0-9가-힣]+", query.lower()) if len(w.strip()) >= 2]
-        clean_words = []
-        for w in raw_words:
-            clean = re.sub(r"(에서|으로|로|은|는|이|가|을|를|과|와|의|해줘|알려줘|조회해줘|보여줘)$", "", w)
-            clean_words.append(clean if len(clean) >= 2 else w)
+        clean_words = self._extract_lexical_words(query, augmented_query)
 
         scored_tools = []
         for idx, tool in enumerate(self.tools):
