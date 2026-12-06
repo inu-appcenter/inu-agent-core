@@ -41,6 +41,7 @@ from app.agent.browser.controller import (
     BrowserController,
     browser_tool_schemas,
 )
+from app.agent.notice_search import SEARCH_NOTICES, search_notices, search_notices_schema
 from app.agent.prompts import build_agent_system_prompt
 from app.agent.state import (
     AWAITING_STATUS_BY_KIND,
@@ -71,6 +72,7 @@ MAX_STEPS_PER_RUN = 16        # 한 번의 스트림(사용자 요청/재개)에
 MAX_STEPS_TOTAL = 60          # Task 전체 누적 상한
 RUN_TIME_BUDGET_SECONDS = 150
 MAX_TOOL_RESULT_CHARS = 6000
+NOTICE_RESULT_CHARS = 9000  # 공지 검색은 본문 몇 개를 함께 돌려주므로 조금 더 길게 둔다
 BROWSER_RESULT_CHARS = 9000   # 페이지 스냅샷 (본문 + 요소 목록)
 MAX_PROMPT_MESSAGES = 60      # 프롬프트에 넣는 최근 메시지 수
 MAX_STORED_MESSAGES = 120
@@ -507,7 +509,10 @@ class AgentRuntime:
                 return
 
             domain_tools = await self._select_tools(task, rt)
-            tool_schemas = control_tool_schemas() + browser_tool_schemas() + [t.get_schema() for t in domain_tools]
+            tool_schemas = (
+                control_tool_schemas() + [search_notices_schema()] + browser_tool_schemas()
+                + [t.get_schema() for t in domain_tools]
+            )
             messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
             messages += self._prompt_messages(task)
 
@@ -701,6 +706,20 @@ class AgentRuntime:
         if name in BROWSER_TOOL_NAMES:
             async for ev in self._execute_browser(task, rt, name, args, tc["id"], outcome):
                 yield ev
+            return
+
+        if name == SEARCH_NOTICES:
+            status_id = f"notice_{tc['id'][-8:] if tc.get('id') else uuid4().hex[:8]}"
+            yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="학교 공지 게시판을 찾는 중...",
+                                   status_category="CAMPUS_BROWSE", status_state="running")
+            try:
+                outcome.content = _truncate(await search_notices(args), NOTICE_RESULT_CHARS)
+            except Exception as e:
+                logger.exception("[AGENT] search_notices failed")
+                outcome.content = json.dumps({"error": f"공지 검색 실패 ({type(e).__name__}). browser_open으로 게시판을 직접 여세요."},
+                                             ensure_ascii=False)
+            yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="공지 게시판 확인 완료",
+                                   status_category="CAMPUS_BROWSE", status_state="completed")
             return
 
         tool = tool_registry.get_tool(name) if name not in HIDDEN_LEGACY_TOOLS else None

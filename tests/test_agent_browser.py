@@ -134,7 +134,7 @@ async def test_server_backend_follows_links_and_submits_get_forms(fake_web):
     assert "[사이트 메뉴]" in out
 
     out = (await c.run("browser_click", {"ref": "e4"})).content
-    assert "신청기간: 12월 10일까지" in out
+    assert "신청기간: 12월 10일(" in out  # 날짜 뒤에 요일·오늘 기준 거리가 붙는다
 
     await c.run("browser_back", {})
     await c.run("browser_select", {"ref": "e1", "value": "작성자"})
@@ -386,3 +386,89 @@ def test_runtime_exposes_browser_tools_and_hides_legacy_fetch(monkeypatch):
     for n in ("browser_open", "browser_click", "browser_type", "browser_select", "browser_back", "browser_read"):
         assert n in names
     assert "campus_web_fetch" not in names and "campus_client_browse" not in names
+
+
+# ---------------------------------------------------------------- 날짜 표시
+def test_annotate_dates_adds_weekday_and_distance():
+    from datetime import date
+    from app.agent.dates import annotate_dates, latest_deadline
+    today = date(2026, 12, 6)
+    a = lambda s: annotate_dates(s, today)  # noqa: E731
+    assert a("모집 안내(~12/9)") == "모집 안내(~12/9(수·3일 후))"
+    assert a("2026.12.09 마감") == "2026.12.09(수·3일 후) 마감"
+    assert a("12/3 16:00까지 제출") == "12/3(목·지남) 16:00까지 제출"
+    assert a("2026-12-06") == "2026-12-06(일·오늘)"
+    # 가까운 날짜의 틀린 요일은 바로잡는다
+    assert a("12월 18일(목) 밤 12시") == "12월 18일(금·12일 후) 밤 12시"
+    # 먼 날짜는 원문 요일로 연도를 고른다(2026-03-05가 목요일)
+    assert a("3.5(목) 이후") == "3.5(목·지남) 이후"
+    # 분수·버전 번호·주소는 건드리지 않는다
+    assert a("수업일수 1/3선까지, 버전 2.2.1") == "수업일수 1/3선까지, 버전 2.2.1"
+    url = "https://www.inu.ac.kr/2026/12/04/a /bbs/inu/249/433879/artclView.do"
+    assert a(url) == url
+    assert latest_deadline("모집(~12.11(금))", today) == date(2026, 12, 11)
+    assert latest_deadline("~1/5", today) == date(2027, 1, 5)
+    assert latest_deadline("안내", today) is None
+
+
+# ---------------------------------------------------------------- 공지 검색
+RSS = """<rss><channel><title>RSS 게시판 2.0</title>
+<item><title>[학생지원과] 교내봉사장학생 추가 모집(~12/10(목))</title>
+<link>https://www.inu.ac.kr/bbs/inu/249/1/artclView?layout=unknown</link>
+<pubDate>Fri, 04 Dec 2026 17:01:38 +0900</pubDate><departmentName>학생지원과</departmentName>
+<category>교내봉사장학금</category><description>모집인원 1명 &amp;#9312; 재학생</description></item>
+<item><title>[재무회계과] 국가근로장학생 추가 모집[~12/2]</title>
+<link>https://www.inu.ac.kr/bbs/inu/249/2/artclView?layout=unknown</link>
+<pubDate>Mon, 23 Nov 2026 10:00:00 +0900</pubDate><description>마감</description></item>
+<item><title>2027 협성장학생 선발 안내</title>
+<link>https://www.inu.ac.kr/bbs/inu/249/3/artclView?layout=unknown</link>
+<pubDate>Tue, 01 Dec 2026 10:00:00 +0900</pubDate><description>부산 소재 고교 출신</description></item>
+</channel></rss>"""
+
+ARTICLE = """<html><body><div class="view-info"><h2 class="view-title">교내봉사장학생 추가 모집</h2>
+<p>작성자 학생지원과 (032-835-0000)</p><div class="view-con"><p><span>2</span><span>0</span><span>26</span>. 12. 10.(목) 18시까지 이메일 제출</p></div>
+<div class="view-file">첨부파일 신청서.hwp</div>다음글 다른 글</div><div class="view-navi"></div></body></html>"""
+
+
+class _FakeResp:
+    def __init__(self, url, text, status=200):
+        self.url, self.text, self.status_code = url, text, status
+
+
+class _FakeClient:
+    def __init__(self, pages):
+        self.pages, self.calls = pages, []
+
+    async def get(self, url):
+        self.calls.append(url)
+        return _FakeResp(url, self.pages.get(url, ""), 200 if url in self.pages else 404)
+
+
+def test_search_notices_scans_rss_filters_and_reads_bodies(monkeypatch):
+    import asyncio
+    from datetime import date
+    from app.agent import notice_search as ns
+    monkeypatch.setattr(ns, "today_kst", lambda: date(2026, 12, 6))
+    client = _FakeClient({
+        "https://www.inu.ac.kr/bbs/inu/249/rssList.do?row=200": RSS,
+        "https://www.inu.ac.kr/bbs/inu/249/1/artclView.do": ARTICLE,
+    })
+    out = json.loads(asyncio.run(ns.NoticeSearcher(client).search(
+        {"keywords": ["봉사장학", "근로"], "boards": ["장학"], "read_top": 1})))
+    assert out["boards"] == [{"board": "학교 공지-장학금", "posts_scanned": 3}]
+    titles = [r["title"] for r in out["results"]]
+    assert titles == ["[학생지원과] 교내봉사장학생 추가 모집(~12/10(목·4일 후))"]
+    # 마감 지난 글은 결과에서 빼고 제목만 따로 준다
+    assert out["closed_titles"] == ["[재무회계과] 국가근로장학생 추가 모집[~12/2(수·지남)]"]
+    body = out["results"][0]["body"]
+    assert "2026. 12. 10.(목·4일 후) 18시까지" in body  # 글자별 span이 붙어서 이어진다
+    assert "신청서.hwp" in body and "다음글" not in body
+
+
+def test_search_notices_rejects_outside_hosts():
+    import asyncio
+    from app.agent import notice_search as ns
+    client = _FakeClient({})
+    out = json.loads(asyncio.run(ns.NoticeSearcher(client).search({"keywords": ["x"], "boards": ["https://example.com"]})))
+    assert out["boards"][0]["posts_scanned"] == 0 and "error" in out["boards"][0]
+    assert client.calls == []
