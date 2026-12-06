@@ -522,3 +522,38 @@ def test_search_notices_reads_library_api(monkeypatch):
     assert [r["title"] for r in out["results"]] == ["[INU Town] 크리스마스 테마 이벤트 안내"]
     assert "12. 18.(금·12일 후)" in out["results"][0]["body"]
     assert out["closed_titles"] == ["전자정보박람회 이벤트 (~5월29일(금·지남)까지)"]
+
+
+def test_footer_contact_is_kept_in_snapshot():
+    from app.agent.browser.controller import format_snapshot
+    from app.agent.browser.snapshot import parse_html
+    html = ("<html><body><div id='container'><p>취업 프로그램 안내</p></div>"
+            "<footer><p>(우: 22012) 인천광역시 연수구 아카데미로 119 17호관 105호 / 전화:032) 835-9610</p>"
+            "<p>COPYRIGHT</p></footer></body></html>")
+    snap = parse_html(html, "https://job.inu.ac.kr/")
+    assert "17호관 105호" in snap["footer"] and "835-9610" in snap["footer"]
+    state = {**snap, "backend": "server"}
+    assert "[페이지 하단 주소·연락처]" in format_snapshot(state)
+
+
+def test_search_puts_each_boards_best_post_first(monkeypatch):
+    import asyncio
+    from datetime import date
+    from app.agent import notice_search as ns
+    monkeypatch.setattr(ns, "today_kst", lambda: date(2026, 12, 6))
+    rss = "<rss><channel>" + "".join(
+        f"<item><title>프로그램 {i} 안내(~12/{10 + i})</title><link>https://www.inu.ac.kr/bbs/inu/2006/{i}/artclView</link>"
+        f"<pubDate>Fri, 04 Dec 2026 10:00:00 +0900</pubDate></item>" for i in range(5)) + "</channel></rss>"
+    listing = json.dumps({"data": {"list": [{"id": "x", "title": "크리스마스 이벤트", "dateCreated": "2026-12-02 10:00:00"}]}})
+    client = _FakeClient({
+        "https://www.inu.ac.kr/bbs/inu/2006/rssList.do?row=200": rss,
+        f"{ns.LIB_API}/bulletin-boards/1/bulletins?offset=0&max={ns.LIB_ROWS}": listing,
+    })
+    client_get = client.get
+    async def get(url, headers=None):
+        return await client_get(url)
+    client.get = get
+    out = json.loads(asyncio.run(ns.NoticeSearcher(client).search(
+        {"keywords": ["프로그램", "이벤트"], "boards": ["전체", "도서관"], "read_top": 0})))
+    boards = [r["board"] for r in out["results"][:2]]
+    assert sorted(boards) == ["학교 공지-전체", "학산도서관 공지"]

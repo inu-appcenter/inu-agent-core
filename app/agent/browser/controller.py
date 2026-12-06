@@ -130,6 +130,8 @@ def format_snapshot(state: Dict[str, Any], note: str = "") -> str:
         parts.append(f"[본문]\n{body}")
     else:
         parts.append("[본문] (텍스트 없음)")
+    if state.get("footer"):
+        parts.append(f"[페이지 하단 주소·연락처] {state['footer']}")
 
     elements = state.get("elements") or []
     main_els = [e for e in elements if not e.get("nav")]
@@ -594,6 +596,7 @@ class BrowserController:
             "url": url,
             "title": snap.get("title") or "",
             "text": snap.get("text") or "",
+            "footer": snap.get("footer") or "",
             "elements": snap.get("elements") or [],
             "forms": snap.get("forms") or [],
             "dialogs": snap.get("dialogs") or [],

@@ -165,6 +165,7 @@ _SPECIAL_TOKEN_RE = re.compile(r"<\|[^<>|\n]{0,24}\|?>|<\|>")
 _LEAKED_CALL_START_RE = re.compile(r"call:[A-Za-z_]")
 _LEAKED_CALL_RE = re.compile(r"call:([A-Za-z_]\w*)\s*\{(.*?)\}(?=\s*(?:call:|$))", re.S)
 _CALL_PREFIXES = ("call:", "call", "cal", "ca", "c")
+_BARE_VALUE_RE = re.compile(r'(?<=")\s*:(\s*)(?!["\[{]|-?\d+(?:\.\d+)?\s*[,}\]]|(?:true|false|null)\s*[,}\]])([^,}\]"]+)')
 _BARE_KEY_RE = re.compile(r"(^|[{,\[]\s*)([A-Za-z_]\w*)\s*:")
 
 
@@ -217,6 +218,8 @@ def _parse_leaked_calls(content: str, valid_names: set) -> tuple:
         args: Dict[str, Any] = {}
         if body:
             js = "{" + _BARE_KEY_RE.sub(lambda k: f'{k.group(1)}"{k.group(2)}":', body) + "}"
+            # 값에 따옴표가 없으면(content:홈페이지 탐색) 문자열로 감싼다. 숫자·true/false·배열·객체는 그대로 둔다
+            js = _BARE_VALUE_RE.sub(lambda v: f':{v.group(1)}"{v.group(2).strip()}"', js)
             try:
                 parsed = json.loads(js)
                 args = parsed if isinstance(parsed, dict) else {}
@@ -1104,11 +1107,18 @@ class AgentRuntime:
     async def _finalize_without_tools(self, task: AgentTask, rt: RunContext, note: str) -> AsyncGenerator[AgentStreamEvent, None]:
         messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
         messages += self._prompt_messages(task)
-        messages.append({"role": "system", "content": note})
+        messages.append({"role": "system", "content": note + " 도구는 더 호출할 수 없으니 call: 형식을 쓰지 말고 답변 글만 쓰세요."})
         chunks: List[str] = []
+        sanitizer = _TokenSanitizer()  # 도구 호출 형식이 글자로 새어 나와도 화면에는 내보내지 않는다
         async for token in llm_client.stream_chat(messages=messages):
-            chunks.append(token)
-            yield AgentStreamEvent(event_type="TOKEN", content=token)
+            visible = sanitizer.feed(token)
+            if visible:
+                chunks.append(visible)
+                yield AgentStreamEvent(event_type="TOKEN", content=visible)
+        tail = sanitizer.flush()
+        if tail:
+            chunks.append(tail)
+            yield AgentStreamEvent(event_type="TOKEN", content=tail)
         text = "".join(chunks).strip()
         if not text:
             text = "확인한 정보로 답변을 만들지 못했습니다. 질문을 조금 바꿔서 다시 말씀해 주세요."

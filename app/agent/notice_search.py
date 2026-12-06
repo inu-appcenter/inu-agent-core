@@ -335,6 +335,14 @@ class NoticeSearcher:
             return (group, dl or date.max, -it["score"], -posted.toordinal())
 
         open_items.sort(key=order)
+        # 게시판을 여러 개 넣었으면 게시판마다 가장 잘 맞는 글을 맨 앞에 하나씩 둔다.
+        # 한 게시판(예: 전체 공지)의 글이 상위를 다 차지해 다른 게시판(도서관 등)의 글이 본문 읽기에서 빠지지 않게.
+        leaders, seen_boards = [], set()
+        for it in sorted(open_items, key=lambda x: (-x["score"],) + order(x)):
+            if it["board"] not in seen_boards:
+                seen_boards.add(it["board"])
+                leaders.append(it)
+        open_items = leaders + [it for it in open_items if it not in leaders]
         closed_items.sort(key=lambda it: -(it["posted"] or date.min).toordinal())
         limit = max(1, min(int(args.get("max_results") or 15), MAX_RESULTS))
         shown = open_items[:limit]
