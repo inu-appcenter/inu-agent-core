@@ -24,8 +24,8 @@
 | 학생증발급 | /inu/639/subview.do |
 | 병무행정/예비군 | /inu/848/subview.do |
 | IT서비스 | /inu/641/subview.do |
-| 편의/복지 | /inu/642/subview.do |
-| 식당메뉴 | /inu/643/subview.do (식단 자체는 자바스크립트로 불러오므로 학식 정형 도구를 먼저 쓴다) |
+| 편의/복지 (서점·복사점·우체국·은행·안경점·문구점 등 건물별 위치·전화) | /inu/642/subview.do — 캠퍼스에 어떤 시설이 "있냐/없냐"는 이 표를 확인하고 답한다 |
+| 식당메뉴 | /inu/643/subview.do (식단 자체는 자바스크립트로 불러오므로 학식 정형 도구를 먼저 쓴다. 운영시간·가격은 site_guide: cafeteria) |
 | 기숙사 소개 → 생활원 홈페이지 | /inu/644/subview.do → https://www.inu.ac.kr/sites/dorm/index.do (site_guide: dorm) |
 | 보건진료소 | /inu/857/subview.do |
 | 소속/교직원 검색 (전화번호·담당업무) | /inu/742/subview.do |

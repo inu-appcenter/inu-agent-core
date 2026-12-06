@@ -22,6 +22,7 @@ import time
 from urllib.parse import urlparse
 from uuid import uuid4
 
+from app.tools.action_tool import ClientActionTool
 from app.agent.control_tools import (
     ASK_USER,
     CONTROL_TOOL_NAMES,
@@ -155,6 +156,82 @@ def _grant_intent_credit(task: AgentTask) -> None:
     }
 
 
+# Gemma 등의 채팅 템플릿 토큰(<|"|>, <|tool_call>, <|end|> …)이 글자로 새어 나온 것
+_SPECIAL_TOKEN_RE = re.compile(r"<\|[^<>|\n]{0,24}\|?>|<\|>")
+
+
+_LEAKED_CALL_START_RE = re.compile(r"call:[A-Za-z_]")
+_LEAKED_CALL_RE = re.compile(r"call:([A-Za-z_]\w*)\s*\{(.*?)\}(?=\s*(?:call:|$))", re.S)
+_CALL_PREFIXES = ("call:", "call", "cal", "ca", "c")
+_BARE_KEY_RE = re.compile(r"(^|[{,\[]\s*)([A-Za-z_]\w*)\s*:")
+
+
+class _TokenSanitizer:
+    """스트리밍 조각에서 특수 토큰을 걸러 내고, 모델이 도구 호출을 글자로 쓰기 시작하면(call:이름{...}) 그 뒤를 숨긴다.
+    조각 경계에 걸친 '<|…'나 'call' 앞부분은 다음 조각까지 잠시 붙잡아 둔다."""
+
+    def __init__(self) -> None:
+        self._held = ""
+        self.muted = False
+
+    def feed(self, chunk: str) -> str:
+        if self.muted:
+            return ""
+        text = _SPECIAL_TOKEN_RE.sub("", self._held + chunk)
+        self._held = ""
+        m = _LEAKED_CALL_START_RE.search(text)
+        if m:
+            self.muted = True
+            return text[: m.start()]
+        start = text.rfind("<|")
+        if start != -1 and ">" not in text[start:] and len(text) - start <= 26:
+            self._held, text = text[start:], text[:start]
+        elif text.endswith("<"):
+            self._held, text = "<", text[:-1]
+        else:
+            for pre in _CALL_PREFIXES:
+                if text.endswith(pre):
+                    self._held, text = pre, text[: -len(pre)]
+                    break
+        return text
+
+    def flush(self) -> str:
+        held, self._held = self._held, ""
+        if self.muted:
+            return ""
+        return held if held == "<" or held in _CALL_PREFIXES else held.replace("<|", "")
+
+
+def _parse_leaked_calls(content: str, valid_names: set) -> tuple:
+    """Gemma 템플릿 형식 'call:name{key:<|"|>값<|"|>,n:3}'이 글자로 나온 경우 실제 도구 호출로 바꾼다.
+    (도구 호출 목록, 호출 앞의 설명 글) — 못 바꾸면 ([], content)."""
+    text = content.replace('<|"|>', '"')
+    calls = []
+    first = None
+    for m in _LEAKED_CALL_RE.finditer(text):
+        name, body = m.group(1), m.group(2).strip()
+        if name not in valid_names:
+            continue
+        args: Dict[str, Any] = {}
+        if body:
+            js = "{" + _BARE_KEY_RE.sub(lambda k: f'{k.group(1)}"{k.group(2)}":', body) + "}"
+            try:
+                parsed = json.loads(js)
+                args = parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                # 값에 따옴표가 빠진 경우: key:value,key2:value2 를 문자열로 받는다
+                for part in re.split(r",(?=\s*[A-Za-z_]\w*\s*:)", body):
+                    if ":" in part:
+                        k, v = part.split(":", 1)
+                        args[k.strip()] = v.strip().strip('"')
+        calls.append({"type": "function", "function": {"name": name, "arguments": args}})
+        if first is None:
+            first = m.start()
+    if not calls:
+        return [], content
+    return calls, _SPECIAL_TOKEN_RE.sub("", text[:first]).strip()
+
+
 # "진행할까요?", "신청하시겠어요?", "'진행해줘'라고 말씀해 주세요"처럼 사용자의 진행 결정을 기다리는 답
 _GO_AHEAD_RE = re.compile(
     r"(진행|신청|제출|실행|예약|등록)(을|를)?\s*(할까요|하시겠어요|하시겠습니까|해 ?드릴까요)\s*\?"
@@ -164,6 +241,39 @@ _GO_AHEAD_RE = re.compile(
 
 def _awaits_go_ahead(content: str) -> bool:
     return bool(_GO_AHEAD_RE.search(content or ""))
+
+
+def _did_work_this_turn(task: AgentTask) -> bool:
+    """이번 사용자 턴에 계획·질문·승인 외의 도구가 한 번이라도 성공했는지."""
+    for m in reversed(task.messages):
+        role = m.get("role")
+        if role == "user":
+            return False
+        if role != "tool" or m.get("name") in CONTROL_TOOL_NAMES:
+            continue
+        text = str(m.get("content") or "")
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            # 도메인 도구 실행기는 실패를 "[시스템 오류 고지]: …" 텍스트로 돌려준다
+            if "[시스템 오류 고지]" in text:
+                continue
+            return True
+        if isinstance(data, dict) and (data.get("error") or data.get("skipped") or data.get("success") is False):
+            continue
+        return True
+    return False
+
+
+_NO_DEVICE_RESULT = json.dumps({
+    "error": "NO_DEVICE",
+    "note": "이 작업은 사용자 단말기(인천대 에이전트 확장 프로그램 또는 앱)에서만 실행됩니다. 지금은 연결된 단말기가 없어 실행할 수 없습니다. "
+            "승인을 요청하지 말고, 확장 프로그램 설치·포털 계정 연동 방법과 사용자가 직접 신청할 수 있는 경로를 안내하세요.",
+}, ensure_ascii=False)
+
+
+def _needs_missing_device(rt: "RunContext", tool: Any) -> bool:
+    return isinstance(tool, ClientActionTool) and not rt.has_action_runner
 
 
 def _has_intent_credit(task: AgentTask) -> bool:
@@ -377,6 +487,8 @@ class AgentRuntime:
     # ------------------------------------------------------------------ #
     async def _run_loop(self, task: AgentTask, rt: RunContext) -> AsyncGenerator[AgentStreamEvent, None]:
         steps = 0
+        retry_note = ""
+        retried_broken_call = False
         while True:
             over_budget = (
                 steps >= MAX_STEPS_PER_RUN
@@ -399,8 +511,14 @@ class AgentRuntime:
             messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
             messages += self._prompt_messages(task)
 
+            if retry_note:
+                # 대화 중간에 system 메시지를 끼우면 일부 채팅 템플릿이 거부하므로 시스템 프롬프트 끝에 붙인다
+                messages[0]["content"] += f"\n\n[이번 단계 안내] {retry_note}"
+                retry_note = ""
+
             response = None
             streamed_content = False
+            sanitizer = _TokenSanitizer()
             try:
                 async for event_type, data in llm_client.stream_chat_with_tools(
                     messages=messages, tools=tool_schemas, tool_choice="auto", temperature=0.1,
@@ -409,9 +527,14 @@ class AgentRuntime:
                         yield AgentStreamEvent(event_type="THINKING", thinking=data)
                     elif event_type == "content_chunk" and data:
                         streamed_content = True
-                        yield AgentStreamEvent(event_type="TOKEN", content=data)
+                        visible = sanitizer.feed(data)
+                        if visible:
+                            yield AgentStreamEvent(event_type="TOKEN", content=visible)
                     elif event_type == "done":
                         response = data
+                tail = sanitizer.flush()
+                if tail:
+                    yield AgentStreamEvent(event_type="TOKEN", content=tail)
             except Exception as e:
                 logger.warning(f"[AGENT_TASK] streaming step failed: {e}; trying non-streaming")
                 try:
@@ -426,11 +549,29 @@ class AgentRuntime:
             response = response or {}
             content = str(response.get("content") or "")
             tool_calls = self._assign_call_ids(response)
+            if not tool_calls and "call:" in content:
+                valid = {t["function"]["name"] for t in tool_schemas if t.get("function")}
+                leaked, prefix = _parse_leaked_calls(content, valid)
+                if leaked:
+                    logger.warning(f"[AGENT_TASK] recovered {len(leaked)} tool call(s) written as text in task={task.task_id}")
+                    tool_calls = self._assign_call_ids({"tool_calls": leaked})
+                    content = prefix
 
             logger.info(
                 f"[AGENT_TASK_STEP] task={task.task_id} step={task.step_count} "
                 f"calls={[tc['function']['name'] for tc in tool_calls]}"
             )
+
+            if not tool_calls and _SPECIAL_TOKEN_RE.search(content) and not retried_broken_call:
+                # 모델이 도구 호출을 쓰다가 형식이 깨져 내부 토큰이 글자로 새어 나왔다 → 최종 답이 아니다. 한 번 다시 시도.
+                logger.warning(f"[AGENT_TASK] broken tool call text in task={task.task_id}; retrying once")
+                retried_broken_call = True
+                retry_note = (
+                    "직전 응답에서 도구 호출 형식이 깨졌습니다. 할 일을 말로 예고하지 말고, "
+                    "필요한 도구를 올바른 형식으로 바로 호출하세요. 도구가 필요 없으면 최종 답변만 쓰세요."
+                )
+                continue
+            content = _SPECIAL_TOKEN_RE.sub("", content).strip() if _SPECIAL_TOKEN_RE.search(content) else content
 
             if not tool_calls:
                 if content.strip():
@@ -439,9 +580,14 @@ class AgentRuntime:
                     task.messages.append({"role": "assistant", "content": content})
                     # 모델이 도구 없이 최종 답을 냈다 = 보통은 계획한 일을 마쳤다(모델이 완료 표시를 잊는 경우가 많음).
                     # 다만 이번 턴에 승인을 거절했거나, 답이 "진행할까요?"처럼 사용자 결정을 기다리면
-                    # 일이 끝난 게 아니므로 진행 중 표시만 내린다.
+                    # 일이 끝난 게 아니므로 진행 중 표시만 내린다. 이번 턴에 성공한 도구가 하나도 없을 때도
+                    # (로그인 필요, 단말기 없음 등) 계획을 완료로 표시하지 않는다.
                     if task.plan and any(p.status != "completed" for p in task.plan):
-                        declined = task.declined_turn == _user_turn(task) or _awaits_go_ahead(content)
+                        declined = (
+                            task.declined_turn == _user_turn(task)
+                            or _awaits_go_ahead(content)
+                            or not _did_work_this_turn(task)
+                        )
                         for p in task.plan:
                             if not declined:
                                 p.status = "completed"
@@ -534,6 +680,9 @@ class AgentRuntime:
                     ensure_ascii=False,
                 )
                 return
+            if bound_name not in BROWSER_TOOL_NAMES and _needs_missing_device(rt, tool_registry.get_tool(bound_name)):
+                outcome.content = _NO_DEVICE_RESULT
+                return
             if bound_name in BROWSER_TOOL_NAMES and _has_intent_credit(task):
                 # 사용자가 이번 요청에서 이미 이 사이트의 신청을 승인했다 → 같은 카드를 다시 띄우지 않고 진행.
                 # 삭제·취소 같은 버튼은 _execute_browser가 승인 범위를 쓰지 않으므로 그때 따로 묻는다.
@@ -557,6 +706,11 @@ class AgentRuntime:
         tool = tool_registry.get_tool(name) if name not in HIDDEN_LEGACY_TOOLS else None
         if tool is None:
             outcome.content = json.dumps({"error": f"'{name}' 도구가 없습니다. 제공된 도구 목록에서 고르세요."}, ensure_ascii=False)
+            return
+
+        # 단말기가 없으면 실행될 수 없는 작업 → 승인 카드를 띄우지 않고 모델에게 안내하게 한다
+        if is_mutation_tool(tool) and _needs_missing_device(rt, tool):
+            outcome.content = _NO_DEVICE_RESULT
             return
 
         # 변경 작업을 승인 없이 바로 호출하면 런타임이 승인 요청으로 바꾼다 (안전장치)
