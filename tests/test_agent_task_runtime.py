@@ -407,3 +407,17 @@ def test_token_sanitizer_mutes_text_after_a_leaked_call():
     s = runtime_module._TokenSanitizer()
     out = "".join(s.feed(c) for c in ["a <", "b> c", " call", "er ok"]) + s.flush()
     assert out == "a <b> c caller ok"
+
+
+def test_parse_leaked_calls_with_unquoted_values():
+    calls, _ = runtime_module._parse_leaked_calls(
+        "call:update_plan{items:[{content:컴퓨터공학부 홈페이지 탐색,status:completed},{content:최종 답변,status:pending}]}",
+        {"update_plan"})
+    assert calls[0]["function"]["arguments"]["items"] == [
+        {"content": "컴퓨터공학부 홈페이지 탐색", "status": "completed"},
+        {"content": "최종 답변", "status": "pending"},
+    ]
+    calls, _ = runtime_module._parse_leaked_calls(
+        'call:browser_open{url:<|"|>https://cse.inu.ac.kr<|"|>,use_device:false}', {"browser_open"})
+    assert calls[0]["function"]["arguments"] == {"url": "https://cse.inu.ac.kr", "use_device": False}
+

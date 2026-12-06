@@ -424,6 +424,17 @@ def _tidy(raw: str) -> str:
 LOGIN_URL_MARKERS = ("login.face", "/enpass/login", "login.do", "sso/login", "ssologin")
 
 
+_CONTACT_RE = re.compile(r"\d{1,3}호관|\(우[:\s]*\d|우\)\s*\d{5}|아카데미로|(?:전화|TEL|Tel|대표)\s*[:：)]?\s*\(?0\d{1,2}", re.I)
+
+
+def _footer_contact(full_text: str) -> str:
+    """페이지 끝 1,500자 안에서 주소·전화가 든 줄을 모은다."""
+    tail = full_text[-1500:]
+    lines = [ln.strip() for ln in re.split(r"\n+", tail) if ln.strip()]
+    hits = [ln for ln in lines if _CONTACT_RE.search(ln)]
+    return " / ".join(dict.fromkeys(hits))[:400]
+
+
 def parse_html(html: str, url: str) -> Dict[str, Any]:
     parser = _SnapshotParser(url)
     try:
@@ -433,6 +444,8 @@ def parse_html(html: str, url: str) -> Dict[str, Any]:
         pass
     snap = parser.result()
     snap["url"] = url
+    # 메뉴·꼬리말은 본문에서 빼지만, 꼬리말의 주소·전화(기관 위치)는 자주 묻는 정보라 따로 남긴다
+    snap["footer"] = _footer_contact("".join(parser.text_parts))
     lower_url = url.lower()
     snap["login_wall"] = any(m in lower_url for m in LOGIN_URL_MARKERS) or (
         snap["has_password"] and ("로그인" in snap["title"] or "로그인" in snap["text"][:1500]) and len(snap["text"]) < 1500

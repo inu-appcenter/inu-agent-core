@@ -41,6 +41,7 @@ from app.agent.browser.controller import (
     BrowserController,
     browser_tool_schemas,
 )
+from app.agent.notice_search import SEARCH_NOTICES, search_notices, search_notices_schema
 from app.agent.prompts import build_agent_system_prompt
 from app.agent.state import (
     AWAITING_STATUS_BY_KIND,
@@ -71,6 +72,7 @@ MAX_STEPS_PER_RUN = 16        # 한 번의 스트림(사용자 요청/재개)에
 MAX_STEPS_TOTAL = 60          # Task 전체 누적 상한
 RUN_TIME_BUDGET_SECONDS = 150
 MAX_TOOL_RESULT_CHARS = 6000
+NOTICE_RESULT_CHARS = 9000  # 공지 검색은 본문 몇 개를 함께 돌려주므로 조금 더 길게 둔다
 BROWSER_RESULT_CHARS = 9000   # 페이지 스냅샷 (본문 + 요소 목록)
 MAX_PROMPT_MESSAGES = 60      # 프롬프트에 넣는 최근 메시지 수
 MAX_STORED_MESSAGES = 120
@@ -163,6 +165,7 @@ _SPECIAL_TOKEN_RE = re.compile(r"<\|[^<>|\n]{0,24}\|?>|<\|>")
 _LEAKED_CALL_START_RE = re.compile(r"call:[A-Za-z_]")
 _LEAKED_CALL_RE = re.compile(r"call:([A-Za-z_]\w*)\s*\{(.*?)\}(?=\s*(?:call:|$))", re.S)
 _CALL_PREFIXES = ("call:", "call", "cal", "ca", "c")
+_BARE_VALUE_RE = re.compile(r'(?<=")\s*:(\s*)(?!["\[{]|-?\d+(?:\.\d+)?\s*[,}\]]|(?:true|false|null)\s*[,}\]])([^,}\]"]+)')
 _BARE_KEY_RE = re.compile(r"(^|[{,\[]\s*)([A-Za-z_]\w*)\s*:")
 
 
@@ -215,6 +218,8 @@ def _parse_leaked_calls(content: str, valid_names: set) -> tuple:
         args: Dict[str, Any] = {}
         if body:
             js = "{" + _BARE_KEY_RE.sub(lambda k: f'{k.group(1)}"{k.group(2)}":', body) + "}"
+            # 값에 따옴표가 없으면(content:홈페이지 탐색) 문자열로 감싼다. 숫자·true/false·배열·객체는 그대로 둔다
+            js = _BARE_VALUE_RE.sub(lambda v: f':{v.group(1)}"{v.group(2).strip()}"', js)
             try:
                 parsed = json.loads(js)
                 args = parsed if isinstance(parsed, dict) else {}
@@ -507,7 +512,10 @@ class AgentRuntime:
                 return
 
             domain_tools = await self._select_tools(task, rt)
-            tool_schemas = control_tool_schemas() + browser_tool_schemas() + [t.get_schema() for t in domain_tools]
+            tool_schemas = (
+                control_tool_schemas() + [search_notices_schema()] + browser_tool_schemas()
+                + [t.get_schema() for t in domain_tools]
+            )
             messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
             messages += self._prompt_messages(task)
 
@@ -701,6 +709,21 @@ class AgentRuntime:
         if name in BROWSER_TOOL_NAMES:
             async for ev in self._execute_browser(task, rt, name, args, tc["id"], outcome):
                 yield ev
+            return
+
+        if name == SEARCH_NOTICES:
+            status_id = f"notice_{tc['id'][-8:] if tc.get('id') else uuid4().hex[:8]}"
+            yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="학교 공지 게시판을 찾는 중...",
+                                   status_category="CAMPUS_BROWSE", status_state="running")
+            logger.info(f"[AGENT] search_notices args={json.dumps(args, ensure_ascii=False)[:300]}")
+            try:
+                outcome.content = _truncate(await search_notices(args), NOTICE_RESULT_CHARS)
+            except Exception as e:
+                logger.exception("[AGENT] search_notices failed")
+                outcome.content = json.dumps({"error": f"공지 검색 실패 ({type(e).__name__}). browser_open으로 게시판을 직접 여세요."},
+                                             ensure_ascii=False)
+            yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="공지 게시판 확인 완료",
+                                   status_category="CAMPUS_BROWSE", status_state="completed")
             return
 
         tool = tool_registry.get_tool(name) if name not in HIDDEN_LEGACY_TOOLS else None
@@ -1084,11 +1107,18 @@ class AgentRuntime:
     async def _finalize_without_tools(self, task: AgentTask, rt: RunContext, note: str) -> AsyncGenerator[AgentStreamEvent, None]:
         messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
         messages += self._prompt_messages(task)
-        messages.append({"role": "system", "content": note})
+        messages.append({"role": "system", "content": note + " 도구는 더 호출할 수 없으니 call: 형식을 쓰지 말고 답변 글만 쓰세요."})
         chunks: List[str] = []
+        sanitizer = _TokenSanitizer()  # 도구 호출 형식이 글자로 새어 나와도 화면에는 내보내지 않는다
         async for token in llm_client.stream_chat(messages=messages):
-            chunks.append(token)
-            yield AgentStreamEvent(event_type="TOKEN", content=token)
+            visible = sanitizer.feed(token)
+            if visible:
+                chunks.append(visible)
+                yield AgentStreamEvent(event_type="TOKEN", content=visible)
+        tail = sanitizer.flush()
+        if tail:
+            chunks.append(tail)
+            yield AgentStreamEvent(event_type="TOKEN", content=tail)
         text = "".join(chunks).strip()
         if not text:
             text = "확인한 정보로 답변을 만들지 못했습니다. 질문을 조금 바꿔서 다시 말씀해 주세요."

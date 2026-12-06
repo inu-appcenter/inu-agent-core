@@ -26,6 +26,7 @@ from app.core.anonymizer import sanitize_text
 from app.core.logging import logger
 from app.llm.schemas import ClientActionInstruction, ClientActionRequest
 from app.tools.campus_client_browse import infer_auth_domain
+from app.agent.dates import annotate_dates
 from app.tools.campus_web_fetch import MAX_FETCH_BYTES, validate_inu_url
 
 BROWSER_OPEN = "browser_open"
@@ -129,6 +130,8 @@ def format_snapshot(state: Dict[str, Any], note: str = "") -> str:
         parts.append(f"[본문]\n{body}")
     else:
         parts.append("[본문] (텍스트 없음)")
+    if state.get("footer"):
+        parts.append(f"[페이지 하단 주소·연락처] {state['footer']}")
 
     elements = state.get("elements") or []
     main_els = [e for e in elements if not e.get("nav")]
@@ -146,7 +149,7 @@ def format_snapshot(state: Dict[str, Any], note: str = "") -> str:
         parts.append(f"[사이트 메뉴]\n{compact}{more}")
     if state.get("backend") == "snapshot":
         parts.append("(이 환경에서는 링크 이동만 가능합니다. 버튼·입력 조작은 지원되지 않습니다.)")
-    return sanitize_text("\n\n".join(parts))
+    return annotate_dates(sanitize_text("\n\n".join(parts)))  # 날짜에 실제 요일·오늘 기준 거리를 붙인다
 
 
 def _find_in_state(state: Dict[str, Any], query: str) -> str:
@@ -593,6 +596,7 @@ class BrowserController:
             "url": url,
             "title": snap.get("title") or "",
             "text": snap.get("text") or "",
+            "footer": snap.get("footer") or "",
             "elements": snap.get("elements") or [],
             "forms": snap.get("forms") or [],
             "dialogs": snap.get("dialogs") or [],
@@ -621,7 +625,7 @@ class BrowserController:
             return _err("열려 있는 페이지가 없습니다. 먼저 browser_open으로 페이지를 여세요.")
         find = str(args.get("find") or "").strip()
         if find:
-            return _find_in_state(self.state, find)
+            return annotate_dates(_find_in_state(self.state, find))
         try:
             offset = max(0, int(args.get("offset") or 0))
         except (TypeError, ValueError):
@@ -632,7 +636,7 @@ class BrowserController:
             return _err(f"본문 끝입니다 (전체 {len(text)}자).")
         end = offset + len(chunk)
         tail = f"\n…(다음: offset={end}, 전체 {len(text)}자)" if end < len(text) else "\n(본문 끝)"
-        return sanitize_text(f"[본문 {offset}~{end}자] {self.state.get('title') or ''}\n{chunk}{tail}")
+        return annotate_dates(sanitize_text(f"[본문 {offset}~{end}자] {self.state.get('title') or ''}\n{chunk}{tail}"))
 
 
 def _looks_script_rendered(snap: Dict[str, Any]) -> bool:
