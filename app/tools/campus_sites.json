@@ -34,7 +34,9 @@
     "entry_urls": {
       "메인": "https://www.inu.ac.kr/inu/index.do",
       "공지사항": "https://www.inu.ac.kr/inu/1534/subview.do",
-      "학사안내": "https://www.inu.ac.kr/inu/659/subview.do"
+      "학사안내": "https://www.inu.ac.kr/inu/659/subview.do",
+      "학사일정": "https://www.inu.ac.kr/inu/651/subview.do",
+      "소속/교직원 검색": "https://www.inu.ac.kr/inu/742/subview.do"
     },
     "fast_tools": ["api_notice", "api_unifiedSearch", "inuai_knowledge_search"]
   },
@@ -96,7 +98,7 @@
   {
     "site_id": "dorm",
     "name": "인천대학교 생활원 (기숙사)",
-    "base_url": "https://dorm.inu.ac.kr",
+    "base_url": "https://www.inu.ac.kr/sites/dorm/index.do",
     "allowed_hosts": ["dorm.inu.ac.kr"],
     "auth_type": "NONE",
     "description": "인천대학교 기숙사(생활원) 입사·퇴사 모집 공지, 생활 수칙, 상벌점 기준, 기숙사 식당 식단 및 시설 안내",
@@ -104,8 +106,10 @@
       "기숙사", "생활원", "유니돔", "입사", "퇴사", "외박", "상벌점", "제1기숙사", "제2기숙사", "제3기숙사"
     ],
     "entry_urls": {
-      "메인": "https://dorm.inu.ac.kr",
-      "공지사항": "https://dorm.inu.ac.kr/dorm/5011/subview.do"
+      "메인": "https://www.inu.ac.kr/sites/dorm/index.do",
+      "입퇴사 공지": "https://www.inu.ac.kr/dorm/6521/subview.do",
+      "생활 수칙": "https://www.inu.ac.kr/dorm/11480/subview.do",
+      "자주하는 질문": "https://www.inu.ac.kr/dorm/6527/subview.do"
     },
     "fast_tools": ["action_portal_get_dormitory_student_info", "action_dorm_apply_sleepover"]
   },

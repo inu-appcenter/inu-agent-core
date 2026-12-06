@@ -1,0 +1,121 @@
+"""
+Agent Task 저장소: Redis 우선, 사용 불가 시 프로세스 메모리(TTL) 폴백.
+같은 Task에 재개 요청이 겹치지 않도록 짧은 락도 제공합니다.
+"""
+from typing import Dict, Optional, Tuple
+import time
+
+import redis.asyncio as aioredis
+
+from app.agent.state import AgentTask
+from app.core.config import settings
+from app.core.logging import logger
+
+TASK_TTL_SECONDS = 60 * 60 * 6  # 6시간: 하루 안에 이어지는 대화는 서버가 기억
+LOCK_TTL_SECONDS = 180
+
+
+class AgentTaskStore:
+    def __init__(self) -> None:
+        self._redis: Optional[aioredis.Redis] = None
+        self._redis_unavailable = False
+        self._memory: Dict[str, Tuple[float, str]] = {}
+        self._memory_locks: Dict[str, float] = {}
+
+    @staticmethod
+    def _key(task_id: str) -> str:
+        return f"inu_agent:task:{task_id}"
+
+    @staticmethod
+    def _lock_key(task_id: str) -> str:
+        return f"inu_agent:task_lock:{task_id}"
+
+    async def _get_redis(self) -> Optional[aioredis.Redis]:
+        if self._redis_unavailable:
+            return None
+        if self._redis is None:
+            try:
+                client = aioredis.Redis(
+                    host=settings.REDIS_HOST,
+                    port=settings.REDIS_PORT,
+                    password=settings.REDIS_PASSWORD or None,
+                    db=settings.REDIS_DB,
+                    decode_responses=True,
+                    socket_connect_timeout=1.5,
+                    socket_timeout=1.5,
+                )
+                await client.ping()
+                self._redis = client
+            except Exception as e:
+                self._redis_unavailable = True
+                logger.warning(f"[AgentTaskStore] Redis unavailable ({type(e).__name__}); using in-memory fallback.")
+                return None
+        return self._redis
+
+    def _prune(self) -> None:
+        now = time.monotonic()
+        for k in [k for k, (exp, _) in self._memory.items() if exp <= now]:
+            del self._memory[k]
+        for k in [k for k, exp in self._memory_locks.items() if exp <= now]:
+            del self._memory_locks[k]
+
+    async def save(self, task: AgentTask) -> None:
+        task.updated_at = time.time()
+        payload = task.model_dump_json()
+        r = await self._get_redis()
+        if r is not None:
+            try:
+                await r.set(self._key(task.task_id), payload, ex=TASK_TTL_SECONDS)
+                return
+            except Exception as e:
+                logger.warning(f"[AgentTaskStore] Redis save failed ({type(e).__name__}); falling back to memory.")
+        self._prune()
+        self._memory[self._key(task.task_id)] = (time.monotonic() + TASK_TTL_SECONDS, payload)
+
+    async def load(self, task_id: str) -> Optional[AgentTask]:
+        if not task_id:
+            return None
+        raw: Optional[str] = None
+        r = await self._get_redis()
+        if r is not None:
+            try:
+                raw = await r.get(self._key(task_id))
+            except Exception as e:
+                logger.warning(f"[AgentTaskStore] Redis load failed ({type(e).__name__}); checking memory.")
+        if raw is None:
+            self._prune()
+            entry = self._memory.get(self._key(task_id))
+            raw = entry[1] if entry else None
+        if not raw:
+            return None
+        try:
+            return AgentTask.model_validate_json(raw)
+        except Exception as e:
+            logger.warning(f"[AgentTaskStore] Failed to decode task {task_id}: {e}")
+            return None
+
+    async def acquire_lock(self, task_id: str) -> bool:
+        r = await self._get_redis()
+        if r is not None:
+            try:
+                return bool(await r.set(self._lock_key(task_id), "1", nx=True, ex=LOCK_TTL_SECONDS))
+            except Exception:
+                pass
+        self._prune()
+        key = self._lock_key(task_id)
+        if key in self._memory_locks:
+            return False
+        self._memory_locks[key] = time.monotonic() + LOCK_TTL_SECONDS
+        return True
+
+    async def release_lock(self, task_id: str) -> None:
+        r = await self._get_redis()
+        if r is not None:
+            try:
+                await r.delete(self._lock_key(task_id))
+            except Exception:
+                pass
+        self._memory_locks.pop(self._lock_key(task_id), None)
+
+
+agent_task_store = AgentTaskStore()

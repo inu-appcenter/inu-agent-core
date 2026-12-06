@@ -73,7 +73,7 @@ class CampusSiteDirectoryTool(BaseTool):
         if site_id:
             exact = [s for s in sites if str(s.get("site_id", "")).lower() == site_id]
             if exact:
-                return self._format_response(exact, query)
+                return self._format_response(exact, query, agent_browser=bool((context or {}).get("agent_browser")))
 
         q_lower = query.lower()
         tokens = [t for t in re.findall(r"[a-z0-9가-힣]+", q_lower) if len(t) >= 2]
@@ -105,12 +105,16 @@ class CampusSiteDirectoryTool(BaseTool):
         scored.sort(key=lambda x: x[0], reverse=True)
         matched_sites = [s for _, s in scored[:5]] if scored else sites[:5]
 
-        return self._format_response(matched_sites, query, fallback_all=not bool(scored))
+        return self._format_response(
+            matched_sites, query, fallback_all=not bool(scored), agent_browser=bool((context or {}).get("agent_browser")),
+        )
 
     @staticmethod
     def _format_response(
-        sites: List[Dict[str, Any]], query: str, fallback_all: bool = False
+        sites: List[Dict[str, Any]], query: str, fallback_all: bool = False, agent_browser: bool = False,
     ) -> Dict[str, Any]:
+        if agent_browser:
+            return CampusSiteDirectoryTool._format_for_agent(sites, query, fallback_all)
         formatted = []
         for s in sites:
             auth_type = s.get("auth_type", "NONE")
@@ -136,5 +140,34 @@ class CampusSiteDirectoryTool(BaseTool):
                 "auth_type이 'NONE'인 공개 페이지는 campus_web_fetch로 본문과 링크를 조회하고, "
                 "'PORTAL_SSO' 등 로그인이 필요한 페이지는 campus_client_browse로 단말기 백그라운드 탐색을 요청하세요. "
                 "fast_tools가 있는 항목은 기존 정형 도구를 우선 사용할 수 있습니다."
+            ),
+        }
+
+    @staticmethod
+    def _format_for_agent(sites: List[Dict[str, Any]], query: str, fallback_all: bool) -> Dict[str, Any]:
+        """에이전트 런타임용: 브라우저 도구와 사이트 가이드 기준으로 안내한다."""
+        from app.agent.skills import guide_exists
+
+        formatted = []
+        for s in sites:
+            sid = s.get("site_id")
+            formatted.append({
+                "site_id": sid,
+                "name": s.get("name"),
+                "base_url": s.get("base_url"),
+                "login_required": str(s.get("auth_type", "NONE")).upper() != "NONE",
+                "description": s.get("description"),
+                "entry_urls": s.get("entry_urls", {}),
+                "fast_tools": s.get("fast_tools", []),
+                "has_guide": guide_exists(str(sid or "")),
+            })
+        return {
+            "query": query,
+            "fallback_all": fallback_all,
+            "matches": formatted,
+            "guidance": (
+                "has_guide가 true면 read_site_guide로 사이트 구조와 메뉴 경로를 먼저 읽으세요. "
+                "그다음 browser_open으로 entry_urls의 페이지를 열고 링크/버튼을 따라가며 찾으세요. "
+                "fast_tools에 맞는 정형 도구가 있으면 그것이 더 빠릅니다."
             ),
         }

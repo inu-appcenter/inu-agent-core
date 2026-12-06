@@ -23,6 +23,7 @@ from app.tools.notification_tools import (
 )
 from app.tools.mcp_connector import McpConnector, McpRemoteTool
 from app.tools.campus_site_directory import CampusSiteDirectoryTool
+from app.agent.skills import ReadSiteGuideTool
 from app.tools.campus_web_fetch import CampusWebFetchTool
 from app.tools.campus_client_browse import CampusClientBrowseTool
 
@@ -222,6 +223,7 @@ class ToolRegistry:
         self.register(CampusSiteDirectoryTool())
         self.register(CampusWebFetchTool())
         self.register(CampusClientBrowseTool())
+        self.register(ReadSiteGuideTool())
         # 5. Register Client Action Tools
         self.register_client_action_rules()
         # 6. Register OpenAPI Tools

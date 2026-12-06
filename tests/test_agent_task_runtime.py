@@ -1,0 +1,262 @@
+"""
+Agent Task Runtime 테스트
+
+LLM은 미리 정한 응답을 순서대로 돌려주는 가짜로 바꾸고,
+되묻기 → 답변 → 승인 → 단말기 액션 → 최종 답변까지 멀티턴 흐름을 검증한다.
+"""
+import json
+from typing import Any, Dict, List
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.agent import runtime as runtime_module
+from app.agent.store import agent_task_store
+from app.main import app
+from app.tools.registry import tool_registry
+
+client = TestClient(app)
+
+EXT_CTX = {"hasExtension": True}
+
+
+class ScriptedLLM:
+    """stream_chat_with_tools 호출마다 스크립트의 다음 응답을 돌려주고, 받은 메시지를 기록한다."""
+
+    def __init__(self, script: List[Dict[str, Any]]):
+        self.script = list(script)
+        self.calls: List[List[Dict[str, Any]]] = []
+
+    async def stream_chat_with_tools(self, messages, tools=None, tool_choice="auto", temperature=None, **_):
+        self.calls.append(json.loads(json.dumps(messages, ensure_ascii=False, default=str)))
+        step = self.script.pop(0)
+        if step.get("content"):
+            yield ("content_chunk", step["content"])
+        yield ("done", {
+            "content": step.get("content", ""),
+            "thought": "",
+            "tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": n, "arguments": a}}
+                for n, a in step.get("calls", [])
+            ],
+        })
+
+    async def stream_chat(self, messages, **_):
+        self.calls.append(messages)
+        yield "요약 답변입니다."
+
+
+def tool_step(*calls):
+    return {"calls": list(calls)}
+
+
+def answer_step(text):
+    return {"content": text}
+
+
+@pytest.fixture(autouse=True)
+def setup_runtime(monkeypatch):
+    if not tool_registry.get_tool("action_dorm_apply_sleepover"):
+        tool_registry.register_client_action_rules()
+
+    async def no_retrieval(self, task, rt):
+        return []
+
+    monkeypatch.setattr(runtime_module.AgentRuntime, "_select_tools", no_retrieval)
+    # 테스트마다 메모리 저장소 사용
+    agent_task_store._redis_unavailable = True
+    agent_task_store._memory.clear()
+    agent_task_store._memory_locks.clear()
+
+
+def use_llm(monkeypatch, script):
+    llm = ScriptedLLM(script)
+    monkeypatch.setattr(runtime_module.llm_client, "stream_chat_with_tools", llm.stream_chat_with_tools)
+    monkeypatch.setattr(runtime_module.llm_client, "stream_chat", llm.stream_chat)
+    return llm
+
+
+def sse_events(resp) -> List[Dict[str, Any]]:
+    assert resp.status_code == 200
+    return [json.loads(line[6:]) for line in resp.text.splitlines() if line.startswith("data: ")]
+
+
+def of_type(events, t):
+    return [e for e in events if e["event_type"] == t]
+
+
+def task_status(events):
+    return of_type(events, "TASK")[-1]["task_status"]
+
+
+def start(message, task_id=None, ctx=None):
+    body = {"message": message, "client": "WEB", "clientContext": ctx or EXT_CTX}
+    if task_id:
+        body["taskId"] = task_id
+    return sse_events(client.post("/api/v1/agent/stream", json=body))
+
+
+def resume(task_id, kind, ctx=None, **fields):
+    body = {"taskId": task_id, "kind": kind, "client": "WEB", "clientContext": ctx or EXT_CTX, **fields}
+    return sse_events(client.post("/api/v1/agent/resume", json=body))
+
+
+SLEEPOVER_ARGS = {"startDt": "20261212", "endDt": "20261213", "reason": "귀가"}
+
+
+def test_ask_user_pauses_and_resumes_with_answer(monkeypatch):
+    llm = use_llm(monkeypatch, [
+        tool_step(("ask_user", {"question": "언제 외박하실 건가요?", "options": ["이번 주 금요일", "이번 주 토요일"]})),
+        answer_step("토요일로 확인했습니다."),
+    ])
+
+    events = start("외박 신청하고 싶어")
+    ask = of_type(events, "ASK_USER")[0]
+    assert ask["ask"]["question"] == "언제 외박하실 건가요?"
+    assert ask["ask"]["options"] == ["이번 주 금요일", "이번 주 토요일"]
+    assert task_status(events) == "awaiting_user"
+    assert events[-1]["event_type"] == "DONE"
+    task_id = ask["task_id"]
+
+    events = resume(task_id, "user_input", answer="이번 주 토요일")
+    assert task_status(events) == "completed"
+    assert "토요일로 확인했습니다." in "".join(e.get("content", "") for e in of_type(events, "TOKEN"))
+    # 재개 후 LLM은 ask_user 결과로 답변을 본다
+    tool_msgs = [m for m in llm.calls[-1] if m.get("role") == "tool"]
+    assert json.loads(tool_msgs[-1]["content"])["answer"] == "이번 주 토요일"
+
+
+def test_chat_message_while_awaiting_user_counts_as_answer(monkeypatch):
+    llm = use_llm(monkeypatch, [
+        tool_step(("ask_user", {"question": "어느 학기요?"})),
+        answer_step("1학기 기준으로 안내드립니다."),
+    ])
+    task_id = of_type(start("성적 알려줘"), "ASK_USER")[0]["task_id"]
+
+    events = start("1학기", task_id=task_id)
+    assert task_status(events) == "completed"
+    tool_msgs = [m for m in llm.calls[-1] if m.get("role") == "tool"]
+    assert json.loads(tool_msgs[-1]["content"])["answer"] == "1학기"
+
+
+def test_mutation_tool_is_converted_to_confirmation(monkeypatch):
+    use_llm(monkeypatch, [
+        tool_step(("action_dorm_apply_sleepover", SLEEPOVER_ARGS)),
+    ])
+    events = start("12일부터 13일까지 귀가 사유로 외박 신청해줘")
+
+    assert not of_type(events, "ACTION_REQUIRED"), "승인 전에는 단말기 액션이 나가면 안 된다"
+    confirm = of_type(events, "CONFIRM_REQUIRED")[0]["confirmation"]
+    assert confirm["title"] == "생활관 외박 신청"
+    # 내부 키 대신 사람이 읽는 라벨, 본문 컬럼 순서, 날짜 형식
+    assert confirm["details"] == [
+        {"label": "시작일", "value": "2026.12.12"},
+        {"label": "종료일", "value": "2026.12.13"},
+        {"label": "사유", "value": "귀가"},
+    ]
+    assert task_status(events) == "awaiting_confirmation"
+
+
+def test_confirm_then_client_action_then_final_answer(monkeypatch):
+    llm = use_llm(monkeypatch, [
+        tool_step(("action_dorm_apply_sleepover", SLEEPOVER_ARGS)),
+        answer_step("외박 신청이 완료되었습니다."),
+    ])
+    task_id = of_type(start("12일부터 13일까지 귀가 사유로 외박 신청해줘"), "TASK")[0]["task_id"]
+
+    events = resume(task_id, "confirmation", approved=True)
+    action = of_type(events, "ACTION_REQUIRED")[0]["action"]
+    assert action["user_confirmed"] is True
+    assert action["session_id"] == task_id
+    assert action["request"]["body"]["rows"] == [SLEEPOVER_ARGS]
+    assert action["request"]["params"]["startDt"] == "20261212"  # 기존 클라이언트 호환
+    assert task_status(events) == "awaiting_action"
+
+    events = resume(task_id, "client_action", action_id=action["action_id"], success=True, data={"result": "OK"})
+    assert task_status(events) == "completed"
+    assert "외박 신청이 완료되었습니다." in "".join(e.get("content", "") for e in of_type(events, "TOKEN"))
+    # 대화 기록이 유효한 순서인지: tool_calls를 가진 assistant 뒤에 같은 id의 tool 결과가 온다
+    transcript = llm.calls[-1]
+    call_ids = [tc["id"] for m in transcript if m.get("tool_calls") for tc in m["tool_calls"]]
+    result_ids = [m["tool_call_id"] for m in transcript if m.get("role") == "tool"]
+    assert call_ids == result_ids
+
+
+def test_rejected_confirmation_does_not_dispatch(monkeypatch):
+    llm = use_llm(monkeypatch, [
+        tool_step(("action_dorm_apply_sleepover", SLEEPOVER_ARGS)),
+        answer_step("신청하지 않았습니다. 날짜를 바꿀까요?"),
+    ])
+    task_id = of_type(start("외박 신청해줘 12~13일 귀가"), "TASK")[0]["task_id"]
+
+    events = resume(task_id, "confirmation", approved=False)
+    assert not of_type(events, "ACTION_REQUIRED")
+    assert task_status(events) == "completed"
+    tool_msgs = [m for m in llm.calls[-1] if m.get("role") == "tool"]
+    assert json.loads(tool_msgs[-1]["content"])["approved"] is False
+
+
+def test_explicit_request_confirmation_executes_bound_call(monkeypatch):
+    use_llm(monkeypatch, [
+        tool_step(("request_confirmation", {
+            "title": "생활관 외박 신청",
+            "summary": "12/12~12/13 외박을 신청합니다.",
+            "details": [{"label": "기간", "value": "12/12~12/13"}],
+            "tool_name": "action_dorm_apply_sleepover",
+            "tool_arguments": SLEEPOVER_ARGS,
+        })),
+    ])
+    events = start("외박 신청해줘 12~13일 귀가")
+    confirm = of_type(events, "CONFIRM_REQUIRED")[0]["confirmation"]
+    assert confirm["details"] == [{"label": "기간", "value": "12/12~12/13"}]
+
+    task_id = of_type(events, "TASK")[0]["task_id"]
+    events = resume(task_id, "confirmation", approved=True)
+    action = of_type(events, "ACTION_REQUIRED")[0]["action"]
+    assert action["user_confirmed"] is True
+    assert action["request"]["body"]["rows"] == [SLEEPOVER_ARGS]
+
+
+def test_update_plan_emits_plan_and_continues(monkeypatch):
+    use_llm(monkeypatch, [
+        tool_step(("update_plan", {"items": [
+            {"content": "비교과 목록 확인", "status": "in_progress"},
+            {"content": "마감일 정리", "status": "pending"},
+        ]})),
+        answer_step("정리했습니다."),
+    ])
+    events = start("STARinU 비교과 찾아서 마감일 정리해줘")
+    plan = of_type(events, "PLAN")[0]["plan"]
+    assert [p["content"] for p in plan] == ["비교과 목록 확인", "마감일 정리"]
+    assert task_status(events) == "completed"
+
+
+def test_follow_up_message_keeps_server_side_history(monkeypatch):
+    llm = use_llm(monkeypatch, [answer_step("첫 답변"), answer_step("두 번째 답변")])
+    task_id = of_type(start("인천대 도서관 몇 시까지 해?"), "TASK")[0]["task_id"]
+    start("주말에는?", task_id=task_id)
+
+    contents = [m.get("content") for m in llm.calls[-1]]
+    assert "인천대 도서관 몇 시까지 해?" in contents
+    assert "첫 답변" in contents
+    assert "주말에는?" in contents
+
+
+def test_resume_with_wrong_kind_is_rejected(monkeypatch):
+    use_llm(monkeypatch, [tool_step(("ask_user", {"question": "어느 캠퍼스요?"}))])
+    task_id = of_type(start("버스 언제 와?"), "TASK")[0]["task_id"]
+
+    events = resume(task_id, "confirmation", approved=True)
+    assert of_type(events, "ERROR")
+
+
+def test_task_secrets_are_not_persisted(monkeypatch):
+    use_llm(monkeypatch, [tool_step(("ask_user", {"question": "어느 학기요?"}))])
+    events = start("성적 알려줘", ctx={**EXT_CTX, "accessToken": "secret-token"})
+    task_id = of_type(events, "TASK")[0]["task_id"]
+
+    stored = next(raw for key, (_, raw) in agent_task_store._memory.items() if task_id in key)
+    assert "secret-token" not in stored
+    view = client.get(f"/api/v1/agent/tasks/{task_id}").json()
+    assert view["status"] == "awaiting_user"
+    assert "messages" not in view
