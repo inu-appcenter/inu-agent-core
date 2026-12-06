@@ -61,7 +61,13 @@ def _guess_year(m: int, d: int, today: date, weekday: Optional[str] = None) -> O
     return nearest
 
 
-def annotate_dates(text: str, today: Optional[date] = None) -> str:
+def _anchor(today: date, posted: Optional[date]) -> date:
+    """연도 없는 날짜를 해석할 기준일. 게시글 안의 날짜는 보통 작성일부터 몇 주~몇 달 뒤 일을 말하므로
+    작성일 45일 뒤를 기준으로 가장 가까운 해를 고른다(5월 글의 '5월 21일'을 내년으로 읽지 않게)."""
+    return posted + timedelta(days=45) if posted else today
+
+
+def annotate_dates(text: str, today: Optional[date] = None, posted: Optional[date] = None) -> str:
     if not text:
         return text
     today = today or today_kst()
@@ -80,7 +86,7 @@ def annotate_dates(text: str, today: Optional[date] = None) -> str:
         if not (1 <= mo <= 12 and 1 <= da <= 31):
             return m.group(0)
         wd = m.group(3) if has_wd and m.lastindex and m.lastindex >= 3 else None
-        d = _guess_year(mo, da, today, wd)
+        d = _guess_year(mo, da, _anchor(today, posted), wd)
         if d is None:
             return m.group(0)
         core = m.group(0)
@@ -104,7 +110,7 @@ def annotate_dates(text: str, today: Optional[date] = None) -> str:
     return re.sub(r"\x00(\d+)\x00", lambda m: stash[int(m.group(1))], text)
 
 
-def latest_deadline(text: str, today: Optional[date] = None) -> Optional[date]:
+def latest_deadline(text: str, today: Optional[date] = None, posted: Optional[date] = None) -> Optional[date]:
     """제목의 '~12/9', '~12.11(금)', '(~2026.12.10)' 같은 마감 표기에서 날짜를 꺼낸다."""
     today = today or today_kst()
     m = re.search(r"~\s*(?:(20\d\d)\s*[.\-/년]\s*)?(\d{1,2})\s*[./월]\s*(\d{1,2})", text or "")
@@ -115,4 +121,4 @@ def latest_deadline(text: str, today: Optional[date] = None) -> Optional[date]:
         return _safe_date(int(m.group(1)), mo, da)
     if not (1 <= mo <= 12 and 1 <= da <= 31):
         return None
-    return _guess_year(mo, da, today)
+    return _guess_year(mo, da, _anchor(today, posted))

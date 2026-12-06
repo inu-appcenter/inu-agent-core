@@ -30,6 +30,7 @@
 | 보건진료소 | /inu/857/subview.do |
 | 소속/교직원 검색 (전화번호·담당업무) | /inu/742/subview.do |
 | 캠퍼스맵 | /inu/739/subview.do |
+| 통학버스·셔틀버스 시간표 (노선·운행구간·운행시간, 공개) | /inu/1476/subview.do — 운행 기간·임시 변경은 공지에서 search_notices(keywords: ["셔틀"]) |
 | 찾아오시는 길 | /inu/8007/subview.do |
 | 학칙 및 규정 | https://rule.inu.ac.kr/rule/index.do |
 | 시설예약 | https://fm.inu.ac.kr/icu/reserve_guest.jsp |

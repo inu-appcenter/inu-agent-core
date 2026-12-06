@@ -712,6 +712,7 @@ class AgentRuntime:
             status_id = f"notice_{tc['id'][-8:] if tc.get('id') else uuid4().hex[:8]}"
             yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="학교 공지 게시판을 찾는 중...",
                                    status_category="CAMPUS_BROWSE", status_state="running")
+            logger.info(f"[AGENT] search_notices args={json.dumps(args, ensure_ascii=False)[:300]}")
             try:
                 outcome.content = _truncate(await search_notices(args), NOTICE_RESULT_CHARS)
             except Exception as e:

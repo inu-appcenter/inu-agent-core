@@ -472,3 +472,45 @@ def test_search_notices_rejects_outside_hosts():
     out = json.loads(asyncio.run(ns.NoticeSearcher(client).search({"keywords": ["x"], "boards": ["https://example.com"]})))
     assert out["boards"][0]["posts_scanned"] == 0 and "error" in out["boards"][0]
     assert client.calls == []
+
+
+def test_yearless_dates_in_a_post_follow_the_post_date():
+    from datetime import date
+    from app.agent.dates import annotate_dates, latest_deadline
+    today, posted = date(2026, 12, 6), date(2026, 5, 12)
+    # 5월에 쓴 글의 '5월 21일'은 올해 5월(지남)이지 내년 5월이 아니다
+    assert annotate_dates("5월 21일(금)~5월29일", today, posted) == "5월 21일(목·지남)~5월29일(금·지남)"
+    assert latest_deadline("이벤트 (~5월29일까지)", today, posted) == date(2026, 5, 29)
+    assert latest_deadline("모집(~1/5)", today, date(2026, 12, 2)) == date(2027, 1, 5)
+
+
+def test_search_keywords_expand_synonyms():
+    from app.agent.notice_search import _keywords
+    assert _keywords({"keywords": ["국가근로"]}) == ["국가근로", "근로", "봉사장학", "교내봉사"]
+    assert _keywords({"keywords": "셔틀"})[:2] == ["셔틀", "통학버스"]
+
+
+def test_search_notices_reads_library_api(monkeypatch):
+    import asyncio
+    from datetime import date
+    from app.agent import notice_search as ns
+    monkeypatch.setattr(ns, "today_kst", lambda: date(2026, 12, 6))
+    listing = json.dumps({"data": {"list": [
+        {"id": "a1", "title": "[INU Town] 크리스마스 테마 이벤트 안내", "dateCreated": "2026-12-02 14:40:45"},
+        {"id": "a2", "title": "전자정보박람회 이벤트 (~5월29일까지)", "dateCreated": "2026-05-12 10:00:00"},
+    ]}}, ensure_ascii=False)
+    detail = json.dumps({"data": {"title": "[INU Town] 크리스마스 테마 이벤트 안내", "dateCreated": "2026-12-02 14:40:45",
+                                  "content": "<p>추천도서 접수: 12. 7.(월) ~ 12. 18.(금)</p>"}}, ensure_ascii=False)
+    client = _FakeClient({
+        f"{ns.LIB_API}/bulletin-boards/1/bulletins?offset=0&max={ns.LIB_ROWS}": listing,
+        f"{ns.LIB_API}/bulletins/a1": detail,
+    })
+    client_get = client.get
+    async def get(url, headers=None):
+        assert headers == {"Accept": "application/json"}
+        return await client_get(url)
+    client.get = get
+    out = json.loads(asyncio.run(ns.NoticeSearcher(client).search({"keywords": ["이벤트"], "boards": ["도서관"], "read_top": 1})))
+    assert [r["title"] for r in out["results"]] == ["[INU Town] 크리스마스 테마 이벤트 안내"]
+    assert "12. 18.(금·12일 후)" in out["results"][0]["body"]
+    assert out["closed_titles"] == ["전자정보박람회 이벤트 (~5월29일(금·지남)까지)"]
