@@ -127,6 +127,9 @@ _SYNONYMS = [
     ("행사", ["이벤트", "행사"]),
     ("졸업작품", ["졸업작품", "졸업논문", "졸업작품(논문)"]),
     ("졸업논문", ["졸업작품", "졸업논문"]),
+    ("컴공", ["컴공", "컴퓨터공학"]),
+    ("컴퓨터공학", ["컴퓨터공학", "컴공"]),
+    ("기숙사", ["기숙사", "생활원", "생활관"]),
 ]
 
 
@@ -143,31 +146,43 @@ def extract_library_article(raw: str) -> str:
     return f"{data.get('title') or ''}\n작성일 {str(data.get('dateCreated') or '')[:10]}\n{text}"
 
 
+def _alternatives(token: str) -> List[str]:
+    alts = [token]
+    for key, extra in _SYNONYMS:
+        if key in token:
+            alts.extend(extra)
+    return list(dict.fromkeys(alts))
+
+
 def _keywords(args: Dict[str, Any]) -> List[str]:
+    """화면에 보여 줄 검색어(동의어 포함)."""
+    out: List[str] = []
+    for q in _queries(args):
+        for group in q:
+            out.extend(group)
+    return list(dict.fromkeys(out))[:16]
+
+
+def _queries(args: Dict[str, Any]) -> List[List[List[str]]]:
+    """검색어마다 [낱말별 대안 목록]. '컴공 졸업작품' → [[컴공, 컴퓨터공학], [졸업작품, 졸업논문, …]].
+    검색어 하나는 모든 낱말이 들어 있어야 맞고(AND), 검색어끼리는 하나만 맞아도 된다(OR)."""
     kw = args.get("keywords")
     if isinstance(kw, str):
         kw = re.split(r"[,\n]", kw)
     words = [str(k).strip() for k in (kw or []) if str(k).strip()][:6]
-    out: List[str] = []
-    for w in words:
-        out.append(w)
-        for key, extra in _SYNONYMS:
-            if key in w.replace(" ", ""):
-                out.extend(extra)
-    return list(dict.fromkeys(out))[:12]
+    return [[_alternatives(t) for t in w.split()] for w in words]
 
 
-def _score(item: Dict[str, Any], words: List[str]) -> int:
-    if not words:
+def _score(item: Dict[str, Any], queries: List[List[List[str]]]) -> int:
+    if not queries:
         return 1
     title = item["title"].replace(" ", "")
-    rest = (item["excerpt"] + item["category"] + item["dept"]).replace(" ", "")
+    allt = title + (item["excerpt"] + item["category"] + item["dept"]).replace(" ", "")
     score = 0
-    for w in words:
-        w2 = w.replace(" ", "")
-        if w2 in title:
+    for q in queries:
+        if all(any(a.replace(" ", "") in title for a in group) for group in q):
             score += 3
-        elif w2 in rest:
+        elif all(any(a.replace(" ", "") in allt for a in group) for group in q):
             score += 1
     return score
 
@@ -285,6 +300,7 @@ class NoticeSearcher:
 
     async def search(self, args: Dict[str, Any]) -> str:
         today = today_kst()
+        queries = _queries(args)
         words = _keywords(args)
         boards = args.get("boards") or ["전체"]
         if isinstance(boards, str):
@@ -301,7 +317,7 @@ class NoticeSearcher:
                 if it["url"] in seen:
                     continue
                 seen.add(it["url"])
-                it["score"] = _score(it, words)
+                it["score"] = _score(it, queries)
                 if it["score"] > 0:
                     items.append(it)
 

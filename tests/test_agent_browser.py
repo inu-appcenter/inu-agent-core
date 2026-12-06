@@ -490,6 +490,14 @@ def test_search_keywords_expand_synonyms():
     assert _keywords({"keywords": "셔틀"})[:2] == ["셔틀", "통학버스"]
 
 
+def test_multi_word_keywords_match_all_words_with_synonyms():
+    from app.agent.notice_search import _queries, _score
+    item = {"title": "2026년도 컴퓨터공학부 졸업논문(작품) 신청 안내", "excerpt": "", "category": "", "dept": ""}
+    assert _score(item, _queries({"keywords": ["컴공 졸업작품"]})) == 3
+    assert _score(item, _queries({"keywords": ["컴퓨터공학부 졸업작품"]})) == 3
+    assert _score(item, _queries({"keywords": ["컴공 장학금"]})) == 0
+
+
 def test_search_notices_reads_library_api(monkeypatch):
     import asyncio
     from datetime import date
