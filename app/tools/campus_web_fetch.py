@@ -54,7 +54,14 @@ def validate_inu_url(url: str) -> Tuple[bool, str]:
     if hostname == "inu.ac.kr" or hostname.endswith(".inu.ac.kr"):
         return True, ""
 
-    return False, f"인천대학교 공식 도메인(*.inu.ac.kr)만 탐색할 수 있습니다: {hostname}"
+    # 학내 식당·편의점을 운영하는 인천대 생협 공식 사이트
+    if hostname in _EXTRA_CAMPUS_HOSTS:
+        return True, ""
+
+    return False, f"인천대학교 공식 도메인(*.inu.ac.kr, 생협 inucoop.com)만 탐색할 수 있습니다: {hostname}"
+
+
+_EXTRA_CAMPUS_HOSTS = frozenset({"inucoop.com", "www.inucoop.com"})
 
 
 class _CampusHtmlParser(HTMLParser):

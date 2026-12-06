@@ -160,28 +160,76 @@ def _grant_intent_credit(task: AgentTask) -> None:
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^<>|\n]{0,24}\|?>|<\|>")
 
 
+_LEAKED_CALL_START_RE = re.compile(r"call:[A-Za-z_]")
+_LEAKED_CALL_RE = re.compile(r"call:([A-Za-z_]\w*)\s*\{(.*?)\}(?=\s*(?:call:|$))", re.S)
+_CALL_PREFIXES = ("call:", "call", "cal", "ca", "c")
+_BARE_KEY_RE = re.compile(r"(^|[{,\[]\s*)([A-Za-z_]\w*)\s*:")
+
+
 class _TokenSanitizer:
-    """스트리밍 조각에서 특수 토큰을 걸러 낸다. 조각 경계에 걸친 '<|…'는 다음 조각까지 잠시 붙잡아 둔다."""
+    """스트리밍 조각에서 특수 토큰을 걸러 내고, 모델이 도구 호출을 글자로 쓰기 시작하면(call:이름{...}) 그 뒤를 숨긴다.
+    조각 경계에 걸친 '<|…'나 'call' 앞부분은 다음 조각까지 잠시 붙잡아 둔다."""
 
     def __init__(self) -> None:
         self._held = ""
+        self.muted = False
 
     def feed(self, chunk: str) -> str:
-        text = self._held + chunk
+        if self.muted:
+            return ""
+        text = _SPECIAL_TOKEN_RE.sub("", self._held + chunk)
         self._held = ""
-        text = _SPECIAL_TOKEN_RE.sub("", text)
+        m = _LEAKED_CALL_START_RE.search(text)
+        if m:
+            self.muted = True
+            return text[: m.start()]
         start = text.rfind("<|")
         if start != -1 and ">" not in text[start:] and len(text) - start <= 26:
-            self._held = text[start:]
-            text = text[:start]
+            self._held, text = text[start:], text[:start]
         elif text.endswith("<"):
-            self._held = "<"
-            text = text[:-1]
+            self._held, text = "<", text[:-1]
+        else:
+            for pre in _CALL_PREFIXES:
+                if text.endswith(pre):
+                    self._held, text = pre, text[: -len(pre)]
+                    break
         return text
 
     def flush(self) -> str:
         held, self._held = self._held, ""
-        return held if held == "<" else held.replace("<|", "")
+        if self.muted:
+            return ""
+        return held if held == "<" or held in _CALL_PREFIXES else held.replace("<|", "")
+
+
+def _parse_leaked_calls(content: str, valid_names: set) -> tuple:
+    """Gemma 템플릿 형식 'call:name{key:<|"|>값<|"|>,n:3}'이 글자로 나온 경우 실제 도구 호출로 바꾼다.
+    (도구 호출 목록, 호출 앞의 설명 글) — 못 바꾸면 ([], content)."""
+    text = content.replace('<|"|>', '"')
+    calls = []
+    first = None
+    for m in _LEAKED_CALL_RE.finditer(text):
+        name, body = m.group(1), m.group(2).strip()
+        if name not in valid_names:
+            continue
+        args: Dict[str, Any] = {}
+        if body:
+            js = "{" + _BARE_KEY_RE.sub(lambda k: f'{k.group(1)}"{k.group(2)}":', body) + "}"
+            try:
+                parsed = json.loads(js)
+                args = parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                # 값에 따옴표가 빠진 경우: key:value,key2:value2 를 문자열로 받는다
+                for part in re.split(r",(?=\s*[A-Za-z_]\w*\s*:)", body):
+                    if ":" in part:
+                        k, v = part.split(":", 1)
+                        args[k.strip()] = v.strip().strip('"')
+        calls.append({"type": "function", "function": {"name": name, "arguments": args}})
+        if first is None:
+            first = m.start()
+    if not calls:
+        return [], content
+    return calls, _SPECIAL_TOKEN_RE.sub("", text[:first]).strip()
 
 
 # "진행할까요?", "신청하시겠어요?", "'진행해줘'라고 말씀해 주세요"처럼 사용자의 진행 결정을 기다리는 답
@@ -193,6 +241,28 @@ _GO_AHEAD_RE = re.compile(
 
 def _awaits_go_ahead(content: str) -> bool:
     return bool(_GO_AHEAD_RE.search(content or ""))
+
+
+def _did_work_this_turn(task: AgentTask) -> bool:
+    """이번 사용자 턴에 계획·질문·승인 외의 도구가 한 번이라도 성공했는지."""
+    for m in reversed(task.messages):
+        role = m.get("role")
+        if role == "user":
+            return False
+        if role != "tool" or m.get("name") in CONTROL_TOOL_NAMES:
+            continue
+        text = str(m.get("content") or "")
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            # 도메인 도구 실행기는 실패를 "[시스템 오류 고지]: …" 텍스트로 돌려준다
+            if "[시스템 오류 고지]" in text:
+                continue
+            return True
+        if isinstance(data, dict) and (data.get("error") or data.get("skipped") or data.get("success") is False):
+            continue
+        return True
+    return False
 
 
 _NO_DEVICE_RESULT = json.dumps({
@@ -479,6 +549,13 @@ class AgentRuntime:
             response = response or {}
             content = str(response.get("content") or "")
             tool_calls = self._assign_call_ids(response)
+            if not tool_calls and "call:" in content:
+                valid = {t["function"]["name"] for t in tool_schemas if t.get("function")}
+                leaked, prefix = _parse_leaked_calls(content, valid)
+                if leaked:
+                    logger.warning(f"[AGENT_TASK] recovered {len(leaked)} tool call(s) written as text in task={task.task_id}")
+                    tool_calls = self._assign_call_ids({"tool_calls": leaked})
+                    content = prefix
 
             logger.info(
                 f"[AGENT_TASK_STEP] task={task.task_id} step={task.step_count} "
@@ -503,9 +580,14 @@ class AgentRuntime:
                     task.messages.append({"role": "assistant", "content": content})
                     # 모델이 도구 없이 최종 답을 냈다 = 보통은 계획한 일을 마쳤다(모델이 완료 표시를 잊는 경우가 많음).
                     # 다만 이번 턴에 승인을 거절했거나, 답이 "진행할까요?"처럼 사용자 결정을 기다리면
-                    # 일이 끝난 게 아니므로 진행 중 표시만 내린다.
+                    # 일이 끝난 게 아니므로 진행 중 표시만 내린다. 이번 턴에 성공한 도구가 하나도 없을 때도
+                    # (로그인 필요, 단말기 없음 등) 계획을 완료로 표시하지 않는다.
                     if task.plan and any(p.status != "completed" for p in task.plan):
-                        declined = task.declined_turn == _user_turn(task) or _awaits_go_ahead(content)
+                        declined = (
+                            task.declined_turn == _user_turn(task)
+                            or _awaits_go_ahead(content)
+                            or not _did_work_this_turn(task)
+                        )
                         for p in task.plan:
                             if not declined:
                                 p.status = "completed"

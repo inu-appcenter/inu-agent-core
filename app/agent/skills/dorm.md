@@ -3,6 +3,9 @@
 생활원 홈페이지: https://www.inu.ac.kr/sites/dorm/index.do (예전 주소 dorm.inu.ac.kr 은 여기로 이동한다). 공개 페이지라 서버 브라우저로 열린다.
 메뉴 주소 형식: `https://www.inu.ac.kr/dorm/<번호>/subview.do`, 글 주소: `https://www.inu.ac.kr/bbs/dorm/<게시판>/<글번호>/artclView.do`
 
+기숙사는 제1기숙사, 제2기숙사(BTL), 제3기숙사(BTL) 세 곳이다(시설 안내: https://www.inu.ac.kr/inu/644/subview.do).
+사용자가 "제4기숙사"처럼 없는 기숙사를 말하면 그대로 따르지 말고 먼저 바로잡는다.
+
 ## 메뉴
 | 메뉴 | 주소 |
 |---|---|

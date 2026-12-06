@@ -13,11 +13,32 @@ from fastapi.testclient import TestClient
 from app.agent import runtime as runtime_module
 from app.agent.store import agent_task_store
 from app.main import app
+from app.tools.base import BaseTool
 from app.tools.registry import tool_registry
 
 client = TestClient(app)
 
 EXT_CTX = {"hasExtension": True}
+
+
+class FakeLookup(BaseTool):
+    """성공하는 읽기 도구. 계획 자동 완료 조건(이번 턴에 성공한 도구)을 만족시키는 데 쓴다."""
+    name = "fake_lookup"
+    description = "테스트용 조회"
+
+    def __init__(self, result=None):
+        self.result = result if result is not None else {"items": ["공지 1"]}
+
+    def get_schema(self):
+        return {"type": "function", "function": {"name": self.name, "description": self.description,
+                                                 "parameters": {"type": "object", "properties": {}}}}
+
+    async def execute(self, arguments, context):
+        return self.result
+
+
+def use_fake_lookup(monkeypatch, result=None):
+    monkeypatch.setitem(tool_registry._tools, "fake_lookup", FakeLookup(result))
 
 
 class ScriptedLLM:
@@ -248,8 +269,10 @@ def test_plan_is_completed_on_answer_but_not_after_a_declined_approval(monkeypat
         {"content": "신청 버튼 누르기", "status": "in_progress"},
         {"content": "완료 확인", "status": "pending"},
     ]}
+    use_fake_lookup(monkeypatch)
     use_llm(monkeypatch, [
         tool_step(("update_plan", plan_items)),
+        tool_step(("fake_lookup", {})),
         answer_step("정리했습니다."),
     ])
     events = start("정리해줘")
@@ -324,3 +347,63 @@ def test_task_secrets_are_not_persisted(monkeypatch):
     view = client.get(f"/api/v1/agent/tasks/{task_id}").json()
     assert view["status"] == "awaiting_user"
     assert "messages" not in view
+
+
+def test_plan_stays_open_when_no_tool_succeeded_this_turn(monkeypatch):
+    plan_items = {"items": [
+        {"content": "공지 찾기", "status": "in_progress"},
+        {"content": "정리", "status": "pending"},
+    ]}
+    # 도구 없이 답만 했다 = 확인한 게 없다
+    use_llm(monkeypatch, [tool_step(("update_plan", plan_items)), answer_step("로그인이 필요해 볼 수 없습니다.")])
+    events = start("내 성적 알려줘")
+    assert [p["status"] for p in of_type(events, "PLAN")[-1]["plan"]] == ["pending", "pending"]
+
+    # 도구가 실패만 했다
+    use_fake_lookup(monkeypatch, {"error": "LOGIN_REQUIRED"})
+    use_llm(monkeypatch, [
+        tool_step(("update_plan", plan_items)),
+        tool_step(("fake_lookup", {})),
+        answer_step("로그인이 필요해 볼 수 없습니다."),
+    ])
+    events = start("내 성적 알려줘")
+    assert [p["status"] for p in of_type(events, "PLAN")[-1]["plan"]] == ["pending", "pending"]
+
+
+def test_leaked_text_tool_call_is_parsed_and_run(monkeypatch):
+    leaked = 'call:update_plan{items:[{content:<|"|>공지 찾기<|"|>,status:<|"|>in_progress<|"|>}]}'
+    llm = use_llm(monkeypatch, [answer_step("확인해 볼게요. " + leaked), answer_step("공지 1이 있습니다.")])
+    events = start("도서관 공지 알려줘")
+    text = "".join(e.get("content", "") for e in of_type(events, "TOKEN"))
+    assert "call:" not in text and "<|" not in text
+    assert "공지 1이 있습니다." in text
+    assert of_type(events, "PLAN")[0]["plan"][0]["content"] == "공지 찾기"
+    tool_msgs = [m for m in llm.calls[-1] if m.get("role") == "tool"]
+    assert tool_msgs and tool_msgs[-1]["name"] == "update_plan"
+
+
+def test_parse_leaked_calls_variants():
+    valid = {"browser_open", "update_plan"}
+    calls, prefix = runtime_module._parse_leaked_calls(
+        '열어볼게요 call:browser_open{url:<|"|>https://www.inu.ac.kr<|"|>,use_device:false}', valid)
+    assert prefix.strip() == "열어볼게요"
+    assert calls[0]["function"]["name"] == "browser_open"
+    args = calls[0]["function"]["arguments"]
+    assert args["url"] == "https://www.inu.ac.kr" and args["use_device"] is False
+
+    calls, _ = runtime_module._parse_leaked_calls(
+        'call:update_plan{items:[{content:<|"|>찾기<|"|>,status:<|"|>in_progress<|"|>}]}', valid)
+    assert calls[0]["function"]["arguments"]["items"][0]["content"] == "찾기"
+
+    # 모르는 도구 이름은 실행하지 않는다
+    calls, _ = runtime_module._parse_leaked_calls('call:rm_rf{path:<|"|>/<|"|>}', valid)
+    assert calls == []
+
+
+def test_token_sanitizer_mutes_text_after_a_leaked_call():
+    s = runtime_module._TokenSanitizer()
+    out = "".join(s.feed(c) for c in ["확인해 볼게요. ca", "ll:browser_open{url:", '<|"|>https://x<|"|>}']) + s.flush()
+    assert out.strip() == "확인해 볼게요."
+    s = runtime_module._TokenSanitizer()
+    out = "".join(s.feed(c) for c in ["a <", "b> c", " call", "er ok"]) + s.flush()
+    assert out == "a <b> c caller ok"
