@@ -77,7 +77,7 @@ BROWSER_RESULT_CHARS = 9000   # 페이지 스냅샷 (본문 + 요소 목록)
 MAX_PROMPT_MESSAGES = 60      # 프롬프트에 넣는 최근 메시지 수
 MAX_STORED_MESSAGES = 120
 OLD_TOOL_RESULT_CHARS = 800   # 오래된 도구 결과는 줄여서 프롬프트에 넣음
-RETRIEVE_TOP_K = 8
+RETRIEVE_TOP_K = 12
 MAX_DOMAIN_TOOLS = 16
 ALWAYS_AVAILABLE_TOOLS = ["lookup_campus_sites", "read_site_guide"]
 # 레거시 엔진용 단발성 탐색 도구: 이 런타임에서는 browser_* 도구가 대신한다
@@ -1146,6 +1146,7 @@ class AgentRuntime:
             await tool_retriever.index_tools(tool_registry.list_tools())
 
         query = self._retrieval_query(task)
+        history = self._retrieval_history(task)
         selected: List[BaseTool] = []
         seen = set()
 
@@ -1157,14 +1158,46 @@ class AgentRuntime:
         for name in task.pinned_tools:
             add(tool_registry.get_tool(name))
         try:
-            for t in await tool_retriever.retrieve(query=query, history=None, top_k=RETRIEVE_TOP_K):
+            retrieved = await tool_retriever.retrieve(
+                query=query,
+                history=history,
+                top_k=24 if rt.has_action_runner else RETRIEVE_TOP_K,
+            )
+            for t in retrieved[:RETRIEVE_TOP_K]:
                 add(t)
+            if rt.has_action_runner:
+                extra_actions = 0
+                for t in retrieved[RETRIEVE_TOP_K:]:
+                    if isinstance(t, ClientActionTool) and t.name not in seen:
+                        add(t)
+                        extra_actions += 1
+                        if extra_actions >= 3:
+                            break
         except Exception as e:
             logger.warning(f"[AGENT_TASK] tool retrieval failed: {e}")
         for name in ALWAYS_AVAILABLE_TOOLS:
             add(tool_registry.get_tool(name))
         selected = [t for t in selected if t.name not in HIDDEN_LEGACY_TOOLS]
         return selected[:MAX_DOMAIN_TOOLS]
+
+    @staticmethod
+    def _retrieval_history(task: AgentTask) -> List[Dict[str, str]]:
+        """최근 user/assistant 대화 맥락(마지막 user 발화 제외, 최대 4건)을 도구 검색에 전달한다."""
+        last_user_idx = -1
+        for i in range(len(task.messages) - 1, -1, -1):
+            if task.messages[i].get("role") == "user":
+                last_user_idx = i
+                break
+        history: List[Dict[str, str]] = []
+        limit = last_user_idx if last_user_idx >= 0 else len(task.messages)
+        for msg in task.messages[:limit]:
+            role = msg.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            content = str(msg.get("content") or "").strip()
+            if content:
+                history.append({"role": role, "content": content})
+        return history[-4:]
 
     @staticmethod
     def _retrieval_query(task: AgentTask) -> str:
