@@ -20,6 +20,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from app.agent.campus_sites import CALENDAR_URL, CALENDAR_WORDS, STATIC_PAGES, dept_site
 from app.agent.dates import annotate_dates, latest_deadline, today_kst
 from app.tools.campus_web_fetch import validate_inu_url
 
@@ -37,6 +38,9 @@ MAX_SITE_BOARDS = 4  # 사이트 첫 화면을 넣었을 때 훑을 게시판 �
 MAX_RESULTS = 25
 MAX_READ = 5
 BODY_CHARS = 1800
+MAX_DEPT_SITES = 2   # 검색어의 학과 이름으로 자동으로 더하는 학과 사이트 수
+PAGE_CHARS = 2500    # 고정 안내 페이지에서 가져올 글자 수
+CALENDAR_MONTHS = 3  # 학사일정은 이번 달부터 몇 달치
 
 _HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; INU-Agent/1.0)"}
 
@@ -173,18 +177,71 @@ def _queries(args: Dict[str, Any]) -> List[List[List[str]]]:
     return [[_alternatives(t) for t in w.split()] for w in words]
 
 
-def _score(item: Dict[str, Any], queries: List[List[List[str]]]) -> int:
+def _score(item: Dict[str, Any], queries: List[List[List[str]]],
+           dept_hosts: Optional[Dict[str, str]] = None) -> int:
+    """dept_hosts: 학과 이름 낱말 → 그 학과 사이트 host. 학과 사이트 게시판의 글은 제목에 학과 이름이 없어도
+    그 낱말을 만족한 것으로 본다('컴공 졸업작품' → cse.inu.ac.kr의 '졸업작품' 글)."""
     if not queries:
         return 1
     title = item["title"].replace(" ", "")
     allt = title + (item["excerpt"] + item["category"] + item["dept"]).replace(" ", "")
+    host = item.get("host") or ""
+    dept_hosts = dept_hosts or {}
+
+    def own_site(group: List[str]) -> bool:
+        return bool(host) and any(dept_hosts.get(a) == host for a in group)
+
     score = 0
     for q in queries:
-        if all(any(a.replace(" ", "") in title for a in group) for group in q):
+        if all(own_site(g) or any(a.replace(" ", "") in title for a in g) for g in q):
             score += 3
-        elif all(any(a.replace(" ", "") in allt for a in group) for group in q):
+        elif all(own_site(g) or any(a.replace(" ", "") in allt for a in g) for g in q):
             score += 1
     return score
+
+
+def _host(url: str) -> str:
+    return (urlparse(url).hostname or "").lower()
+
+
+def _html_text(chunk: str) -> str:
+    chunk = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", chunk, flags=re.S | re.I)
+    # 표 한 행은 한 줄로: 칸 안의 문단·줄바꿈 태그는 공백으로
+    chunk = re.sub(r"<tr\b.*?</tr>",
+                   lambda m: re.sub(r"\s+", " ", re.sub(r"<(?:/?p|/?div|br)\b[^>]*>", " ", m.group(0), flags=re.I)),
+                   chunk, flags=re.S | re.I)
+    chunk = re.sub(r"</t[dh]>", " | ", chunk, flags=re.I)
+    chunk = re.sub(r"<br\s*/?>|</p>|</li>|</tr>|</h\d>|</div>", "\n", chunk, flags=re.I)
+    text = html_lib.unescape(_TAG_RE.sub(" ", chunk))
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\s*\n\s*", "\n", text)
+    return re.sub(r"(?:\s*\|\s*)+\n", "\n", text).strip()
+
+
+def extract_page(html: str) -> str:
+    """K2Web 메뉴 페이지(subview.do)의 본문만. 메뉴·바닥글은 뺀다."""
+    start = html.find('id="_contentBuilder"')
+    if start < 0:
+        return ""
+    end = html.find("</main>", start)
+    return _html_text(html[html.find(">", start) + 1:end if end > 0 else start + 80000])
+
+
+def extract_calendar(html: str) -> List[str]:
+    """학사일정 월별 화면의 일정 목록 표(calList)에서 '기간 일정' 줄을 꺼낸다."""
+    start = html.find("calList")
+    if start < 0:
+        return []
+    end = html.find("</table>", start)
+    rows = re.findall(r"<th[^>]*>(.*?)</th>\s*<td[^>]*>(.*?)</td>", html[start:end], flags=re.S)
+    out = []
+    for when, what in rows:
+        when = re.sub(r"\((?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\)", "", _html_text(when))
+        when = re.sub(r"\s+", " ", when).strip()
+        what = re.sub(r"\s+", " ", _html_text(what).replace("|", " ")).strip()
+        if when and what:
+            out.append(f"{when} {what}")
+    return out
 
 
 class NoticeSearcher:
@@ -200,16 +257,22 @@ class NoticeSearcher:
         # 도서관 API는 HTML을 달라고 하면 XML을 준다
         return await self._get_raw(url, {"Accept": "application/json"})
 
-    async def _get_raw(self, url: str, headers: Dict[str, str]) -> Tuple[str, str]:
+    async def _get_raw(self, url: str, headers: Dict[str, str],
+                       form: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
+        """form을 주면 POST(학사일정 월 이동처럼 화면 버튼이 폼 전송인 경우). 읽기 전용 화면에만 쓴다."""
         ok, err = validate_inu_url(url)
         if not ok:
             return "", err
         try:
             if self._client is not None:
-                resp = await self._client.get(url, headers=headers) if headers else await self._client.get(url)
+                if form is not None:
+                    resp = await self._client.post(url, data=form)
+                else:
+                    resp = await self._client.get(url, headers=headers) if headers else await self._client.get(url)
             else:
                 async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, follow_redirects=True, headers=_HEADERS) as c:
-                    resp = await c.get(url, headers=headers or None)
+                    resp = (await c.post(url, data=form) if form is not None
+                            else await c.get(url, headers=headers or None))
         except Exception as e:  # 네트워크 오류는 게시판 단위로 보고하고 나머지는 계속한다
             logger.warning(f"[NOTICE] fetch failed {url}: {e}")
             return "", f"불러오지 못함 ({type(e).__name__})"
@@ -231,6 +294,8 @@ class NoticeSearcher:
         if name in MAIN_BOARDS:
             host, site, no = MAIN_BOARDS[name]
             return [(f"학교 공지-{name}", host, site, no)], ""
+        if "." not in spec and dept_site(spec):  # '컴퓨터공학부'처럼 학과 이름만 넣은 경우
+            spec = dept_site(spec) or spec
         if not spec.startswith("http"):
             spec = "https://" + spec
         ok, err = validate_inu_url(spec)
@@ -269,6 +334,7 @@ class NoticeSearcher:
             err = "글을 읽지 못함"
         for it in items:
             it["board"] = label
+            it["host"] = host.lower()
         return label, items, err
 
     async def _library(self, label: str) -> Tuple[str, List[Dict[str, Any]], str]:
@@ -292,6 +358,31 @@ class NoticeSearcher:
             })
         return label, items, err if not items else ""
 
+    async def _static_page(self, title: str, url: str, today: date) -> Dict[str, Any]:
+        page, err = await self._get(url)
+        text = extract_page(page) if page else ""
+        if not text:
+            return {"title": title, "url": url, "error": err or "내용을 읽지 못함"}
+        return {"title": title, "url": url, "text": annotate_dates(text[:PAGE_CHARS], today)}
+
+    async def _calendar(self, today: date) -> Dict[str, Any]:
+        months = []
+        y, m = today.year, today.month
+        for _ in range(CALENDAR_MONTHS):
+            months.append((y, m))
+            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        pages = await asyncio.gather(*(
+            self._get_raw(CALENDAR_URL, {}, form={"year": str(yy), "month": f"{mm:02d}"}) for yy, mm in months))
+        lines: List[str] = []
+        for page, _err in pages:
+            for line in extract_calendar(page):
+                if line not in lines:
+                    lines.append(line)
+        title = f"학사일정 {months[0][0]}.{months[0][1]:02d}~{months[-1][0]}.{months[-1][1]:02d}"
+        if not lines:
+            return {"title": title, "url": CALENDAR_URL, "error": "일정을 읽지 못함"}
+        return {"title": title, "url": CALENDAR_URL, "text": annotate_dates("\n".join(lines), today)}
+
     async def _board_items(self, spec: str) -> List[Tuple[str, List[Dict[str, Any]], str]]:
         boards, err = await self._resolve_board(spec)
         if not boards:
@@ -309,7 +400,32 @@ class NoticeSearcher:
         read = max(0, min(int(args.get("read_top") if args.get("read_top") is not None else 3), MAX_READ))
         include_closed = bool(args.get("include_closed"))
 
-        results = [r for group in await asyncio.gather(*(self._board_items(b) for b in boards)) for r in group]
+        # 검색어에 학과 이름이 있으면 그 학과 사이트 게시판도 함께 훑는다(학과 공지는 학교 공지에 안 올라온다)
+        dept_hosts: Dict[str, str] = {}
+        added_sites: List[str] = []
+        for q in queries:
+            for group in q:
+                site = next((s for s in (dept_site(a) for a in group) if s), None)
+                if not site or _host(site) == "www.inu.ac.kr":
+                    continue
+                for a in group:
+                    dept_hosts[a] = _host(site)
+                given = {_host(b if b.startswith("http") else "https://" + b) for b in boards if "." in b}
+                if _host(site) not in given and site not in added_sites and len(added_sites) < MAX_DEPT_SITES:
+                    added_sites.append(site)
+        boards = boards + added_sites
+
+        # 셔틀 시간표·편의시설·학사일정처럼 공지가 아니라 고정 페이지에 답이 있는 주제는 그 페이지도 가져온다
+        raw_kw = args.get("keywords") or []
+        joined = " ".join(_keywords(args)) + " " + (raw_kw if isinstance(raw_kw, str) else " ".join(map(str, raw_kw)))
+        page_jobs = [self._static_page(title, url, today) for triggers, title, url in STATIC_PAGES
+                     if any(t in joined for t in triggers)]
+        if any(w in joined for w in CALENDAR_WORDS):
+            page_jobs.append(self._calendar(today))
+
+        board_groups, pages = await asyncio.gather(
+            asyncio.gather(*(self._board_items(b) for b in boards)), asyncio.gather(*page_jobs))
+        results = [r for group in board_groups for r in group]
         seen, items, board_notes = set(), [], []
         for label, its, err in results:
             board_notes.append({"board": label, "posts_scanned": len(its), **({"error": err} if err else {})})
@@ -317,7 +433,7 @@ class NoticeSearcher:
                 if it["url"] in seen:
                     continue
                 seen.add(it["url"])
-                it["score"] = _score(it, queries)
+                it["score"] = _score(it, queries, dept_hosts)
                 if it["score"] > 0:
                     items.append(it)
 
@@ -380,13 +496,19 @@ class NoticeSearcher:
                 "body가 없는 글은 excerpt가 본문 앞부분뿐이니, 답에 쓸 글은 browser_open으로 url을 열어 본문을 확인한다."
             ),
         }
+        if pages:
+            result["pages"] = list(pages)
+            result["note"] += (" pages는 이 주제의 고정 안내 페이지(시간표·시설·학사일정) 내용이다. "
+                               "공지보다 이 내용을 먼저 보고, 답에 쓰면 그 url을 출처로 준다.")
+        if added_sites:
+            result["dept_sites"] = added_sites
         if len(open_items) > limit:
             result["more"] = f"조건에 맞는 글이 {len(open_items) - limit}개 더 있다. 키워드를 좁히거나 max_results를 늘린다."
         if closed_items:
             key = "closed" if include_closed else "closed_titles"
             result[key] = ([view(it) for it in closed_items[:10]] if include_closed
                            else [annotate_dates(it["title"], today, it["posted"]) for it in closed_items[:8]])
-        if not shown and not closed_items:
+        if not shown and not closed_items and not pages:
             result["hint"] = "맞는 글이 없다. 키워드를 바꾸거나(동의어·짧은 단어) 다른 게시판·학과 사이트를 넣어 다시 찾는다. 결과가 없다는 것만으로 '없다'고 단정하지 않는다."
         return json.dumps(result, ensure_ascii=False)
 
@@ -408,7 +530,9 @@ def search_notices_schema() -> Dict[str, Any]:
                          "description": "찾을 단어 1~6개(하나라도 맞으면 나옴). 동의어를 함께 넣으세요. 예: [\"근로\", \"봉사장학\", \"국가근로\"]. 비우면 최신 글"},
             "boards": {"type": "array", "items": {"type": "string"},
                        "description": "찾을 게시판(최대 6개). 이름: 전체, 학사, 학점교류, 일반, 장학금, 등록금, 교육시험, 봉사, 생활원, 도서관. "
-                                      "학과·기관 사이트는 주소(예: https://cse.inu.ac.kr)나 공지 게시판 주소를 넣으세요. 기본값 [\"전체\"]"},
+                                      "학과·기관 사이트는 학과 이름(예: 컴퓨터공학부)이나 주소(예: https://cse.inu.ac.kr), 공지 게시판 주소를 넣으세요. "
+                                      "검색어에 학과 이름이 있으면 그 학과 사이트는 자동으로 함께 찾습니다. "
+                                      "셔틀·편의시설·학사일정(휴학·기말·계절학기 등) 주제는 고정 안내 페이지 내용도 pages로 함께 옵니다. 기본값 [\"전체\"]"},
             "read_top": {"type": "integer", "description": "본문까지 읽을 상위 글 수(0~5, 기본 3)"},
             "max_results": {"type": "integer", "description": "돌려받을 글 수(기본 15, 최대 25)"},
             "include_closed": {"type": "boolean", "description": "마감 지난 글도 자세히 볼지(기본 false면 제목만)"},

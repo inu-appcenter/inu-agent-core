@@ -443,6 +443,11 @@ class _FakeClient:
         self.calls.append(url)
         return _FakeResp(url, self.pages.get(url, ""), 200 if url in self.pages else 404)
 
+    async def post(self, url, data=None):
+        key = f"{url}#{data.get('year')}.{data.get('month')}"
+        self.calls.append(key)
+        return _FakeResp(url, self.pages.get(key, ""), 200 if key in self.pages else 404)
+
 
 def test_search_notices_scans_rss_filters_and_reads_bodies(monkeypatch):
     import asyncio
@@ -557,3 +562,67 @@ def test_search_puts_each_boards_best_post_first(monkeypatch):
         {"keywords": ["프로그램", "이벤트"], "boards": ["전체", "도서관"], "read_top": 0})))
     boards = [r["board"] for r in out["results"][:2]]
     assert sorted(boards) == ["학교 공지-전체", "학산도서관 공지"]
+
+
+def test_dept_site_picks_the_longest_department_name():
+    from app.agent.campus_sites import dept_site
+    assert dept_site("컴공") == "https://cse.inu.ac.kr"
+    assert dept_site("컴퓨터공학부 졸업작품") == "https://cse.inu.ac.kr"
+    assert dept_site("수학교육과") == "https://mathedu.inu.ac.kr"  # 수학과가 아니라
+    assert dept_site("수학과") == "https://math.inu.ac.kr"
+    assert dept_site("에너지화학공학") == "https://energy.inu.ac.kr"  # 화학과가 아니라
+    assert dept_site("정보통신") == "https://ite.inu.ac.kr"
+    assert dept_site("졸업작품") is None and dept_site("근로") is None
+
+
+CSE_HOME = """<html><body><a href="/bbs/isis/376/artclList.do">학과공지</a></body></html>"""
+CSE_RSS = """<rss><channel>
+<item><title>2026년도 졸업논문(작품) 신청 안내(~12/31)</title>
+<link>https://cse.inu.ac.kr/bbs/isis/376/9/artclView</link><pubDate>Mon, 30 Nov 2026 10:00:00 +0900</pubDate></item>
+<item><title>동계 현장실습 안내</title>
+<link>https://cse.inu.ac.kr/bbs/isis/376/8/artclView</link><pubDate>Mon, 30 Nov 2026 10:00:00 +0900</pubDate></item>
+</channel></rss>"""
+CALENDAR_DEC = """<div class="applyList calList"><table><tbody>
+<tr><th scope="row">2026.12.08(Tue)
+ ~ 2026.12.14(Mon)</th><td class="first">2학기 기말시험<br></td></tr>
+</tbody></table></div>"""
+CALENDAR_FEB = """<div class="applyList calList"><table><tbody>
+<tr><th scope="row">2027.02.01(Mon) ~ 2027.02.05(Fri)</th><td>휴·복학신청</td></tr>
+</tbody></table></div>"""
+
+
+def test_search_adds_the_department_site_and_calendar(monkeypatch):
+    import asyncio
+    from datetime import date
+    from app.agent import notice_search as ns
+    monkeypatch.setattr(ns, "today_kst", lambda: date(2026, 12, 7))
+    cal = ns.CALENDAR_URL
+    client = _FakeClient({
+        "https://www.inu.ac.kr/bbs/inu/2006/rssList.do?row=200": RSS,
+        "https://cse.inu.ac.kr": CSE_HOME,
+        "https://cse.inu.ac.kr/bbs/isis/376/rssList.do?row=200": CSE_RSS,
+        f"{cal}#2026.12": CALENDAR_DEC,
+        f"{cal}#2027.02": CALENDAR_FEB,
+    })
+    out = json.loads(asyncio.run(ns.NoticeSearcher(client).search({"keywords": ["컴공 졸업작품"], "read_top": 0})))
+    assert out["dept_sites"] == ["https://cse.inu.ac.kr"]
+    # 학과 사이트 글은 제목에 학과 이름이 없어도 맞는다. 같은 사이트의 다른 글은 빠진다
+    assert [r["title"] for r in out["results"]] == ["2026년도 졸업논문(작품) 신청 안내(~12/31(목·24일 후))"]
+    page = out["pages"][0]
+    assert page["url"] == cal and page["title"] == "학사일정 2026.12~2027.02"
+    assert page["text"] == ("2026.12.08(화·1일 후) ~ 2026.12.14(월·7일 후) 2학기 기말시험\n"
+                            "2027.02.01(월·56일 후) ~ 2027.02.05(금·60일 후) 휴·복학신청")
+
+
+def test_search_brings_the_shuttle_timetable_page(monkeypatch):
+    import asyncio
+    from datetime import date
+    from app.agent import notice_search as ns
+    monkeypatch.setattr(ns, "today_kst", lambda: date(2026, 12, 7))
+    shuttle = ("<nav>메뉴</nav><article id=\"_contentBuilder\"><table>\n<tr>\n <th>구분</th>\n <td>등교</td>\n"
+               " <td>인천대입구역-정문</td>\n <td>08:30~10:20</td>\n</tr>\n</table></article></main><footer>바닥글</footer>")
+    client = _FakeClient({"https://www.inu.ac.kr/inu/1476/subview.do": shuttle})
+    out = json.loads(asyncio.run(ns.NoticeSearcher(client).search({"keywords": ["셔틀버스"], "read_top": 0})))
+    assert out["pages"] == [{"title": "셔틀·통학버스 운행 시간표", "url": "https://www.inu.ac.kr/inu/1476/subview.do",
+                             "text": "구분 | 등교 | 인천대입구역-정문 | 08:30~10:20"}]
+    assert "hint" not in out  # 공지가 없어도 페이지가 있으면 '없다' 안내를 하지 않는다
