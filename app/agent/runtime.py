@@ -140,11 +140,28 @@ def _user_turn(task: AgentTask) -> int:
     return sum(1 for m in task.messages if m.get("role") == "user")
 
 
-def _consume_intent_credit(task: AgentTask) -> bool:
-    """사용자가 방금 승인한 목적(request_confirmation)의 범위 안에서 변경 작업 1번을 허용한다.
-    같은 사이트, 같은 사용자 턴 안에서만 유효하다."""
+# 승인 한 번이 덮는 후속 변경 작업 수. 학교 사이트 신청은 '신청 → (약관 동의) → 최종 신청'처럼
+# 버튼을 두세 번 거치므로, 사용자가 한 번 승인한 신청은 같은 턴·같은 사이트에서 끝까지 이어 간다.
+INTENT_CREDIT_STEPS = 2
+# 되돌리기 어려운 작업은 승인 범위를 이어 쓰지 않고 매번 따로 묻는다
+_NO_CREDIT_RE = re.compile(r"삭제|취소|탈퇴|해지|반납|결제|delete|cancel", re.I)
+
+
+def _grant_intent_credit(task: AgentTask) -> None:
+    task.browser["intent_credit"] = {
+        "host": urlparse(str(task.browser.get("url") or "")).hostname or "",
+        "user_turn": _user_turn(task),
+        "left": INTENT_CREDIT_STEPS,
+    }
+
+
+def _consume_intent_credit(task: AgentTask, confirmation: Optional[Dict[str, Any]] = None) -> bool:
+    """사용자가 방금 승인한 작업의 범위 안에서 이어지는 변경 작업을 허용한다.
+    같은 사이트, 같은 사용자 턴 안에서만, 정해진 횟수까지 유효하다."""
     credit = task.browser.get("intent_credit")
     if not isinstance(credit, dict) or credit.get("left", 0) <= 0:
+        return False
+    if confirmation and _NO_CREDIT_RE.search(json.dumps(confirmation, ensure_ascii=False)):
         return False
     host = urlparse(str(task.browser.get("url") or "")).hostname or ""
     if credit.get("user_turn") != _user_turn(task) or not host or host != credit.get("host"):
@@ -401,10 +418,15 @@ class AgentRuntime:
                     if not streamed_content:
                         yield AgentStreamEvent(event_type="TOKEN", content=content)
                     task.messages.append({"role": "assistant", "content": content})
-                    # 모델이 도구 없이 최종 답을 냈다 = 계획한 일을 마쳤다 → 남은 계획 단계를 완료로 표시
+                    # 모델이 도구 없이 최종 답을 냈다 = 계획한 일을 마쳤다 → 남은 계획 단계를 완료로 표시.
+                    # 이번 턴에 사용자가 승인을 거절했다면 일을 하지 않은 것이므로 진행 중 표시만 내린다.
                     if task.plan and any(p.status != "completed" for p in task.plan):
+                        declined = task.declined_turn == _user_turn(task)
                         for p in task.plan:
-                            p.status = "completed"
+                            if not declined:
+                                p.status = "completed"
+                            elif p.status == "in_progress":
+                                p.status = "pending"
                         yield AgentStreamEvent(event_type="PLAN", task_id=task.task_id, plan=task.plan)
                     async for ev in self._complete(task):
                         yield ev
@@ -589,9 +611,10 @@ class AgentRuntime:
         yield _browser_status(status_id, name, args, task.browser.get("url"), "running")
         # 먼저 승인 없이 판단시킨다: 변경 작업이면 실행 전에 확인 카드가 돌아온다(부작용 없음)
         result = await controller.run(name, args, approved=False)
-        if result.confirmation is not None and (explicit or _consume_intent_credit(task)):
-            if explicit:
-                task.browser.pop("intent_credit", None)  # 사용자가 바로 이 작업을 승인함 → 추가 허용 없음
+        if result.confirmation is not None and (explicit or _consume_intent_credit(task, result.confirmation)):
+            if explicit and not _NO_CREDIT_RE.search(json.dumps(result.confirmation, ensure_ascii=False)):
+                # 사용자가 바로 이 작업을 승인함 → 이어지는 확인 단계(약관 동의 후 최종 신청 등)도 이 승인으로 진행
+                _grant_intent_credit(task)
             result = await controller.run(name, args, approved=True)
         # 단말기 조작으로 넘어가면 이후 진행 문구는 웹/앱이 띄운다
         yield _browser_status(
@@ -763,6 +786,7 @@ class AgentRuntime:
         bound_tool = None if is_browser else (tool_registry.get_tool(bound_name) if bound_name else None)
 
         if not approved or (bound_tool is None and not is_browser):
+            task.declined_turn = _user_turn(task)
             self._close_pending(task, json.dumps(
                 {"approved": False, "note": "사용자가 실행을 취소했습니다. 실행하지 말고, 바꿀 내용이 있는지 물어보세요."},
                 ensure_ascii=False,
@@ -773,11 +797,7 @@ class AgentRuntime:
         if is_browser and not direct:
             # 모델이 "프로그램 신청" 같은 목적을 먼저 승인받은 경우: 승인 대상이 상세 페이지로 가는 링크이고
             # 실제 '신청' 버튼은 다음 화면에 있다. 같은 사이트에서 변경 작업 1번은 다시 묻지 않는다.
-            task.browser["intent_credit"] = {
-                "host": urlparse(str(task.browser.get("url") or "")).hostname or "",
-                "user_turn": _user_turn(task),
-                "left": 1,
-            }
+            _grant_intent_credit(task)
         if direct:
             # 대기 중인 tool_call 자체가 변경 작업 → 그 id로 바로 실행
             tool_call_id = pending.tool_call_id
