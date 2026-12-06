@@ -1,0 +1,686 @@
+"""
+에이전트 브라우저 컨트롤러
+
+모델이 부르는 browser_* 도구를 실제 동작으로 바꾼다.
+
+백엔드 선택
+  - server  : 공개 페이지를 서버가 httpx로 가져온다. 링크 이동, GET 폼 입력/검색까지 가능.
+  - client  : 사용자 단말기(확장 프로그램 v2.2+)의 숨은 창에서 사용자 로그인 세션으로 실제 DOM을 조작한다.
+              (클릭, 입력, 선택, 뒤로가기, 자바스크립트로 동작하는 버튼까지)
+  - snapshot: 구버전 확장/앱. 페이지 열기와 링크 따라가기만 된다.
+로그인이 필요한 사이트이거나 서버가 로그인 화면을 만나면 단말기 백엔드로 넘긴다.
+
+모든 결과는 같은 형식의 페이지 스냅샷 텍스트로 모델에게 돌려준다.
+"""
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlencode, urlparse, urlunparse, parse_qsl
+from uuid import uuid4
+import json
+import re
+
+import httpx
+
+from app.agent.browser.snapshot import parse_html
+from app.core.anonymizer import sanitize_text
+from app.core.logging import logger
+from app.llm.schemas import ClientActionInstruction, ClientActionRequest
+from app.tools.campus_client_browse import infer_auth_domain
+from app.tools.campus_web_fetch import MAX_FETCH_BYTES, validate_inu_url
+
+BROWSER_OPEN = "browser_open"
+BROWSER_CLICK = "browser_click"
+BROWSER_TYPE = "browser_type"
+BROWSER_SELECT = "browser_select"
+BROWSER_BACK = "browser_back"
+BROWSER_READ = "browser_read"
+BROWSER_TOOL_NAMES = {BROWSER_OPEN, BROWSER_CLICK, BROWSER_TYPE, BROWSER_SELECT, BROWSER_BACK, BROWSER_READ}
+
+TEXT_CHARS_IN_RESULT = 3500
+READ_PAGE_CHARS = 4000
+MAX_ELEMENT_LINES = 80
+MAX_NAV_LINES = 60
+MAX_HISTORY = 15
+FETCH_TIMEOUT = 12.0
+
+# 학교 시스템에 기록을 남기거나 되돌리기 어려운 버튼 이름
+_MUTATION_RE = re.compile(r"신청|제출|등록|저장|삭제|결제|예약|변경|수정|연장|반납|접수|확정|발급|탈퇴|승인|취소하기|신청취소|예약취소|수강|담기|send|submit|apply|delete|save", re.I)
+# 조회성 버튼 (위 단어가 섞여 있어도 안전한 것: '신청내역 조회', '수강 과목 보기' 등)
+_SAFE_RE = re.compile(r"조회|검색|보기|목록|내역|현황|더보기|닫기|이전|다음|확인하기|열기|search|view|list", re.I)
+_LOGOUT_RE = re.compile(r"로그아웃|logout|log out", re.I)
+_SEARCH_FIELD_RE = re.compile(r"search|keyword|query|srch|kwd|검색|q$", re.I)
+
+KIND_LABELS = {
+    "link": "링크", "button": "버튼", "input": "입력", "textarea": "입력(여러 줄)", "select": "선택",
+    "checkbox": "체크박스", "radio": "라디오", "password": "비밀번호",
+}
+
+_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; INU-Agent/1.0; +https://inu-agent.inuappcenter.kr)",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.8",
+}
+
+
+@dataclass
+class BrowserCapabilities:
+    client_actions: bool = False   # 확장 v2.2+ : BROWSER_ACTION 지원
+    snapshot: bool = False         # 구버전 확장/앱: BROWSER_SNAPSHOT만
+
+
+@dataclass
+class BrowserResult:
+    content: Optional[str] = None
+    action: Optional[ClientActionInstruction] = None
+    op: Optional[str] = None                      # 단말기에 보낸 동작 (결과 처리용)
+    confirmation: Optional[Dict[str, Any]] = None  # 승인이 필요하면 {title, summary, details}
+
+
+# --------------------------------------------------------------------------- #
+# 사이트 정보
+# --------------------------------------------------------------------------- #
+# 사이트 전체가 로그인 뒤에 있는 호스트 (서버로 열어 봐야 로그인 화면뿐이라 바로 단말기로 보낸다).
+# 그 밖의 사이트(취업경력개발원, 도서관 등)는 서버로 먼저 열고, 로그인 화면이나 자바스크립트 화면을 만나면 단말기로 넘긴다.
+LOGIN_ONLY_HOSTS = {"portal.inu.ac.kr", "erp.inu.ac.kr", "lms.inu.ac.kr", "starinu.inu.ac.kr", "cyber.inu.ac.kr"}
+
+
+def requires_login(url: str) -> bool:
+    return (urlparse(url).hostname or "").lower() in LOGIN_ONLY_HOSTS
+
+
+# --------------------------------------------------------------------------- #
+# 스냅샷 → 모델에게 줄 텍스트
+# --------------------------------------------------------------------------- #
+def _element_line(el: Dict[str, Any]) -> str:
+    kind = el.get("kind") or "button"
+    label = KIND_LABELS.get(kind, kind)
+    name = str(el.get("name") or "").strip() or "(이름 없음)"
+    line = f"[{el.get('ref')}] {label} \"{name}\""
+    if kind in ("input", "textarea") and el.get("value"):
+        line += f" 값=\"{str(el['value'])[:40]}\""
+    if kind == "select":
+        opts = el.get("options") or []
+        cur = el.get("value")
+        cur_text = next((o.get("text") for o in opts if o.get("value") == cur), cur)
+        line += f" 현재=\"{cur_text}\" 보기: " + ", ".join(str(o.get("text")) for o in opts[:12])
+        if len(opts) > 12:
+            line += f" 외 {len(opts) - 12}개"
+    if kind in ("checkbox", "radio"):
+        line += " (선택됨)" if el.get("checked") else " (선택 안 됨)"
+    if el.get("disabled"):
+        line += " (비활성)"
+    return line
+
+
+def format_snapshot(state: Dict[str, Any], note: str = "") -> str:
+    parts: List[str] = []
+    if note:
+        parts.append(f"※ {note}")
+    parts.append(f"[현재 페이지] {state.get('title') or '(제목 없음)'}\nURL: {state.get('url')}")
+    dialogs = state.get("dialogs") or []
+    if dialogs:
+        parts.append("[페이지 알림창]\n" + "\n".join(f"- {d}" for d in dialogs[-5:]))
+    text = str(state.get("text") or "")
+    if text:
+        body = text[:TEXT_CHARS_IN_RESULT]
+        more = len(text) - len(body)
+        if more > 0:
+            body += f"\n…(본문 {more}자 더 있음: browser_read로 이어 읽거나 find로 찾기)"
+        parts.append(f"[본문]\n{body}")
+    else:
+        parts.append("[본문] (텍스트 없음)")
+
+    elements = state.get("elements") or []
+    main_els = [e for e in elements if not e.get("nav")]
+    nav_els = [e for e in elements if e.get("nav")]
+    if main_els:
+        shown = main_els[:MAX_ELEMENT_LINES]
+        lines = [_element_line(e) for e in shown]
+        if len(main_els) > len(shown):
+            lines.append(f"…본문 요소 {len(main_els) - len(shown)}개 더 있음 (browser_read의 find로 이름 검색)")
+        parts.append("[조작 가능한 요소]\n" + "\n".join(lines))
+    if nav_els:
+        budget = MAX_NAV_LINES if main_els else MAX_ELEMENT_LINES
+        compact = ", ".join(f"[{e.get('ref')}] {str(e.get('name') or '')[:20]}" for e in nav_els[:budget])
+        more = f" …외 {len(nav_els) - budget}개 (find로 검색)" if len(nav_els) > budget else ""
+        parts.append(f"[사이트 메뉴]\n{compact}{more}")
+    if state.get("backend") == "snapshot":
+        parts.append("(이 환경에서는 링크 이동만 가능합니다. 버튼·입력 조작은 지원되지 않습니다.)")
+    return sanitize_text("\n\n".join(parts))
+
+
+def _find_in_state(state: Dict[str, Any], query: str) -> str:
+    q = query.strip().lower()
+    text_lines = [ln for ln in str(state.get("text") or "").splitlines() if q in ln.lower()]
+    els = [e for e in state.get("elements") or [] if q in str(e.get("name") or "").lower()
+           or q in str(e.get("href") or "").lower()]
+    parts = [f"[찾기: \"{query}\"] {state.get('title') or ''} ({state.get('url')})"]
+    if text_lines:
+        parts.append("[본문에서 찾은 줄]\n" + "\n".join(text_lines[:40]))
+    if els:
+        parts.append("[이름이 맞는 요소]\n" + "\n".join(_element_line(e) for e in els[:40]))
+    if not text_lines and not els:
+        parts.append("현재 페이지에서 찾지 못했습니다. 다른 표현으로 찾거나 관련 링크로 이동하세요.")
+    return sanitize_text("\n\n".join(parts))
+
+
+def _err(message: str, **extra: Any) -> str:
+    return json.dumps({"error": message, **extra}, ensure_ascii=False)
+
+
+# --------------------------------------------------------------------------- #
+# 위험 동작 판단
+# --------------------------------------------------------------------------- #
+def mutation_reason(state: Dict[str, Any], name: str, args: Dict[str, Any]) -> Optional[str]:
+    """학교 시스템에 기록을 남길 수 있는 동작이면 이유 문자열, 아니면 None."""
+    if name not in (BROWSER_CLICK, BROWSER_TYPE):
+        return None
+    el = _element(state, args.get("ref"))
+    if el is None:
+        return None
+    if name == BROWSER_TYPE:
+        if not args.get("submit"):
+            return None
+        form_method = _form_method(state, el)
+        if form_method == "POST" and not _SEARCH_FIELD_RE.search(f"{el.get('field') or ''} {el.get('name') or ''}"):
+            return "입력한 내용을 제출합니다"
+        return None
+    label = str(el.get("name") or "")
+    kind = el.get("kind")
+    # 직전 동작에서 사이트가 확인창을 띄웠는데 승인 전이라 취소됐다 → 다시 누를 때는 사용자 승인을 받아 '확인'으로 답한다
+    asked = [str(d) for d in state.get("dialogs") or [] if str(d).startswith("확인창(취소함)")]
+    if asked:
+        message = asked[-1].split(":", 1)[-1].strip()
+        return f"사이트가 확인을 요청했습니다: {message[:120]}" if message else "사이트가 확인을 요청했습니다"
+    if kind == "link" and el.get("href") and not el.get("js"):
+        return None  # 일반 링크 이동
+    if _MUTATION_RE.search(label) and not _SAFE_RE.search(label):
+        return f"'{label}' 버튼을 누릅니다"
+    if el.get("submit") and _form_method(state, el) == "POST" and not _SAFE_RE.search(label):
+        return f"'{label or '제출'}' 버튼으로 양식을 제출합니다"
+    return None
+
+
+def _form_method(state: Dict[str, Any], el: Dict[str, Any]) -> str:
+    if el.get("formMethod"):
+        return str(el["formMethod"]).upper()
+    idx = el.get("form")
+    forms = state.get("forms") or []
+    if isinstance(idx, int) and 0 <= idx < len(forms):
+        return str(forms[idx].get("method") or "GET").upper()
+    return "GET"
+
+
+def _element(state: Dict[str, Any], ref: Any) -> Optional[Dict[str, Any]]:
+    ref = str(ref or "").strip().strip("[]")
+    for el in state.get("elements") or []:
+        if el.get("ref") == ref:
+            return el
+    return None
+
+
+def confirmation_for(state: Dict[str, Any], name: str, args: Dict[str, Any], reason: str) -> Dict[str, Any]:
+    el = _element(state, args.get("ref")) or {}
+    details = [
+        {"label": "사이트", "value": str(state.get("title") or urlparse(str(state.get("url") or "")).hostname or "")},
+        {"label": "동작", "value": reason},
+    ]
+    if name == BROWSER_TYPE and args.get("text") and el.get("kind") != "password":
+        details.append({"label": "입력 내용", "value": str(args.get("text"))[:80]})
+    filled = [
+        e for e in state.get("elements") or []
+        if e.get("kind") in ("input", "textarea", "select") and e.get("value") and e.get("form") == el.get("form")
+    ]
+    for e in filled[:5]:
+        val = e.get("value")
+        if e.get("kind") == "select":
+            val = next((o.get("text") for o in e.get("options") or [] if o.get("value") == val), val)
+        details.append({"label": str(e.get("name") or e.get("field") or "항목")[:20], "value": str(val)[:60]})
+    return {
+        "title": f"{str(el.get('name') or '작업')[:30]} 실행",
+        "summary": f"학교 사이트에서 {reason}. 실행하면 사용자 계정으로 기록이 남을 수 있습니다.",
+        "details": details,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 컨트롤러
+# --------------------------------------------------------------------------- #
+class BrowserController:
+    """한 Task의 브라우저 상태(task.browser dict)를 받아 도구 호출을 처리한다."""
+
+    def __init__(self, state: Dict[str, Any], caps: BrowserCapabilities, task_id: str):
+        self.state = state
+        self.caps = caps
+        self.task_id = task_id
+
+    # ----------------------------------------------------------- entry point
+    async def run(self, name: str, args: Dict[str, Any], approved: bool = False) -> BrowserResult:
+        if name == BROWSER_READ:
+            return BrowserResult(content=self._read(args))
+        if name == BROWSER_OPEN:
+            return await self._open(str(args.get("url") or "").strip(), force_client=bool(args.get("use_device")))
+        if not self.state.get("url"):
+            return BrowserResult(content=_err("열려 있는 페이지가 없습니다. 먼저 browser_open으로 페이지를 여세요."))
+        if name == BROWSER_BACK:
+            return await self._back()
+
+        el = _element(self.state, args.get("ref"))
+        if el is None:
+            return BrowserResult(content=_err(
+                f"현재 페이지에 '{args.get('ref')}' 요소가 없습니다. 가장 최근 스냅샷의 번호를 쓰세요.",
+            ))
+        label = str(el.get("name") or "")
+        if name == BROWSER_CLICK and _LOGOUT_RE.search(label):
+            return BrowserResult(content=_err("로그아웃은 사용자의 로그인 세션을 끊기 때문에 누를 수 없습니다."))
+        if name == BROWSER_TYPE and el.get("kind") == "password":
+            return BrowserResult(content=_err(
+                "비밀번호 칸에는 입력할 수 없습니다. 학교 로그인은 단말기가 저장된 포털 계정으로 자동 처리합니다.",
+            ))
+
+        if not approved:
+            reason = mutation_reason(self.state, name, args)
+            if reason:
+                return BrowserResult(confirmation=confirmation_for(self.state, name, args, reason))
+
+        backend = self.state.get("backend")
+        if backend == "client":
+            return self._client_action(_op_for(name), args, approved=approved)
+        if backend == "snapshot":
+            if name == BROWSER_CLICK and el.get("kind") == "link" and el.get("href"):
+                return await self._open(el["href"])
+            return BrowserResult(content=_err(
+                "이 환경(앱/구버전 확장)에서는 링크 이동만 할 수 있습니다. 버튼·입력이 필요한 작업은 사용자에게 직접 하는 방법을 안내하세요.",
+            ))
+        return await self._server_interact(name, args, el)
+
+    # ------------------------------------------------------------------ open
+    async def _open(self, url: str, force_client: bool = False) -> BrowserResult:
+        ok, err = validate_inu_url(url)
+        if not ok:
+            return BrowserResult(content=_err(err, url=url))
+
+        if force_client or requires_login(url):
+            if self.caps.client_actions:
+                return self._client_action("open", {"url": url})
+            if self.caps.snapshot:
+                return self._snapshot_action(url)
+            if force_client:
+                return BrowserResult(content=_err(self._no_device_message(), url=url))
+            # 단말기가 없으면 공개 부분이라도 서버에서 시도
+
+        snap, error = await self._fetch(url)
+        for _ in range(2):  # <meta refresh>로 옮겨 가는 페이지는 따라간다
+            target = snap.get("refresh") if not error else None
+            if not target or target == snap.get("url") or not validate_inu_url(target)[0] or len(snap.get("text") or "") > 300:
+                break
+            snap, error = await self._fetch(target)
+        if error:
+            return BrowserResult(content=_err(error, url=url))
+        if _looks_script_rendered(snap):
+            if self.caps.client_actions:
+                return self._client_action("open", {"url": snap.get("url") or url})
+            self._set_page(snap, backend="server")
+            return BrowserResult(content=format_snapshot(
+                self.state,
+                note="이 페이지는 자바스크립트로 화면을 그려서 서버에서는 내용이 보이지 않습니다. "
+                     "사용자 단말기 브라우저가 연결되어 있지 않아 직접 열 수 없으니, 같은 정보가 있는 다른 페이지나 정형 도구를 쓰세요.",
+            ))
+        if snap.get("login_wall"):
+            if self.caps.client_actions:
+                return self._client_action("open", {"url": url})
+            if self.caps.snapshot:
+                return self._snapshot_action(url)
+            return BrowserResult(content=_err(self._no_device_message(), url=url, auth_required=True))
+        self._set_page(snap, backend="server")
+        return BrowserResult(content=format_snapshot(self.state))
+
+    @staticmethod
+    def _no_device_message() -> str:
+        return (
+            "로그인이 필요한 페이지입니다. 사용자 단말기(인천대 에이전트 확장 프로그램 또는 앱)가 연결되어 있지 않아 열 수 없습니다. "
+            "확장 프로그램을 설치하고 포털 계정을 연동하면 대신 확인할 수 있다고 안내하세요."
+        )
+
+    async def _back(self) -> BrowserResult:
+        history: List[str] = self.state.get("history") or []
+        if self.state.get("backend") == "client":
+            return self._client_action("back", {})
+        if len(history) < 2:
+            return BrowserResult(content=_err("이전 페이지가 없습니다."))
+        history.pop()  # 현재 페이지
+        prev = history.pop()
+        return await self._open(prev)
+
+    # ------------------------------------------------------- server backend
+    async def _fetch(self, url: str, data: Optional[Dict[str, str]] = None) -> Tuple[Dict[str, Any], str]:
+        try:
+            async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, follow_redirects=True, headers=_HEADERS) as client:
+                resp = await (client.post(url, data=data) if data is not None else client.get(url))
+        except Exception as e:
+            logger.warning(f"[BROWSER] fetch failed {url}: {e}")
+            return {}, f"페이지를 불러오지 못했습니다 ({type(e).__name__}). 잠시 후 다시 시도하거나 다른 경로를 찾으세요."
+        final_url = str(resp.url)
+        ok, err = validate_inu_url(final_url)
+        if not ok:
+            return {}, f"학교 밖 사이트로 이동해서 중단했습니다: {err}"
+        if resp.status_code in (401, 403):
+            return {"url": final_url, "login_wall": True, "title": "", "text": "", "elements": [], "forms": []}, ""
+        if resp.status_code >= 400:
+            return {}, f"페이지 응답 오류 (HTTP {resp.status_code})"
+        ctype = resp.headers.get("content-type", "")
+        if "html" not in ctype and "xml" not in ctype and "text" not in ctype:
+            return {}, f"웹페이지가 아닌 파일입니다 ({ctype or '알 수 없음'}). 파일 링크 주소만 사용자에게 안내하세요."
+        raw = resp.content[:MAX_FETCH_BYTES]
+        encoding = resp.encoding or "utf-8"
+        head = raw[:2048].decode("ascii", errors="ignore").lower()
+        m = re.search(r"charset=[\"']?([a-z0-9_\-]+)", head)
+        if m:
+            encoding = m.group(1)
+        try:
+            html = raw.decode(encoding, errors="replace")
+        except LookupError:
+            html = raw.decode("utf-8", errors="replace")
+        return parse_html(html, final_url), ""
+
+    async def _server_interact(self, name: str, args: Dict[str, Any], el: Dict[str, Any]) -> BrowserResult:
+        kind = el.get("kind")
+        if name == BROWSER_CLICK:
+            if kind == "link" and el.get("href"):
+                return await self._open(el["href"])
+            if kind in ("checkbox", "radio"):
+                self._set_field(el, el.get("value") or "on", toggle=True)
+                return BrowserResult(content=format_snapshot(self.state, note=f"'{el.get('name')}' 선택을 바꿨습니다."))
+            if el.get("submit") and isinstance(el.get("form"), int):
+                extra = {el["field"]: el.get("value") or ""} if el.get("field") else {}
+                return await self._submit(el["form"], extra)
+            return await self._escalate("이 버튼은 자바스크립트로 동작해서 서버에서 누를 수 없습니다.")
+        if name == BROWSER_TYPE:
+            if kind not in ("input", "textarea"):
+                return BrowserResult(content=_err(f"'{el.get('name')}'은(는) 글자를 입력하는 칸이 아닙니다."))
+            text = str(args.get("text") or "")
+            self._set_field(el, text)
+            if args.get("submit"):
+                if isinstance(el.get("form"), int):
+                    return await self._submit(el["form"], {})
+                return await self._escalate("이 입력 칸은 양식(form)에 속해 있지 않아 서버에서 제출할 수 없습니다.")
+            return BrowserResult(content=json.dumps({"ok": True, "typed": text, "ref": el.get("ref")}, ensure_ascii=False))
+        if name == BROWSER_SELECT:
+            if kind != "select":
+                return BrowserResult(content=_err(f"'{el.get('name')}'은(는) 선택 상자가 아닙니다."))
+            value = _match_option(el, str(args.get("value") or ""))
+            if value is None:
+                opts = ", ".join(str(o.get("text")) for o in el.get("options") or [])
+                return BrowserResult(content=_err(f"'{args.get('value')}' 보기를 찾지 못했습니다. 보기: {opts}"))
+            self._set_field(el, value)
+            return BrowserResult(content=json.dumps({"ok": True, "selected": value, "ref": el.get("ref")}, ensure_ascii=False))
+        return BrowserResult(content=_err("지원하지 않는 동작입니다."))
+
+    async def _submit(self, form_index: int, extra: Dict[str, str]) -> BrowserResult:
+        forms = self.state.get("forms") or []
+        if form_index >= len(forms):
+            return BrowserResult(content=_err("양식을 찾지 못했습니다."))
+        form = forms[form_index]
+        fields = {k: ("" if v is None else str(v)) for k, v in (form.get("fields") or {}).items()}
+        fields.update(extra)
+        action = str(form.get("action") or self.state.get("url"))
+        ok, err = validate_inu_url(action)
+        if not ok:
+            return BrowserResult(content=_err(err))
+        if str(form.get("method") or "GET").upper() == "GET":
+            parsed = urlparse(action)
+            query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+            query.update(fields)
+            return await self._open(urlunparse(parsed._replace(query=urlencode(query))))
+        # POST 검색 양식(조회용)은 서버에서 보낼 수 있음. 위험 판단은 이미 끝났다.
+        snap, error = await self._fetch(action, data=fields)
+        if error:
+            return BrowserResult(content=_err(error))
+        if snap.get("login_wall"):
+            return await self._escalate("로그인이 필요한 양식입니다.")
+        self._set_page(snap, backend="server")
+        return BrowserResult(content=format_snapshot(self.state))
+
+    async def _escalate(self, reason: str) -> BrowserResult:
+        """서버에서 못 하는 조작 → 단말기 브라우저로 같은 페이지를 다시 연다."""
+        url = str(self.state.get("url") or "")
+        if self.caps.client_actions:
+            result = self._client_action("open", {"url": url})
+            result.op = "open_escalated"
+            return result
+        return BrowserResult(content=_err(
+            reason + " 사용자 단말기 브라우저가 연결되어 있지 않아 이 조작은 할 수 없습니다. "
+            "다른 링크나 검색 주소(URL 쿼리)로 같은 정보를 찾아보고, 안 되면 사용자에게 직접 하는 방법을 안내하세요.",
+        ))
+
+    def _set_field(self, el: Dict[str, Any], value: str, toggle: bool = False) -> None:
+        if toggle:
+            el["checked"] = not el.get("checked")
+            value = value if el["checked"] else ""
+        else:
+            el["value"] = value
+        idx, field_name = el.get("form"), el.get("field")
+        forms = self.state.get("forms") or []
+        if isinstance(idx, int) and idx < len(forms) and field_name:
+            if toggle and not value:
+                forms[idx]["fields"].pop(field_name, None)
+            else:
+                forms[idx]["fields"][field_name] = value
+
+    # ------------------------------------------------------- client backend
+    def _client_action(self, op: str, args: Dict[str, Any], approved: bool = False) -> BrowserResult:
+        url = str(args.get("url") or self.state.get("url") or "")
+        body: Dict[str, Any] = {"op": op, "tabKey": self.task_id, "currentUrl": self.state.get("url")}
+        for key in ("ref", "text", "value", "submit"):
+            if key in args and args[key] is not None:
+                body[key] = args[key]
+        if approved:
+            body["approved"] = True
+        action = ClientActionInstruction(
+            action_id=f"act_browser_{op}_{uuid4().hex[:8]}",
+            session_id=self.task_id,
+            auth_domain=infer_auth_domain(url),
+            protocol="BROWSER_ACTION",
+            action_type="BROWSE",
+            user_confirmed=approved,
+            request=ClientActionRequest(url=url, method="GET", body=body),
+        )
+        return BrowserResult(action=action, op=op)
+
+    def _snapshot_action(self, url: str) -> BrowserResult:
+        action = ClientActionInstruction(
+            action_id=f"act_browse_{uuid4().hex[:8]}",
+            session_id=self.task_id,
+            auth_domain=infer_auth_domain(url),
+            protocol="BROWSER_SNAPSHOT",
+            action_type="BROWSE",
+            browse_goal="페이지 내용 확인",
+            request=ClientActionRequest(url=url, method="GET"),
+        )
+        return BrowserResult(action=action, op="snapshot")
+
+    def apply_client_result(
+        self, op: str, success: Optional[bool], data: Any, error_code: Optional[str], error_message: Optional[str],
+    ) -> str:
+        """단말기가 돌려준 결과를 상태에 반영하고 모델에게 줄 텍스트를 만든다."""
+        code = str(error_code or "").upper()
+        if not success:
+            if code in ("AUTH_REQUIRED", "NO_CREDENTIALS", "LOGIN_FAILED"):
+                return _err(
+                    "사용자의 포털 계정 연동이 필요하거나 로그인이 실패했습니다. 확장 프로그램에서 포털 계정을 연동한 뒤 다시 요청하도록 짧게 안내하세요.",
+                    error_code=code,
+                )
+            if code == "UNSUPPORTED_ACTION":
+                return _err("사용자 단말기가 이 브라우저 조작을 지원하지 않습니다(구버전). 확장 프로그램 업데이트를 안내하세요.")
+            if code == "STALE_REF" and isinstance(data, dict) and data.get("url"):
+                self._set_client_page(data, op)
+                return format_snapshot(self.state, note="페이지가 바뀌어 요소 번호가 달라졌습니다. 아래 새 번호로 다시 시도하세요.")
+            return _err(error_message or "단말기 브라우저 작업이 실패했습니다.", error_code=code or None)
+
+        if not isinstance(data, dict):
+            return _err("단말기에서 받은 페이지 정보가 올바르지 않습니다.")
+
+        if op == "snapshot":
+            snap = _legacy_snapshot_to_state(data)
+            if snap.get("login_wall"):
+                return _err(self._no_device_message().replace("연결되어 있지 않아", "로그인되어 있지 않아"), auth_required=True)
+            self._set_page(snap, backend="snapshot")
+            return format_snapshot(self.state)
+
+        if data.get("authRequired") or data.get("loginWall"):
+            self._set_client_page(data, op)
+            return _err(
+                "로그인 화면에서 더 진행하지 못했습니다. 사용자에게 확장 프로그램에서 포털 계정 연동을 확인하도록 안내하세요.",
+                auth_required=True, url=data.get("url"),
+            )
+        self._set_client_page(data, op)
+        note = ""
+        if op == "open_escalated":
+            note = "서버에서 할 수 없는 조작이라 사용자 단말기 브라우저로 같은 페이지를 다시 열었습니다. 요소 번호가 바뀌었으니 아래 번호로 다시 시도하세요."
+        elif data.get("navigated") is False and op in ("click", "type", "select"):
+            note = "페이지 주소는 그대로입니다. 화면 내용이 바뀌었는지 본문을 확인하세요."
+        return format_snapshot(self.state, note=note)
+
+    # ---------------------------------------------------------------- state
+    def _set_page(self, snap: Dict[str, Any], backend: str) -> None:
+        history: List[str] = list(self.state.get("history") or [])
+        url = snap.get("url") or ""
+        if not history or history[-1] != url:
+            history.append(url)
+        credit = self.state.get("intent_credit")  # 런타임이 관리하는 승인 범위는 페이지가 바뀌어도 유지
+        self.state.clear()
+        if credit:
+            self.state["intent_credit"] = credit
+        self.state.update({
+            "backend": backend,
+            "url": url,
+            "title": snap.get("title") or "",
+            "text": snap.get("text") or "",
+            "elements": snap.get("elements") or [],
+            "forms": snap.get("forms") or [],
+            "dialogs": snap.get("dialogs") or [],
+            "history": history[-MAX_HISTORY:],
+        })
+
+    def _set_client_page(self, data: Dict[str, Any], op: str) -> None:
+        elements = []
+        for el in data.get("elements") or []:
+            if isinstance(el, dict) and el.get("ref"):
+                elements.append({k: el[k] for k in (
+                    "ref", "kind", "name", "href", "value", "options", "checked", "submit",
+                    "formMethod", "field", "disabled", "js", "form",
+                ) if k in el})
+        self._set_page({
+            "url": str(data.get("url") or self.state.get("url") or ""),
+            "title": str(data.get("title") or ""),
+            "text": str(data.get("text") or "")[:30000],
+            "elements": elements[:400],
+            "forms": [],
+            "dialogs": [str(d)[:200] for d in data.get("dialogs") or []][:10],
+        }, backend="client")
+
+    def _read(self, args: Dict[str, Any]) -> str:
+        if not self.state.get("url"):
+            return _err("열려 있는 페이지가 없습니다. 먼저 browser_open으로 페이지를 여세요.")
+        find = str(args.get("find") or "").strip()
+        if find:
+            return _find_in_state(self.state, find)
+        try:
+            offset = max(0, int(args.get("offset") or 0))
+        except (TypeError, ValueError):
+            offset = 0
+        text = str(self.state.get("text") or "")
+        chunk = text[offset: offset + READ_PAGE_CHARS]
+        if not chunk:
+            return _err(f"본문 끝입니다 (전체 {len(text)}자).")
+        end = offset + len(chunk)
+        tail = f"\n…(다음: offset={end}, 전체 {len(text)}자)" if end < len(text) else "\n(본문 끝)"
+        return sanitize_text(f"[본문 {offset}~{end}자] {self.state.get('title') or ''}\n{chunk}{tail}")
+
+
+def _looks_script_rendered(snap: Dict[str, Any]) -> bool:
+    """본문도 조작 요소도 거의 없으면 자바스크립트로 그리는 페이지(SPA)로 본다."""
+    main_els = [e for e in snap.get("elements") or [] if not e.get("nav")]
+    return len((snap.get("text") or "").strip()) < 40 and len(main_els) < 3 and not snap.get("login_wall")
+
+
+def _op_for(name: str) -> str:
+    return {
+        BROWSER_CLICK: "click", BROWSER_TYPE: "type", BROWSER_SELECT: "select", BROWSER_BACK: "back",
+    }[name]
+
+
+def _match_option(el: Dict[str, Any], wanted: str) -> Optional[str]:
+    opts = el.get("options") or []
+    w = wanted.strip()
+    for o in opts:
+        if str(o.get("value")) == w:
+            return str(o.get("value"))
+    for o in opts:
+        if str(o.get("text")).strip() == w:
+            return str(o.get("value"))
+    for o in opts:
+        if w and w in str(o.get("text")):
+            return str(o.get("value"))
+    return None
+
+
+def _legacy_snapshot_to_state(data: Dict[str, Any]) -> Dict[str, Any]:
+    """구버전 BROWSER_SNAPSHOT 결과(text + links)를 공통 상태 형식으로 바꾼다."""
+    elements = []
+    for lk in data.get("links") or []:
+        if not isinstance(lk, dict):
+            continue
+        href = str(lk.get("url") or lk.get("href") or "").strip()
+        if not href or not validate_inu_url(href)[0]:
+            continue
+        elements.append({"ref": f"e{len(elements) + 1}", "kind": "link", "name": str(lk.get("text") or "")[:80], "href": href})
+        if len(elements) >= 150:
+            break
+    return {
+        "url": str(data.get("url") or ""),
+        "title": str(data.get("title") or ""),
+        "text": str(data.get("text") or ""),
+        "elements": elements,
+        "forms": [],
+        "login_wall": bool(data.get("authRequired")),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 도구 스키마
+# --------------------------------------------------------------------------- #
+def browser_tool_schemas() -> List[Dict[str, Any]]:
+    def fn(name: str, description: str, props: Dict[str, Any], required: List[str]) -> Dict[str, Any]:
+        return {"type": "function", "function": {
+            "name": name, "description": description,
+            "parameters": {"type": "object", "properties": props, "required": required},
+        }}
+
+    ref = {"type": "string", "description": "가장 최근 페이지 스냅샷의 요소 번호 (예: e12)"}
+    return [
+        fn(BROWSER_OPEN,
+           "인천대학교 사이트(*.inu.ac.kr) 페이지를 브라우저로 엽니다. 결과로 본문과 번호가 붙은 링크·버튼·입력 칸 목록을 받습니다. "
+           "공개 페이지는 바로 열리고, 포털·이러닝·STARinU·도서관처럼 로그인이 필요한 사이트는 사용자 단말기의 숨은 브라우저에서 사용자 계정으로 열립니다.",
+           {"url": {"type": "string", "description": "열 주소 (https://...inu.ac.kr/...)"},
+            "use_device": {"type": "boolean", "description": "공개 페이지라도 사용자 단말기 브라우저(로그인 세션)로 열려면 true"}},
+           ["url"]),
+        fn(BROWSER_CLICK,
+           "현재 페이지의 링크나 버튼을 누릅니다. 결과로 바뀐 페이지 스냅샷을 받습니다. 신청·제출·삭제 같은 버튼은 사용자 승인을 거쳐 실행됩니다.",
+           {"ref": ref}, ["ref"]),
+        fn(BROWSER_TYPE,
+           "현재 페이지의 입력 칸에 글자를 입력합니다. submit=true면 입력 후 엔터(검색/제출)까지 합니다.",
+           {"ref": ref, "text": {"type": "string", "description": "입력할 내용"},
+            "submit": {"type": "boolean", "description": "입력 후 바로 검색/제출할지 여부"}},
+           ["ref", "text"]),
+        fn(BROWSER_SELECT,
+           "현재 페이지의 선택 상자(드롭다운)에서 보기를 고릅니다.",
+           {"ref": ref, "value": {"type": "string", "description": "고를 보기의 글자 또는 값"}},
+           ["ref", "value"]),
+        fn(BROWSER_BACK, "브라우저에서 이전 페이지로 돌아갑니다.", {}, []),
+        fn(BROWSER_READ,
+           "현재 페이지 본문을 더 읽거나(offset), 본문과 요소에서 단어를 찾습니다(find). 페이지가 길어 스냅샷에서 잘렸을 때 씁니다.",
+           {"find": {"type": "string", "description": "찾을 단어 (예: '마감', '장학')"},
+            "offset": {"type": "integer", "description": "이어 읽을 본문 위치 (글자 수)"}},
+           []),
+    ]

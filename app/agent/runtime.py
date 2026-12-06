@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 import json
 import re
 import time
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from app.agent.control_tools import (
@@ -32,6 +33,12 @@ from app.agent.control_tools import (
     is_mutation_tool,
     normalize_options,
     normalize_plan,
+)
+from app.agent.browser.controller import (
+    BROWSER_TOOL_NAMES,
+    BrowserCapabilities,
+    BrowserController,
+    browser_tool_schemas,
 )
 from app.agent.prompts import build_agent_system_prompt
 from app.agent.state import (
@@ -59,16 +66,19 @@ from app.orchestrator.retriever import tool_retriever
 from app.tools.base import BaseTool
 from app.tools.registry import tool_registry
 
-MAX_STEPS_PER_RUN = 10        # 한 번의 스트림(사용자 요청/재개)에서 도는 최대 LLM 스텝
-MAX_STEPS_TOTAL = 40          # Task 전체 누적 상한
+MAX_STEPS_PER_RUN = 16        # 한 번의 스트림(사용자 요청/재개)에서 도는 최대 LLM 스텝 (브라우저 탐색 포함)
+MAX_STEPS_TOTAL = 60          # Task 전체 누적 상한
 RUN_TIME_BUDGET_SECONDS = 150
 MAX_TOOL_RESULT_CHARS = 6000
+BROWSER_RESULT_CHARS = 9000   # 페이지 스냅샷 (본문 + 요소 목록)
 MAX_PROMPT_MESSAGES = 60      # 프롬프트에 넣는 최근 메시지 수
 MAX_STORED_MESSAGES = 120
 OLD_TOOL_RESULT_CHARS = 800   # 오래된 도구 결과는 줄여서 프롬프트에 넣음
 RETRIEVE_TOP_K = 8
 MAX_DOMAIN_TOOLS = 16
-ALWAYS_AVAILABLE_TOOLS = ["lookup_campus_sites", "campus_web_fetch", "campus_client_browse"]
+ALWAYS_AVAILABLE_TOOLS = ["lookup_campus_sites", "read_site_guide"]
+# 레거시 엔진용 단발성 탐색 도구: 이 런타임에서는 browser_* 도구가 대신한다
+HIDDEN_LEGACY_TOOLS = {"campus_web_fetch", "campus_client_browse"}
 
 _STUDENT_ID_RE = re.compile(r"\b(?:19|20)\d{7}\b")
 
@@ -81,6 +91,7 @@ class RunContext:
     exec_context: Dict[str, Any]
     has_action_runner: bool
     is_app: bool
+    browser_caps: BrowserCapabilities = field(default_factory=BrowserCapabilities)
     started_at: float = field(default_factory=time.monotonic)
 
 
@@ -114,9 +125,67 @@ def build_run_context(client: str, client_context: Optional[Dict[str, Any]], que
             "accessToken": token,
             "client": client,
             "query": query,
+            "agent_browser": True,
         },
         has_action_runner=has_runner,
         is_app=is_app,
+        browser_caps=BrowserCapabilities(
+            client_actions=bool(ctx.get("browserActions")) and not is_app,
+            snapshot=has_runner,
+        ),
+    )
+
+
+def _user_turn(task: AgentTask) -> int:
+    return sum(1 for m in task.messages if m.get("role") == "user")
+
+
+def _consume_intent_credit(task: AgentTask) -> bool:
+    """사용자가 방금 승인한 목적(request_confirmation)의 범위 안에서 변경 작업 1번을 허용한다.
+    같은 사이트, 같은 사용자 턴 안에서만 유효하다."""
+    credit = task.browser.get("intent_credit")
+    if not isinstance(credit, dict) or credit.get("left", 0) <= 0:
+        return False
+    host = urlparse(str(task.browser.get("url") or "")).hostname or ""
+    if credit.get("user_turn") != _user_turn(task) or not host or host != credit.get("host"):
+        task.browser.pop("intent_credit", None)
+        return False
+    credit["left"] = credit.get("left", 1) - 1
+    if credit["left"] <= 0:
+        task.browser.pop("intent_credit", None)
+    return True
+
+
+_BROWSER_STATUS_TITLES = {
+    "browser_open": ("{site} 페이지를 여는 중...", "{site} 페이지 확인 완료"),
+    "browser_click": ("{site} 화면에서 항목을 누르는 중...", "{site} 화면 확인 완료"),
+    "browser_type": ("{site} 화면에 입력하는 중...", "{site} 화면 확인 완료"),
+    "browser_select": ("{site} 화면에서 항목을 고르는 중...", "{site} 화면 확인 완료"),
+    "browser_back": ("이전 페이지로 돌아가는 중...", "이전 페이지 확인 완료"),
+    "browser_read": ("페이지 내용을 자세히 읽는 중...", "페이지 내용 확인 완료"),
+}
+
+
+def _browser_status(status_id: str, name: str, args: Dict[str, Any], current_url: Optional[str], state: str) -> AgentStreamEvent:
+    """브라우저 도구 진행 상황을 사용자에게 보여 주는 STATUS 이벤트"""
+    url = str(args.get("url") or current_url or "")
+    host = urlparse(url).hostname or ""
+    sub = host[: -len(".inu.ac.kr")] if host.endswith(".inu.ac.kr") else host
+    site = {
+        "www": "학교 홈페이지", "starinu": "STARinU", "portal": "포털", "erp": "포털", "lms": "이러닝",
+        "cyber": "이러닝", "lib": "도서관", "job": "취업경력개발원", "dorm": "생활원",
+    }.get(sub, sub or "학교 사이트")
+    if "/sites/dorm" in url or "/dorm/" in url:
+        site = "생활원"
+    running, done = _BROWSER_STATUS_TITLES.get(name, ("학교 사이트를 살펴보는 중...", "확인 완료"))
+    return AgentStreamEvent(
+        event_type="STATUS",
+        status_id=status_id,
+        status_title=(
+            running if state == "running" else f"{site} 화면은 내 기기의 숨은 브라우저에서 이어서 확인합니다" if state == "handoff" else done
+        ).format(site=site),
+        status_category="CAMPUS_BROWSE",
+        status_state="running" if state == "running" else "completed",
     )
 
 
@@ -290,8 +359,8 @@ class AgentRuntime:
                 return
 
             domain_tools = await self._select_tools(task, rt)
-            tool_schemas = control_tool_schemas() + [t.get_schema() for t in domain_tools]
-            messages = [{"role": "system", "content": build_agent_system_prompt(rt.client, rt.has_action_runner)}]
+            tool_schemas = control_tool_schemas() + browser_tool_schemas() + [t.get_schema() for t in domain_tools]
+            messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
             messages += self._prompt_messages(task)
 
             response = None
@@ -332,6 +401,11 @@ class AgentRuntime:
                     if not streamed_content:
                         yield AgentStreamEvent(event_type="TOKEN", content=content)
                     task.messages.append({"role": "assistant", "content": content})
+                    # 모델이 도구 없이 최종 답을 냈다 = 계획한 일을 마쳤다 → 남은 계획 단계를 완료로 표시
+                    if task.plan and any(p.status != "completed" for p in task.plan):
+                        for p in task.plan:
+                            p.status = "completed"
+                        yield AgentStreamEvent(event_type="PLAN", task_id=task.task_id, plan=task.plan)
                     async for ev in self._complete(task):
                         yield ev
                     return
@@ -409,23 +483,30 @@ class AgentRuntime:
         if name == REQUEST_CONFIRMATION:
             bound_name = str(args.get("tool_name") or "")
             bound_args = args.get("tool_arguments") if isinstance(args.get("tool_arguments"), dict) else {}
-            bound_tool = tool_registry.get_tool(bound_name) if bound_name else None
-            if bound_tool is None or bound_name in CONTROL_TOOL_NAMES:
+            known = bound_name in BROWSER_TOOL_NAMES or (
+                bound_name and bound_name not in CONTROL_TOOL_NAMES and tool_registry.get_tool(bound_name) is not None
+            )
+            if not known:
                 outcome.content = json.dumps(
                     {"error": f"승인 후 실행할 도구 '{bound_name}'를 찾을 수 없습니다. 올바른 도구 이름으로 다시 요청하세요."},
                     ensure_ascii=False,
                 )
                 return
             self._request_confirmation(
-                task, outcome, tc["id"], name, bound_tool, bound_args,
-                title=str(args.get("title") or bound_tool.name),
+                task, outcome, tc["id"], name, bound_name, bound_args,
+                title=str(args.get("title") or "작업 실행"),
                 summary=str(args.get("summary") or ""),
                 details=args.get("details"),
                 direct=False,
             )
             return
 
-        tool = tool_registry.get_tool(name)
+        if name in BROWSER_TOOL_NAMES:
+            async for ev in self._execute_browser(task, rt, name, args, tc["id"], outcome):
+                yield ev
+            return
+
+        tool = tool_registry.get_tool(name) if name not in HIDDEN_LEGACY_TOOLS else None
         if tool is None:
             outcome.content = json.dumps({"error": f"'{name}' 도구가 없습니다. 제공된 도구 목록에서 고르세요."}, ensure_ascii=False)
             return
@@ -434,7 +515,7 @@ class AgentRuntime:
         if is_mutation_tool(tool) and call_signature(tool.name, args) not in task.approved_signatures:
             rule = getattr(tool, "rule", None)
             self._request_confirmation(
-                task, outcome, tc["id"], tool.name, tool, args,
+                task, outcome, tc["id"], tool.name, tool.name, args,
                 title=getattr(rule, "title", None) or tool.name,
                 summary=getattr(rule, "confirmation_message", None) or "학교 시스템에 변경 사항이 저장됩니다.",
                 details=describe_arguments(tool, args),
@@ -451,7 +532,7 @@ class AgentRuntime:
         outcome: CallOutcome,
         tool_call_id: str,
         call_name: str,
-        bound_tool: BaseTool,
+        bound_name: str,
         bound_args: Dict[str, Any],
         *,
         title: str,
@@ -476,7 +557,7 @@ class AgentRuntime:
             tool_name=call_name,
             payload={
                 "confirmation": confirmation.model_dump(),
-                "bound_tool": bound_tool.name,
+                "bound_tool": bound_name,
                 "bound_args": bound_args,
                 "direct": direct,  # True면 대기 중인 tool_call 자체가 변경 작업
             },
@@ -484,6 +565,65 @@ class AgentRuntime:
         outcome.pause_events.append(
             AgentStreamEvent(event_type="CONFIRM_REQUIRED", task_id=task.task_id, confirmation=confirmation)
         )
+
+    async def _execute_browser(
+        self,
+        task: AgentTask,
+        rt: RunContext,
+        name: str,
+        args: Dict[str, Any],
+        tool_call_id: str,
+        outcome: CallOutcome,
+        approved: bool = False,
+    ) -> AsyncGenerator[AgentStreamEvent, None]:
+        bound_url = args.pop("_url", None)
+        if approved and bound_url and bound_url != task.browser.get("url"):
+            outcome.content = json.dumps(
+                {"error": "승인받은 뒤 페이지가 바뀌어 실행하지 않았습니다. 현재 페이지를 다시 확인하고 필요하면 다시 승인을 요청하세요."},
+                ensure_ascii=False,
+            )
+            return
+        controller = BrowserController(task.browser, rt.browser_caps, task.task_id)
+        explicit = approved or call_signature(name, {**args, "_url": task.browser.get("url")}) in task.approved_signatures
+        status_id = f"browser_{tool_call_id[-8:] if tool_call_id else uuid4().hex[:8]}"
+        yield _browser_status(status_id, name, args, task.browser.get("url"), "running")
+        # 먼저 승인 없이 판단시킨다: 변경 작업이면 실행 전에 확인 카드가 돌아온다(부작용 없음)
+        result = await controller.run(name, args, approved=False)
+        if result.confirmation is not None and (explicit or _consume_intent_credit(task)):
+            if explicit:
+                task.browser.pop("intent_credit", None)  # 사용자가 바로 이 작업을 승인함 → 추가 허용 없음
+            result = await controller.run(name, args, approved=True)
+        # 단말기 조작으로 넘어가면 이후 진행 문구는 웹/앱이 띄운다
+        yield _browser_status(
+            status_id, name, args, task.browser.get("url"), "handoff" if result.action is not None else "completed",
+        )
+
+        if result.confirmation is not None:
+            # 승인 서명에 현재 페이지 주소를 넣어 같은 번호의 다른 페이지 요소와 섞이지 않게 한다
+            bound_args = {**args, "_url": task.browser.get("url")}
+            self._request_confirmation(
+                task, outcome, tool_call_id, name, name, bound_args,
+                title=result.confirmation["title"],
+                summary=result.confirmation["summary"],
+                details=result.confirmation["details"],
+                direct=True,
+            )
+            return
+
+        if result.action is not None:
+            yield AgentStreamEvent(event_type="ACTION_REQUIRED", action=result.action)
+            outcome.pending = PendingInterrupt(
+                kind="client_action",
+                tool_call_id=tool_call_id,
+                tool_name=name,
+                payload={
+                    "action_id": result.action.action_id,
+                    "browser_op": result.op,
+                    "url": result.action.request.url,
+                },
+            )
+            return
+        outcome.content = _truncate(result.content or "{}", BROWSER_RESULT_CHARS)
 
     async def _execute_domain_tool(
         self,
@@ -619,16 +759,25 @@ class AgentRuntime:
         bound_name = pending.payload.get("bound_tool")
         bound_args = pending.payload.get("bound_args") or {}
         direct = bool(pending.payload.get("direct"))
-        bound_tool = tool_registry.get_tool(bound_name) if bound_name else None
+        is_browser = bound_name in BROWSER_TOOL_NAMES
+        bound_tool = None if is_browser else (tool_registry.get_tool(bound_name) if bound_name else None)
 
-        if not approved or bound_tool is None:
+        if not approved or (bound_tool is None and not is_browser):
             self._close_pending(task, json.dumps(
                 {"approved": False, "note": "사용자가 실행을 취소했습니다. 실행하지 말고, 바꿀 내용이 있는지 물어보세요."},
                 ensure_ascii=False,
             ))
             return
 
-        task.approved_signatures.append(call_signature(bound_tool.name, bound_args))
+        task.approved_signatures.append(call_signature(bound_name, bound_args))
+        if is_browser and not direct:
+            # 모델이 "프로그램 신청" 같은 목적을 먼저 승인받은 경우: 승인 대상이 상세 페이지로 가는 링크이고
+            # 실제 '신청' 버튼은 다음 화면에 있다. 같은 사이트에서 변경 작업 1번은 다시 묻지 않는다.
+            task.browser["intent_credit"] = {
+                "host": urlparse(str(task.browser.get("url") or "")).hostname or "",
+                "user_turn": _user_turn(task),
+                "left": 1,
+            }
         if direct:
             # 대기 중인 tool_call 자체가 변경 작업 → 그 id로 바로 실행
             tool_call_id = pending.tool_call_id
@@ -644,19 +793,23 @@ class AgentRuntime:
                 "tool_calls": [{
                     "id": tool_call_id,
                     "type": "function",
-                    "function": {"name": bound_tool.name, "arguments": json.dumps(bound_args, ensure_ascii=False)},
+                    "function": {"name": bound_name, "arguments": json.dumps(bound_args, ensure_ascii=False)},
                 }],
             })
 
         outcome = CallOutcome()
-        async for ev in self._execute_domain_tool(task, rt, bound_tool, bound_args, tool_call_id, outcome, approved=True):
-            yield ev
+        if is_browser:
+            async for ev in self._execute_browser(task, rt, bound_name, bound_args, tool_call_id, outcome, approved=True):
+                yield ev
+        else:
+            async for ev in self._execute_domain_tool(task, rt, bound_tool, bound_args, tool_call_id, outcome, approved=True):
+                yield ev
         if outcome.pending is not None:
             outcome.pending.payload["skipped_call_ids"] = skipped
             async for ev in self._pause(task, outcome):
                 yield ev
             return
-        task.messages.append({"role": "tool", "tool_call_id": tool_call_id, "name": bound_tool.name, "content": outcome.content or "{}"})
+        task.messages.append({"role": "tool", "tool_call_id": tool_call_id, "name": bound_name, "content": outcome.content or "{}"})
         for s in skipped:
             task.messages.append({"role": "tool", "tool_call_id": s["id"], "name": s["name"],
                                   "content": json.dumps({"skipped": True}, ensure_ascii=False)})
@@ -674,6 +827,18 @@ class AgentRuntime:
 
         pending = task.pending
         payload = pending.payload
+        if payload.get("browser_op"):
+            controller = BrowserController(task.browser, rt.browser_caps, task.task_id)
+            content = controller.apply_client_result(payload["browser_op"], success, data, error_code, error_message)
+            events: List[AgentStreamEvent] = []
+            if str(error_code or "").upper() in ("AUTH_REQUIRED", "NO_CREDENTIALS"):
+                card = CardSynthesizer.synthesize_for_domain(
+                    domain="PORTAL", data="AUTH_REQUIRED", query=task.latest_user_message(), is_app=rt.is_app,
+                )
+                if card:
+                    events.append(AgentStreamEvent(event_type="CARD", card=card))
+            self._close_pending(task, _truncate(content, BROWSER_RESULT_CHARS))
+            return events
         action_id = str(payload.get("action_id") or "")
         is_browse = bool(payload.get("is_browse"))
         domain = "CAMPUS_BROWSE" if is_browse else _domain_for_action(action_id, payload.get("category") or "")
@@ -717,7 +882,7 @@ class AgentRuntime:
     # 마무리
     # ------------------------------------------------------------------ #
     async def _finalize_without_tools(self, task: AgentTask, rt: RunContext, note: str) -> AsyncGenerator[AgentStreamEvent, None]:
-        messages = [{"role": "system", "content": build_agent_system_prompt(rt.client, rt.has_action_runner)}]
+        messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
         messages += self._prompt_messages(task)
         messages.append({"role": "system", "content": note})
         chunks: List[str] = []
@@ -768,6 +933,7 @@ class AgentRuntime:
             logger.warning(f"[AGENT_TASK] tool retrieval failed: {e}")
         for name in ALWAYS_AVAILABLE_TOOLS:
             add(tool_registry.get_tool(name))
+        selected = [t for t in selected if t.name not in HIDDEN_LEGACY_TOOLS]
         return selected[:MAX_DOMAIN_TOOLS]
 
     @staticmethod
@@ -824,6 +990,17 @@ class AgentRuntime:
                 m = {**m, "content": _truncate(m["content"], OLD_TOOL_RESULT_CHARS)}
             out.append(m)
         return out
+
+    @staticmethod
+    def _system_prompt(task: AgentTask, rt: RunContext) -> str:
+        return build_agent_system_prompt(
+            rt.client,
+            rt.has_action_runner,
+            browser_mode=(
+                "client" if rt.browser_caps.client_actions else "snapshot" if rt.browser_caps.snapshot else "server"
+            ),
+            current_url=task.browser.get("url"),
+        )
 
     @staticmethod
     def _task_event(task: AgentTask) -> AgentStreamEvent:

@@ -49,7 +49,7 @@ class ClientActionInstruction(BaseModel):
     action_id: str
     session_id: Optional[str] = None
     auth_domain: Literal["LIBRARY", "PORTAL", "LMS", "DORM", "STARINU", "NONE"]
-    protocol: Literal["HTTP_REST", "NEXACRO_SSV", "BROWSER_SNAPSHOT"] = "HTTP_REST"
+    protocol: Literal["HTTP_REST", "NEXACRO_SSV", "BROWSER_SNAPSHOT", "BROWSER_ACTION"] = "HTTP_REST"
     action_type: Literal["QUERY", "MUTATION", "DOWNLOAD", "BROWSE"] = "QUERY"
     requires_confirmation: bool = False
     confirmation_message: Optional[str] = None

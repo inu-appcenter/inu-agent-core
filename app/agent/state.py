@@ -60,6 +60,8 @@ class AgentTask(BaseModel):
     approved_signatures: List[str] = Field(default_factory=list)
     # 작업 중 한 번이라도 쓴 도메인 도구 → 다음 스텝에서도 계속 노출
     pinned_tools: List[str] = Field(default_factory=list)
+    # 에이전트 브라우저 상태 (현재 페이지, 요소 번호, 방문 기록). app/agent/browser 참고
+    browser: Dict[str, Any] = Field(default_factory=dict)
     step_count: int = 0
     turn_count: int = 0
     created_at: float = Field(default_factory=time.time)
@@ -82,6 +84,7 @@ class AgentTask(BaseModel):
                 if self.pending
                 else None
             ),
+            "browser_url": self.browser.get("url"),
             "step_count": self.step_count,
             "turn_count": self.turn_count,
             "updated_at": self.updated_at,
