@@ -182,6 +182,18 @@ def test_confirm_then_client_action_then_final_answer(monkeypatch):
     assert call_ids == result_ids
 
 
+def test_device_only_mutation_without_device_shows_no_card(monkeypatch):
+    llm = use_llm(monkeypatch, [
+        tool_step(("action_dorm_apply_sleepover", SLEEPOVER_ARGS)),
+        answer_step("확장 프로그램을 설치하고 포털 계정을 연동하면 신청할 수 있어요."),
+    ])
+    events = start("12일부터 13일까지 귀가 사유로 외박 신청해줘", ctx={"isApp": False})
+    assert not of_type(events, "CONFIRM_REQUIRED")
+    assert task_status(events) == "completed"
+    tool_msgs = [m for m in llm.calls[-1] if m.get("role") == "tool"]
+    assert json.loads(tool_msgs[-1]["content"])["error"] == "NO_DEVICE"
+
+
 def test_rejected_confirmation_does_not_dispatch(monkeypatch):
     llm = use_llm(monkeypatch, [
         tool_step(("action_dorm_apply_sleepover", SLEEPOVER_ARGS)),
@@ -260,6 +272,27 @@ def test_plan_is_completed_on_answer_but_not_after_a_declined_approval(monkeypat
     ])
     events = start("직무분석 경진대회 신청해줘")
     assert [p["status"] for p in of_type(events, "PLAN")[-1]["plan"]] == ["pending", "pending"]
+
+
+def test_leaked_template_token_is_hidden_and_the_step_is_retried(monkeypatch):
+    llm = use_llm(monkeypatch, [
+        answer_step("먼저 계획을 세워 진행하겠습니다.\n\n<|\"|>"),
+        answer_step("학점교류 공지를 확인했습니다."),
+    ])
+    events = start("을지대 학점교류 계절학기 아직 신청돼?")
+    text = "".join(e.get("content", "") for e in of_type(events, "TOKEN"))
+    assert "<|" not in text
+    assert "학점교류 공지를 확인했습니다." in text
+    assert "도구 호출 형식이 깨졌습니다" in llm.calls[-1][0]["content"]
+    assert task_status(events) == "completed"
+
+
+def test_token_sanitizer_handles_tokens_split_across_chunks():
+    s = runtime_module._TokenSanitizer()
+    out = s.feed("안녕<") + s.feed("|\"") + s.feed("|>하세요") + s.flush()
+    assert out == "안녕하세요"
+    s = runtime_module._TokenSanitizer()
+    assert s.feed("a <| b") + s.flush() == "a  b"
 
 
 def test_follow_up_message_keeps_server_side_history(monkeypatch):

@@ -164,6 +164,37 @@ def _find_in_state(state: Dict[str, Any], query: str) -> str:
     return sanitize_text("\n\n".join(parts))
 
 
+_TAG_RE = re.compile(r"<[^>]+>")
+MAX_JSON_TEXT = 12000
+
+
+def _json_snapshot(raw: bytes, url: str) -> Optional[Dict[str, Any]]:
+    """학교 사이트의 공개 JSON API(예: 도서관 pyxis-api) 응답을 읽을 수 있는 페이지 텍스트로 바꾼다."""
+    head = raw[:64].lstrip()
+    if not head[:1] in (b"{", b"["):
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+
+    def clean(v: Any) -> Any:
+        if isinstance(v, str):
+            if "<" in v and ">" in v:
+                v = _TAG_RE.sub(" ", v).replace("&nbsp;", " ")
+            return re.sub(r"\s+", " ", v).strip()
+        if isinstance(v, list):
+            return [clean(x) for x in v]
+        if isinstance(v, dict):
+            return {k: clean(x) for k, x in v.items() if x not in (None, "", [], {})}
+        return v
+
+    text = json.dumps(clean(data), ensure_ascii=False, indent=1)
+    if len(text) > MAX_JSON_TEXT:
+        text = text[:MAX_JSON_TEXT] + "\n…(이하 생략)"
+    return {"url": url, "title": "JSON 응답", "text": text, "elements": [], "forms": []}
+
+
 def _err(message: str, **extra: Any) -> str:
     return json.dumps({"error": message, **extra}, ensure_ascii=False)
 
@@ -354,8 +385,11 @@ class BrowserController:
 
     # ------------------------------------------------------- server backend
     async def _fetch(self, url: str, data: Optional[Dict[str, str]] = None) -> Tuple[Dict[str, Any], str]:
+        headers = dict(_HEADERS)
+        if re.search(r"/(?:[a-z]+-)?api/", urlparse(url).path):
+            headers["Accept"] = "application/json"  # 공개 API는 HTML을 달라고 하면 XML을 준다
         try:
-            async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, follow_redirects=True, headers=_HEADERS) as client:
+            async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, follow_redirects=True, headers=headers) as client:
                 resp = await (client.post(url, data=data) if data is not None else client.get(url))
         except Exception as e:
             logger.warning(f"[BROWSER] fetch failed {url}: {e}")
@@ -369,9 +403,12 @@ class BrowserController:
         if resp.status_code >= 400:
             return {}, f"페이지 응답 오류 (HTTP {resp.status_code})"
         ctype = resp.headers.get("content-type", "")
+        raw = resp.content[:MAX_FETCH_BYTES]
+        json_snap = _json_snapshot(raw, final_url)
+        if json_snap is not None:
+            return json_snap, ""
         if "html" not in ctype and "xml" not in ctype and "text" not in ctype:
             return {}, f"웹페이지가 아닌 파일입니다 ({ctype or '알 수 없음'}). 파일 링크 주소만 사용자에게 안내하세요."
-        raw = resp.content[:MAX_FETCH_BYTES]
         encoding = resp.encoding or "utf-8"
         head = raw[:2048].decode("ascii", errors="ignore").lower()
         m = re.search(r"charset=[\"']?([a-z0-9_\-]+)", head)
