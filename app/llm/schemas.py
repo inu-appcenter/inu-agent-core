@@ -54,6 +54,8 @@ class ClientActionInstruction(BaseModel):
     requires_confirmation: bool = False
     confirmation_message: Optional[str] = None
     browse_goal: Optional[str] = None
+    # 서버 측 request_confirmation 단계에서 사용자가 이미 승인한 변경 작업이면 True (클라이언트 재확인 생략용)
+    user_confirmed: bool = False
     request: ClientActionRequest
     extraction_rules: Optional[Dict[str, Any]] = None
     download_metadata: Optional[Dict[str, str]] = None
@@ -168,8 +170,39 @@ GenerativeCard = Union[MetricCard, StatusCard, ListCard, ActionCard, ComponentCa
 # 4. Agent Stream Event
 # -----------------------------------------------------------------------------
 
+class AskUserPayload(BaseModel):
+    """에이전트가 작업을 멈추고 사용자에게 되묻는 질문 (ask_user 도구)."""
+    question: str
+    options: List[str] = Field(default_factory=list)
+    allow_free_text: bool = True
+
+
+class ConfirmationDetail(BaseModel):
+    label: str
+    value: str
+
+
+class ConfirmationPayload(BaseModel):
+    """학교 시스템에 변경을 일으키는 작업 실행 전 사용자 승인 요청 (request_confirmation 도구)."""
+    confirmation_id: str
+    title: str
+    summary: str
+    details: List[ConfirmationDetail] = Field(default_factory=list)
+    confirm_label: str = "실행"
+    cancel_label: str = "취소"
+
+
+class PlanItemPayload(BaseModel):
+    content: str
+    status: Literal["pending", "in_progress", "completed"] = "pending"
+
+
 class AgentStreamEvent(BaseModel):
-    event_type: Literal["TOKEN", "ACTION_REQUIRED", "CARD", "ERROR", "DONE", "STATUS", "THINKING", "DEBUG"]
+    event_type: Literal[
+        "TOKEN", "ACTION_REQUIRED", "CARD", "ERROR", "DONE", "STATUS", "THINKING", "DEBUG",
+        # Agent Task Runtime events
+        "TASK", "ASK_USER", "CONFIRM_REQUIRED", "PLAN",
+    ]
     content: Optional[str] = None
     action: Optional[ClientActionInstruction] = None
     card: Optional[GenerativeCard] = None
@@ -182,3 +215,9 @@ class AgentStreamEvent(BaseModel):
     thinking: Optional[str] = None
     # Developer diagnostic / debug trace
     debug: Optional[Dict[str, Any]] = None
+    # Agent Task Runtime (멀티턴 작업 상태)
+    task_id: Optional[str] = None
+    task_status: Optional[str] = None
+    ask: Optional[AskUserPayload] = None
+    confirmation: Optional[ConfirmationPayload] = None
+    plan: Optional[List[PlanItemPayload]] = None
