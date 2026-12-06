@@ -231,6 +231,29 @@ def test_update_plan_emits_plan_and_continues(monkeypatch):
     assert task_status(events) == "completed"
 
 
+def test_plan_is_completed_on_answer_but_not_after_a_declined_approval(monkeypatch):
+    plan_items = {"items": [
+        {"content": "신청 버튼 누르기", "status": "in_progress"},
+        {"content": "완료 확인", "status": "pending"},
+    ]}
+    use_llm(monkeypatch, [
+        tool_step(("update_plan", plan_items)),
+        answer_step("정리했습니다."),
+    ])
+    events = start("정리해줘")
+    assert [p["status"] for p in of_type(events, "PLAN")[-1]["plan"]] == ["completed", "completed"]
+
+    use_llm(monkeypatch, [
+        tool_step(("update_plan", plan_items)),
+        tool_step(("action_dorm_apply_sleepover", SLEEPOVER_ARGS)),
+        answer_step("신청하지 않았습니다."),
+    ])
+    task_id = of_type(start("외박 신청해줘 12~13일 귀가"), "TASK")[0]["task_id"]
+    events = resume(task_id, "confirmation", approved=False)
+    # 거절했으니 '완료'로 바꾸지 않고, 진행 중 표시만 내린다
+    assert [p["status"] for p in of_type(events, "PLAN")[-1]["plan"]] == ["pending", "pending"]
+
+
 def test_follow_up_message_keeps_server_side_history(monkeypatch):
     llm = use_llm(monkeypatch, [answer_step("첫 답변"), answer_step("두 번째 답변")])
     task_id = of_type(start("인천대 도서관 몇 시까지 해?"), "TASK")[0]["task_id"]

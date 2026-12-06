@@ -268,7 +268,8 @@ def test_runtime_browser_click_requires_approval_then_runs_on_device(monkeypatch
 
 
 def test_runtime_upfront_approval_covers_the_next_submit_button_once(monkeypatch):
-    """모델이 목록 화면에서 '신청'을 먼저 승인받으면, 상세 화면의 신청 버튼은 다시 묻지 않는다(1번만)"""
+    """모델이 목록 화면에서 '신청'을 먼저 승인받으면, 상세 화면의 신청 버튼은 다시 묻지 않는다.
+    삭제처럼 되돌리기 어려운 버튼은 승인 범위를 이어 쓰지 않는다."""
     use_llm(monkeypatch, [
         tool_step(("browser_open", {"url": "https://starinu.inu.ac.kr/list.do"})),
         tool_step(("request_confirmation", {
@@ -303,6 +304,41 @@ def test_runtime_upfront_approval_covers_the_next_submit_button_once(monkeypatch
                     data={**detail, "text": "신청되었습니다"})
     assert of_type(events, "CONFIRM_REQUIRED")  # 두 번째 변경 작업은 다시 묻는다
     assert not of_type(events, "ACTION_REQUIRED")
+
+
+def test_runtime_approved_apply_continues_through_the_consent_form(monkeypatch):
+    """STARinU처럼 '신청' → 약관 동의 화면 → '신청'(최종)으로 이어지면 처음 승인 한 번으로 끝까지 간다."""
+    use_llm(monkeypatch, [
+        tool_step(("browser_open", {"url": "https://starinu.inu.ac.kr/detail.do"})),
+        tool_step(("browser_click", {"ref": "e1"})),  # 상세 화면 '신청' → 승인 카드
+        tool_step(("browser_click", {"ref": "e1"})),  # 동의 체크박스 → 변경 작업 아님
+        tool_step(("browser_click", {"ref": "e2"})),  # 최종 '신청' → 같은 승인으로 진행
+        answer_step("신청했습니다."),
+    ])
+    events = start("직무분석 경진대회 신청해줘", ctx=DEVICE_CTX)
+    action = of_type(events, "ACTION_REQUIRED")[0]["action"]
+    task_id = action["session_id"]
+    detail = {"url": "https://starinu.inu.ac.kr/detail.do", "title": "상세", "text": "정원 60명",
+              "elements": [{"ref": "e1", "kind": "link", "name": "신청", "js": True}]}
+    events = resume(task_id, "client_action", ctx=DEVICE_CTX, action_id=action["action_id"], success=True, data=detail)
+    assert of_type(events, "CONFIRM_REQUIRED")
+
+    events = resume(task_id, "confirmation", ctx=DEVICE_CTX, approved=True)
+    first = of_type(events, "ACTION_REQUIRED")[0]["action"]
+    assert first["request"]["body"]["approved"] is True
+
+    form = {"url": "https://starinu.inu.ac.kr/aplForm.do", "title": "신청서", "text": "개인정보 이용약관",
+            "elements": [{"ref": "e1", "kind": "checkbox", "name": "개인정보 이용약관 동의서에 동의합니다.", "checked": False},
+                         {"ref": "e2", "kind": "link", "name": "신청", "js": True}]}
+    events = resume(task_id, "client_action", ctx=DEVICE_CTX, action_id=first["action_id"], success=True, data=form)
+    check = of_type(events, "ACTION_REQUIRED")[0]["action"]
+    assert check["request"]["body"]["ref"] == "e1" and not of_type(events, "CONFIRM_REQUIRED")
+
+    events = resume(task_id, "client_action", ctx=DEVICE_CTX, action_id=check["action_id"], success=True,
+                    data={**form, "elements": [{**form["elements"][0], "checked": True}, form["elements"][1]]})
+    final = of_type(events, "ACTION_REQUIRED")[0]["action"]
+    assert not of_type(events, "CONFIRM_REQUIRED")
+    assert final["request"]["body"]["ref"] == "e2" and final["request"]["body"]["approved"] is True
 
 
 def test_runtime_exposes_browser_tools_and_hides_legacy_fetch(monkeypatch):
