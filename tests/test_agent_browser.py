@@ -341,6 +341,35 @@ def test_runtime_approved_apply_continues_through_the_consent_form(monkeypatch):
     assert final["request"]["body"]["ref"] == "e2" and final["request"]["body"]["approved"] is True
 
 
+def test_runtime_skips_a_second_model_card_inside_an_approved_application(monkeypatch):
+    """승인 후 모델이 최종 버튼에 대해 request_confirmation을 또 불러도 카드를 다시 띄우지 않는다."""
+    use_llm(monkeypatch, [
+        tool_step(("browser_open", {"url": "https://starinu.inu.ac.kr/detail.do"})),
+        tool_step(("browser_click", {"ref": "e1"})),
+        tool_step(("request_confirmation", {
+            "title": "최종 확인", "summary": "최종 신청합니다.",
+            "tool_name": "browser_click", "tool_arguments": {"ref": "e2"},
+        })),
+        answer_step("신청했습니다."),
+    ])
+    events = start("직무분석 경진대회 신청해줘", ctx=DEVICE_CTX)
+    action = of_type(events, "ACTION_REQUIRED")[0]["action"]
+    task_id = action["session_id"]
+    detail = {"url": "https://starinu.inu.ac.kr/detail.do", "title": "상세", "text": "정원 60명",
+              "elements": [{"ref": "e1", "kind": "link", "name": "신청", "js": True}]}
+    events = resume(task_id, "client_action", ctx=DEVICE_CTX, action_id=action["action_id"], success=True, data=detail)
+    events = resume(task_id, "confirmation", ctx=DEVICE_CTX, approved=True)
+    first = of_type(events, "ACTION_REQUIRED")[0]["action"]
+
+    form = {"url": "https://starinu.inu.ac.kr/aplForm.do", "title": "신청서", "text": "개인정보 이용약관",
+            "elements": [{"ref": "e1", "kind": "checkbox", "name": "동의합니다", "checked": True},
+                         {"ref": "e2", "kind": "link", "name": "신청", "js": True}]}
+    events = resume(task_id, "client_action", ctx=DEVICE_CTX, action_id=first["action_id"], success=True, data=form)
+    assert not of_type(events, "CONFIRM_REQUIRED")
+    final = of_type(events, "ACTION_REQUIRED")[0]["action"]
+    assert final["request"]["body"]["ref"] == "e2" and final["request"]["body"]["approved"] is True
+
+
 def test_runtime_exposes_browser_tools_and_hides_legacy_fetch(monkeypatch):
     llm = use_llm(monkeypatch, [answer_step("안녕하세요")])
     seen: List[List[str]] = []

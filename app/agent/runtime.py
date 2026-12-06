@@ -155,6 +155,25 @@ def _grant_intent_credit(task: AgentTask) -> None:
     }
 
 
+# "진행할까요?", "신청하시겠어요?", "'진행해줘'라고 말씀해 주세요"처럼 사용자의 진행 결정을 기다리는 답
+_GO_AHEAD_RE = re.compile(
+    r"(진행|신청|제출|실행|예약|등록)(을|를)?\s*(할까요|하시겠어요|하시겠습니까|해 ?드릴까요)\s*\?"
+    r"|['\"“‘][^'\"”’]{1,15}['\"”’]\s*(이)?라고\s*(말씀|입력)"
+)
+
+
+def _awaits_go_ahead(content: str) -> bool:
+    return bool(_GO_AHEAD_RE.search(content or ""))
+
+
+def _has_intent_credit(task: AgentTask) -> bool:
+    credit = task.browser.get("intent_credit")
+    if not isinstance(credit, dict) or credit.get("left", 0) <= 0:
+        return False
+    host = urlparse(str(task.browser.get("url") or "")).hostname or ""
+    return credit.get("user_turn") == _user_turn(task) and bool(host) and host == credit.get("host")
+
+
 def _consume_intent_credit(task: AgentTask, confirmation: Optional[Dict[str, Any]] = None) -> bool:
     """사용자가 방금 승인한 작업의 범위 안에서 이어지는 변경 작업을 허용한다.
     같은 사이트, 같은 사용자 턴 안에서만, 정해진 횟수까지 유효하다."""
@@ -418,10 +437,11 @@ class AgentRuntime:
                     if not streamed_content:
                         yield AgentStreamEvent(event_type="TOKEN", content=content)
                     task.messages.append({"role": "assistant", "content": content})
-                    # 모델이 도구 없이 최종 답을 냈다 = 계획한 일을 마쳤다 → 남은 계획 단계를 완료로 표시.
-                    # 이번 턴에 사용자가 승인을 거절했다면 일을 하지 않은 것이므로 진행 중 표시만 내린다.
+                    # 모델이 도구 없이 최종 답을 냈다 = 보통은 계획한 일을 마쳤다(모델이 완료 표시를 잊는 경우가 많음).
+                    # 다만 이번 턴에 승인을 거절했거나, 답이 "진행할까요?"처럼 사용자 결정을 기다리면
+                    # 일이 끝난 게 아니므로 진행 중 표시만 내린다.
                     if task.plan and any(p.status != "completed" for p in task.plan):
-                        declined = task.declined_turn == _user_turn(task)
+                        declined = task.declined_turn == _user_turn(task) or _awaits_go_ahead(content)
                         for p in task.plan:
                             if not declined:
                                 p.status = "completed"
@@ -513,6 +533,12 @@ class AgentRuntime:
                     {"error": f"승인 후 실행할 도구 '{bound_name}'를 찾을 수 없습니다. 올바른 도구 이름으로 다시 요청하세요."},
                     ensure_ascii=False,
                 )
+                return
+            if bound_name in BROWSER_TOOL_NAMES and _has_intent_credit(task):
+                # 사용자가 이번 요청에서 이미 이 사이트의 신청을 승인했다 → 같은 카드를 다시 띄우지 않고 진행.
+                # 삭제·취소 같은 버튼은 _execute_browser가 승인 범위를 쓰지 않으므로 그때 따로 묻는다.
+                async for ev in self._execute_browser(task, rt, bound_name, dict(bound_args), tc["id"], outcome):
+                    yield ev
                 return
             self._request_confirmation(
                 task, outcome, tc["id"], name, bound_name, bound_args,
