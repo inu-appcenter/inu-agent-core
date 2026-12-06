@@ -47,8 +47,9 @@ MAIN_BOARDS: Dict[str, Tuple[str, str, int]] = {
     "등록금": ("www.inu.ac.kr", "inu", 250),
     "교육시험": ("www.inu.ac.kr", "inu", 252),
     "봉사": ("www.inu.ac.kr", "inu", 253),
-    "생활원": ("www.inu.ac.kr", "dorm", 2003),
 }
+# 생활원은 게시판이 둘이다: 입퇴사 공지(2003)와 생활지도·시설·행사 등 일반 공지(1521, 통금·벌점·택배실 등)
+DORM_BOARDS = [("생활원-입퇴사", "www.inu.ac.kr", "dorm", 2003), ("생활원-일반", "www.inu.ac.kr", "dorm", 1521)]
 _BOARD_ALIASES = {"장학": "장학금", "근로": "장학금", "일반/행사/모집": "일반", "행사": "일반", "모집": "일반",
                   "기숙사": "생활원", "dorm": "생활원", "공지": "전체", "공지사항": "전체"}
 
@@ -161,6 +162,8 @@ class NoticeSearcher:
         """게시판 이름이나 주소를 [(표시 이름, host, site, 번호)]로 바꾼다. 사이트 첫 화면이면 게시판 여러 개."""
         spec = spec.strip()
         name = _BOARD_ALIASES.get(spec, spec)
+        if name == "생활원":
+            return list(DORM_BOARDS), ""
         if name in MAIN_BOARDS:
             host, site, no = MAIN_BOARDS[name]
             return [(f"학교 공지-{name}", host, site, no)], ""
