@@ -253,6 +253,14 @@ def test_plan_is_completed_on_answer_but_not_after_a_declined_approval(monkeypat
     # 거절했으니 '완료'로 바꾸지 않고, 진행 중 표시만 내린다
     assert [p["status"] for p in of_type(events, "PLAN")[-1]["plan"]] == ["pending", "pending"]
 
+    # 답이 사용자 결정을 기다리면("진행할까요?") 완료로 바꾸지 않는다
+    use_llm(monkeypatch, [
+        tool_step(("update_plan", plan_items)),
+        answer_step("이 프로그램은 이메일 접수도 필요합니다. 먼저 STARinU 신청을 진행할까요?"),
+    ])
+    events = start("직무분석 경진대회 신청해줘")
+    assert [p["status"] for p in of_type(events, "PLAN")[-1]["plan"]] == ["pending", "pending"]
+
 
 def test_follow_up_message_keeps_server_side_history(monkeypatch):
     llm = use_llm(monkeypatch, [answer_step("첫 답변"), answer_step("두 번째 답변")])
