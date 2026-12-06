@@ -496,12 +496,16 @@ class NoticeSearcher:
                 "body가 없는 글은 excerpt가 본문 앞부분뿐이니, 답에 쓸 글은 browser_open으로 url을 열어 본문을 확인한다."
             ),
         }
-        if pages:
-            result["pages"] = list(pages)
-            result["note"] += (" pages는 이 주제의 고정 안내 페이지(시간표·시설·학사일정) 내용이다. "
-                               "공지보다 이 내용을 먼저 보고, 답에 쓰면 그 url을 출처로 준다.")
-        if added_sites:
-            result["dept_sites"] = added_sites
+        if pages or added_sites:
+            # 도구 결과는 앞에서부터 잘리므로(runtime NOTICE_RESULT_CHARS) 고정 페이지를 글 목록보다 앞에 둔다
+            head: Dict[str, Any] = {"today": result.pop("today")}
+            if pages:
+                head["pages"] = list(pages)
+                head["pages_note"] = ("pages는 이 주제의 고정 안내 페이지(시간표·시설·학사일정) 내용이다. "
+                                      "공지보다 이 내용을 먼저 보고, 답에 쓰면 그 url을 출처로 준다.")
+            if added_sites:
+                head["dept_sites"] = added_sites
+            result = {**head, **result}
         if len(open_items) > limit:
             result["more"] = f"조건에 맞는 글이 {len(open_items) - limit}개 더 있다. 키워드를 좁히거나 max_results를 늘린다."
         if closed_items:

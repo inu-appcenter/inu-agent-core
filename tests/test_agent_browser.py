@@ -626,3 +626,18 @@ def test_search_brings_the_shuttle_timetable_page(monkeypatch):
     assert out["pages"] == [{"title": "셔틀·통학버스 운행 시간표", "url": "https://www.inu.ac.kr/inu/1476/subview.do",
                              "text": "구분 | 등교 | 인천대입구역-정문 | 08:30~10:20"}]
     assert "hint" not in out  # 공지가 없어도 페이지가 있으면 '없다' 안내를 하지 않는다
+
+
+def test_static_pages_come_before_posts_so_truncation_keeps_them(monkeypatch):
+    import asyncio
+    from datetime import date
+    from app.agent import notice_search as ns
+    monkeypatch.setattr(ns, "today_kst", lambda: date(2026, 12, 7))
+    cal = ns.CALENDAR_URL
+    client = _FakeClient({
+        "https://www.inu.ac.kr/bbs/inu/246/rssList.do?row=200": RSS.replace("교내봉사장학생", "휴학 신청"),
+        f"{cal}#2027.02": CALENDAR_FEB,
+    })
+    raw = asyncio.run(ns.NoticeSearcher(client).search({"keywords": ["휴학"], "boards": ["학사"], "read_top": 0}))
+    assert list(json.loads(raw))[:2] == ["today", "pages"]
+    assert raw.index("휴·복학신청") < raw.index('"results"')
