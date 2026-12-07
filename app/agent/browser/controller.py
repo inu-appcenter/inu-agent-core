@@ -5,7 +5,7 @@
 
 백엔드 선택
   - server  : 공개 페이지를 서버가 httpx로 가져온다. 링크 이동, GET 폼 입력/검색까지 가능.
-  - client  : 사용자 단말기(확장 프로그램 v2.2+)의 숨은 창에서 사용자 로그인 세션으로 실제 DOM을 조작한다.
+  - client  : 사용자 단말기(확장 프로그램 v2.2+ 또는 INTIP 앱)의 숨은 창에서 사용자 로그인 세션으로 실제 DOM을 조작한다.
               (클릭, 입력, 선택, 뒤로가기, 자바스크립트로 동작하는 버튼까지)
   - snapshot: 구버전 확장/앱. 페이지 열기와 링크 따라가기만 된다.
 로그인이 필요한 사이트이거나 서버가 로그인 화면을 만나면 단말기 백엔드로 넘긴다.
@@ -552,11 +552,11 @@ class BrowserController:
         if not success:
             if code in ("AUTH_REQUIRED", "NO_CREDENTIALS", "LOGIN_FAILED"):
                 return _err(
-                    "사용자의 포털 계정 연동이 필요하거나 로그인이 실패했습니다. 확장 프로그램에서 포털 계정을 연동한 뒤 다시 요청하도록 짧게 안내하세요.",
+                    "사용자의 포털 계정 연동이 필요하거나 로그인이 실패했습니다. 사용하는 확장 프로그램이나 INTIP 앱에서 포털 계정을 연동한 뒤 다시 요청하도록 짧게 안내하세요.",
                     error_code=code,
                 )
             if code == "UNSUPPORTED_ACTION":
-                return _err("사용자 단말기가 이 브라우저 조작을 지원하지 않습니다(구버전). 확장 프로그램 업데이트를 안내하세요.")
+                return _err("사용자 단말기가 이 브라우저 조작을 지원하지 않습니다(구버전). 확장 프로그램이나 INTIP 앱을 최신 버전으로 업데이트하도록 안내하세요.")
             if code == "STALE_REF" and isinstance(data, dict) and data.get("url"):
                 self._set_client_page(data, op)
                 return format_snapshot(self.state, note="페이지가 바뀌어 요소 번호가 달라졌습니다. 아래 새 번호로 다시 시도하세요.")
@@ -575,7 +575,7 @@ class BrowserController:
         if data.get("authRequired") or data.get("loginWall"):
             self._set_client_page(data, op)
             return _err(
-                "로그인 화면에서 더 진행하지 못했습니다. 사용자에게 확장 프로그램에서 포털 계정 연동을 확인하도록 안내하세요.",
+                "로그인 화면에서 더 진행하지 못했습니다. 사용자에게 확장 프로그램이나 INTIP 앱의 포털 계정 연동을 확인하도록 안내하세요.",
                 auth_required=True, url=data.get("url"),
             )
         self._set_client_page(data, op)
