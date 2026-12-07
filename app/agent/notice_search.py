@@ -60,7 +60,17 @@ DORM_BOARDS = [("생활원-입퇴사", "www.inu.ac.kr", "dorm", 2003), ("생활�
 _BOARD_ALIASES = {"장학": "장학금", "근로": "장학금", "일반/행사/모집": "일반", "행사": "일반", "모집": "일반",
                   "기숙사": "생활원", "dorm": "생활원", "학산도서관": "도서관", "library": "도서관", "공지": "전체", "공지사항": "전체"}
 
-_BBS_PATH_RE = re.compile(r"/bbs/([A-Za-z0-9_]+)/(\d+)/")
+_TOPIC_BOARDS = [
+    ("계절학기", ["학사", "학점교류"]),
+    ("학점교류", ["학점교류"]),
+    ("장학", ["장학금"]),
+    ("근로", ["장학금"]),
+    ("기숙사", ["생활원"]),
+    ("생활원", ["생활원"]),
+    ("도서관", ["도서관"]),
+]
+
+_BBS_PATH_RE =re.compile(r"/bbs/([A-Za-z0-9_]+)/(\d+)/")
 _ITEM_RE = re.compile(r"<item>(.*?)</item>", re.S)
 _TAG_RE = re.compile(r"<[^>]+>")
 
@@ -335,6 +345,10 @@ class NoticeSearcher:
         for it in items:
             it["board"] = label
             it["host"] = host.lower()
+            # 학과 사이트 RSS도 글 주소를 www.inu.ac.kr로 준다. 같은 글이 학과 사이트에서도 열리니 학과 주소로 바꾼다
+            parsed = urlparse(it["url"])
+            if parsed.hostname and parsed.hostname != host and parsed.path.startswith(f"/bbs/{site}/"):
+                it["url"] = parsed._replace(netloc=host).geturl()
         return label, items, err
 
     async def _library(self, label: str) -> Tuple[str, List[Dict[str, Any]], str]:
@@ -397,7 +411,16 @@ class NoticeSearcher:
         if isinstance(boards, str):
             boards = [b for b in re.split(r"[,\n]", boards) if b.strip()]
         boards = list(dict.fromkeys(str(b) for b in boards))[:MAX_BOARDS]
-        read = max(0, min(int(args.get("read_top") if args.get("read_top") is not None else 3), MAX_READ))
+        # 주제에 맞는 게시판을 모델이 빠뜨려도 함께 훑는다(예: 계절학기 → 타대학 학점교류 모집이 학점교류 게시판에만 있음)
+        raw_words = " ".join(w for q in queries for g in q for w in g)
+        chosen = {_BOARD_ALIASES.get(b, b) for b in boards}
+        for key, extra in _TOPIC_BOARDS:
+            if key in raw_words:
+                for b in extra:
+                    if b not in chosen and len(boards) < MAX_BOARDS:
+                        boards.append(b)
+                        chosen.add(b)
+        read =max(0, min(int(args.get("read_top") if args.get("read_top") is not None else 3), MAX_READ))
         include_closed = bool(args.get("include_closed"))
 
         # 검색어에 학과 이름이 있으면 그 학과 사이트 게시판도 함께 훑는다(학과 공지는 학교 공지에 안 올라온다)

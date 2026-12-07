@@ -641,3 +641,15 @@ def test_static_pages_come_before_posts_so_truncation_keeps_them(monkeypatch):
     raw = asyncio.run(ns.NoticeSearcher(client).search({"keywords": ["휴학"], "boards": ["학사"], "read_top": 0}))
     assert list(json.loads(raw))[:2] == ["today", "pages"]
     assert raw.index("휴·복학신청") < raw.index('"results"')
+
+
+def test_topic_adds_the_boards_the_model_left_out(monkeypatch):
+    import asyncio
+    from datetime import date
+    from app.agent import notice_search as ns
+    monkeypatch.setattr(ns, "today_kst", lambda: date(2026, 12, 7))
+    exchange = RSS.replace("교내봉사장학생 추가 모집", "동계 계절학기 을지대학교 학점교류 학생 모집")
+    client = _FakeClient({"https://www.inu.ac.kr/bbs/inu/247/rssList.do?row=200": exchange})
+    out = json.loads(asyncio.run(ns.NoticeSearcher(client).search({"keywords": ["계절학기"], "read_top": 0})))
+    assert [b["board"] for b in out["boards"]] == ["학교 공지-전체", "학교 공지-학사", "학교 공지-학점교류"]
+    assert any("을지대학교 학점교류" in r["title"] for r in out["results"])

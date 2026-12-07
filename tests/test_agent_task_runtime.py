@@ -459,3 +459,13 @@ async def test_select_tools_uses_recent_assistant_history_for_short_followup(mon
     assert "action_portal_get_grade_report" in names
 
 
+
+
+def test_made_up_confirmation_tool_name_maps_to_the_real_mutation_tool():
+    from app.agent.runtime import _closest_mutation_tool
+    from app.tools.registry import tool_registry
+    tool_registry.register_client_action_rules()
+    tool = _closest_mutation_tool("dorm_sleepover_apply", "생활관 외박 신청")
+    assert tool is not None and "외박" in tool.rule.title
+    # 일반적인 말만 있으면 짐작하지 않는다
+    assert _closest_mutation_tool("apply", "신청 진행") is None

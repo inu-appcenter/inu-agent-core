@@ -273,12 +273,35 @@ def _did_work_this_turn(task: AgentTask) -> bool:
 _NO_DEVICE_RESULT = json.dumps({
     "error": "NO_DEVICE",
     "note": "이 작업은 사용자 단말기(인천대 에이전트 확장 프로그램 또는 앱)에서만 실행됩니다. 지금은 연결된 단말기가 없어 실행할 수 없습니다. "
-            "승인을 요청하지 말고, 확장 프로그램 설치·포털 계정 연동 방법과 사용자가 직접 신청할 수 있는 경로를 안내하세요.",
+            "승인을 요청하지 말고, 확장 프로그램 설치·포털 계정 연동 방법과, 도구 결과·사이트 가이드에서 확인한 직접 신청 경로만 안내하세요(메뉴 경로를 지어내지 마세요).",
 }, ensure_ascii=False)
 
 
 def _needs_missing_device(rt: "RunContext", tool: Any) -> bool:
     return isinstance(tool, ClientActionTool) and not rt.has_action_runner
+
+
+_GENERIC_WORDS = {"신청", "취소", "조회", "작업", "요청", "진행", "처리", "변경"}
+
+
+def _closest_mutation_tool(name: str, title: str) -> Optional[ClientActionTool]:
+    """'생활관 외박 신청' 같은 카드 제목·지어낸 도구 이름에 맞는 실제 변경(MUTATION) 도구 하나. 애매하면 None."""
+    words = set(re.findall(r"[가-힣]{2,}", f"{title} {name}"))
+    key_words = words - _GENERIC_WORDS
+    if not key_words:
+        return None
+    scored = []
+    for t in tool_registry.list_tools():
+        if not isinstance(t, ClientActionTool) or not str(getattr(t.rule, "action_type", "")).endswith("MUTATION"):
+            continue
+        text = f"{t.rule.title} {t.rule.description}"
+        hits = [w for w in key_words if w in text]
+        if hits:
+            scored.append((len(hits) + sum(w in text for w in words & _GENERIC_WORDS), t))
+    scored.sort(key=lambda x: -x[0])
+    if not scored or (len(scored) > 1 and scored[0][0] == scored[1][0]):
+        return None
+    return scored[0][1]
 
 
 def _has_intent_credit(task: AgentTask) -> bool:
@@ -683,11 +706,18 @@ class AgentRuntime:
                 bound_name and bound_name not in CONTROL_TOOL_NAMES and tool_registry.get_tool(bound_name) is not None
             )
             if not known:
-                outcome.content = json.dumps(
-                    {"error": f"승인 후 실행할 도구 '{bound_name}'를 찾을 수 없습니다. 올바른 도구 이름으로 다시 요청하세요."},
-                    ensure_ascii=False,
-                )
-                return
+                # 모델이 도구 이름을 지어내는 일이 있다(검색으로 고른 도구 목록에 그 작업 도구가 없을 때).
+                # 카드 제목·이름으로 실제 변경 도구를 찾아 이어 쓰고, 없으면 내부 사정을 말하지 말라고 알린다.
+                match = _closest_mutation_tool(bound_name, str(args.get("title") or ""))
+                if match is None:
+                    outcome.content = json.dumps({
+                        "error": f"'{bound_name}' 작업 도구가 없습니다.",
+                        "note": "이 작업은 대신 처리할 수 없습니다. 사용자에게 도구 이름이나 '도구를 찾지 못했다' 같은 내부 사정은 말하지 말고, "
+                                "지금은 대신 처리할 수 없다고 한 뒤 확인된 공식 경로나 문의처만 안내하세요.",
+                    }, ensure_ascii=False)
+                    return
+                logger.info(f"[AGENT] request_confirmation tool '{bound_name}' → '{match.name}'")
+                bound_name = match.name
             if bound_name not in BROWSER_TOOL_NAMES and _needs_missing_device(rt, tool_registry.get_tool(bound_name)):
                 outcome.content = _NO_DEVICE_RESULT
                 return
@@ -1072,7 +1102,7 @@ class AgentRuntime:
             code = str(error_code or "").upper()
             result: Dict[str, Any] = {"success": False, "error_code": code or None, "error_message": error_message}
             if code in ("AUTH_REQUIRED", "NO_CREDENTIALS"):
-                result["hint"] = "사용자 포털 계정 연동이 필요합니다. 연동 후 다시 요청하도록 짧게 안내하세요."
+                result["hint"] = "사용자 포털 계정 연동이 필요합니다. 연동 후 다시 요청하도록 짧게 안내하세요. 포털 메뉴 경로는 확인한 것이 아니면 쓰지 마세요."
                 card = CardSynthesizer.synthesize_for_domain(domain="PORTAL", data="AUTH_REQUIRED", query=query, is_app=rt.is_app)
                 if card:
                     events.append(AgentStreamEvent(event_type="CARD", card=card))
