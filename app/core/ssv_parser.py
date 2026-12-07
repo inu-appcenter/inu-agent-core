@@ -505,6 +505,138 @@ def parse_grade_report(data: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+def parse_scholarship_records(data: Any) -> Optional[Dict[str, Any]]:
+    """Parse Nexacro SSV scholarship payload into structured JSON."""
+    if isinstance(data, str):
+        stripped = data.strip()
+        if stripped.startswith("{"):
+            try:
+                data = json.loads(stripped)
+            except Exception:
+                pass
+    ssv = ""
+    if isinstance(data, dict):
+        ssv = (
+            data.get("scholarshipSsv")
+            or data.get("ssv")
+            or data.get("rawSsv")
+            or ""
+        )
+    elif isinstance(data, str):
+        ssv = data
+
+    if not isinstance(ssv, str) or "ErrorCode:int=0" not in ssv:
+        return None
+
+    rows: List[Dict[str, str]] = []
+    for rec in ssv.split(RECORD_SEPARATOR):
+        if rec.startswith("Dataset:"):
+            ds_name = rec[len("Dataset:"):].strip()
+            if ds_name:
+                rows = parse_ssv_rows(ssv, ds_name)
+                if rows:
+                    break
+
+    scholarships: List[Dict[str, str]] = []
+    for r in rows:
+        clean_row = {
+            k: v.strip()
+            for k, v in r.items()
+            if k not in ("_RowType_", "stuno", "korNm", "rrn", "tel", "hpNo", "email", "addr")
+            and v and v.strip()
+        }
+        if clean_row:
+            scholarships.append(clean_row)
+
+    return {
+        "reportType": "SCHOLARSHIP",
+        "scholarships": scholarships,
+        "count": len(scholarships),
+        "message": (
+            f"장학금 수혜 내역 {len(scholarships)}건이 조회되었습니다."
+            if scholarships
+            else "조회된 장학금 수혜 내역이 없습니다."
+        ),
+    }
+
+
+def parse_tuition_records(data: Any) -> Optional[Dict[str, Any]]:
+    """Parse Nexacro SSV tuition payload into structured JSON."""
+    if isinstance(data, str):
+        stripped = data.strip()
+        if stripped.startswith("{"):
+            try:
+                data = json.loads(stripped)
+            except Exception:
+                pass
+    ssv = ""
+    if isinstance(data, dict):
+        ssv = (
+            data.get("tuitionSsv")
+            or data.get("ssv")
+            or data.get("rawSsv")
+            or ""
+        )
+    elif isinstance(data, str):
+        ssv = data
+
+    if not isinstance(ssv, str) or "ErrorCode:int=0" not in ssv:
+        return None
+
+    rows: List[Dict[str, str]] = []
+    for rec in ssv.split(RECORD_SEPARATOR):
+        if rec.startswith("Dataset:"):
+            ds_name = rec[len("Dataset:"):].strip()
+            if ds_name:
+                rows = parse_ssv_rows(ssv, ds_name)
+                if rows:
+                    break
+
+    tuitions: List[Dict[str, str]] = []
+    sem_labels = {"10": "1학기", "20": "2학기", "30": "여름계절", "40": "겨울계절"}
+    for r in rows:
+        yy = (r.get("yy") or "").strip()
+        tm = (r.get("tmGbn") or "").strip()
+        raw_dt = (r.get("flRecivDt") or "").strip()
+        paid_date = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]}" if len(raw_dt) >= 8 and raw_dt[:8].isdigit() else raw_dt
+        item: Dict[str, str] = {}
+        if yy:
+            item["year"] = yy
+            item["semesterName"] = f"{yy}년 {sem_labels.get(tm, tm)}".strip()
+        if r.get("receiveNm"):
+            item["status"] = r["receiveNm"].strip()
+        if paid_date:
+            item["paidDate"] = paid_date
+        if r.get("tuitAmtTot") or r.get("tuitAmt"):
+            item["tuitionAmount"] = (r.get("tuitAmtTot") or r.get("tuitAmt") or "").strip()
+        if r.get("payLessonTotAmt"):
+            item["paidAmount"] = r["payLessonTotAmt"].strip()
+        if r.get("sch1TotAmt") and r["sch1TotAmt"].strip() != "0":
+            item["scholarshipReduction"] = r["sch1TotAmt"].strip()
+        if r.get("sch2TotAmt") and r["sch2TotAmt"].strip() != "0":
+            item["otherReduction"] = r["sch2TotAmt"].strip()
+        if not item:
+            item = {
+                k: v.strip()
+                for k, v in r.items()
+                if k not in ("_RowType_", "stuno", "korNm", "rrn", "tel", "hpNo", "email", "addr")
+                and v and v.strip()
+            }
+        if item:
+            tuitions.append(item)
+
+    return {
+        "reportType": "TUITION",
+        "tuitions": tuitions,
+        "count": len(tuitions),
+        "message": (
+            f"등록금 고지 및 납부 내역 {len(tuitions)}건이 조회되었습니다."
+            if tuitions
+            else "조회된 등록금 내역이 없습니다."
+        ),
+    }
+
+
 def _has_ssv_payload(data: Any) -> bool:
     if isinstance(data, str):
         stripped = data.strip()
@@ -527,6 +659,7 @@ def _has_ssv_payload(data: Any) -> bool:
                 "courseGradesSsv",
                 "creditSummarySsv",
                 "scholarshipSsv",
+                "tuitionSsv",
                 "graduationSsv",
             )
         )
@@ -544,6 +677,25 @@ def normalize_action_callback_data(domain: str, data: Any) -> Tuple[Any, Optiona
         return data, None
 
     if domain == "PORTAL":
+        action_id = ""
+        if isinstance(data, dict):
+            action_id = str(data.get("actionId") or "").upper()
+        if "SCHOLARSHIP" in action_id or (isinstance(data, dict) and "scholarshipSsv" in data and "DS_SREG101" not in str(data.get("ssv") or "")):
+            parsed_sch = parse_scholarship_records(data)
+            if parsed_sch is None:
+                return (
+                    None,
+                    "포털 ERP 세션이 만료되었거나 장학금 데이터를 불러오지 못했습니다. 포털 연동을 다시 확인해 주세요.",
+                )
+            return parsed_sch, None
+        if "TUITION" in action_id or (isinstance(data, dict) and "tuitionSsv" in data):
+            parsed_tui = parse_tuition_records(data)
+            if parsed_tui is None:
+                return (
+                    None,
+                    "포털 ERP 세션이 만료되었거나 등록금 데이터를 불러오지 못했습니다. 포털 연동을 다시 확인해 주세요.",
+                )
+            return parsed_tui, None
         parsed = parse_academic_basic_info(data)
         if parsed is None:
             return (

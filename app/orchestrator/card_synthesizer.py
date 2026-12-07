@@ -3,6 +3,7 @@ Card Synthesizer Module
 Synthesizes rich Universal SDUI Cards (ListCard, MetricCard, StatusCard, ActionCard)
 based on executed tool data or domain intents.
 """
+import html
 import re
 from typing import Optional, Dict, Any, List
 from datetime import datetime, timezone, timedelta
@@ -77,7 +78,7 @@ class CardSynthesizer:
         if domain == "BUS":
             return cls._build_bus_card(data)
         elif domain == "CAFETERIA":
-            return cls._build_cafeteria_card(data)
+            return cls._build_cafeteria_card(data, query=query)
         elif domain == "TIMETABLE":
             return cls._build_timetable_card(data, is_app=is_app)
         elif domain == "GRADE":
@@ -276,7 +277,7 @@ class CardSynthesizer:
         return ", ".join(plain_items[:4])
 
     @classmethod
-    def _build_cafeteria_card(cls, data: Optional[Any] = None) -> Optional[ListCard]:
+    def _build_cafeteria_card(cls, data: Optional[Any] = None, query: Optional[str] = None) -> Optional[ListCard]:
         if not data:
             return None
         items: List[ListItem] = []
@@ -343,8 +344,16 @@ class CardSynthesizer:
         if not items:
             return None
 
+        q_str = str(query or "")
+        if "내일" in q_str:
+            card_title = "🍲 내일의 학식 식단표"
+        elif "모레" in q_str:
+            card_title = "🍲 모레의 학식 식단표"
+        else:
+            card_title = "🍲 오늘의 학식 식단표"
+
         return ListCard(
-            title="🍲 오늘의 학식 식단표",
+            title=card_title,
             items=items,
             footer_text="식당 운영 상황에 따라 조기 품절될 수 있습니다.",
         )
@@ -365,7 +374,14 @@ class CardSynthesizer:
             if (not target_yy or c.get("year") == target_yy)
             and (not target_tm or c.get("semester") == target_tm)
         ]
-        display_courses = target_courses if target_courses else crs_grades[-5:]
+        if target_courses:
+            display_courses = target_courses
+        else:
+            display_courses = sorted(
+                crs_grades,
+                key=lambda c: (str(c.get("year") or ""), str(c.get("semester") or "")),
+                reverse=True,
+            )[:5]
 
         for cg in display_courses[:5]:
             if isinstance(cg, dict):
@@ -608,6 +624,12 @@ class CardSynthesizer:
             link=CardLink(label="학사일정 전체보기", route="/home/calendar"),
         )
 
+    @staticmethod
+    def _strip_html(value: Any) -> str:
+        text = html.unescape(str(value or ""))
+        text = re.sub(r"<[^>]+>", " ", text)
+        return re.sub(r"\s+", " ", text).strip()
+
     @classmethod
     def _build_lms_card(cls, data: Optional[Any] = None) -> Optional[GenerativeCard]:
         if not data:
@@ -615,9 +637,22 @@ class CardSynthesizer:
 
         # INTIP 웹 전용 고유 대화형 카드 (LmsAssignmentsCard) 우선 생성
         if isinstance(data, dict) and ("events" in data or "assignments" in data or "courses" in data):
+            cleaned_data = dict(data)
+            for key in ("events", "assignments"):
+                if isinstance(cleaned_data.get(key), list):
+                    sanitized_list = []
+                    for ev in cleaned_data[key]:
+                        if isinstance(ev, dict):
+                            ev_copy = dict(ev)
+                            if ev_copy.get("formattedtime"):
+                                ev_copy["formattedtime"] = cls._strip_html(ev_copy["formattedtime"])
+                            sanitized_list.append(ev_copy)
+                        else:
+                            sanitized_list.append(ev)
+                    cleaned_data[key] = sanitized_list
             return ComponentCard(
                 type="LMS_ASSIGNMENTS",
-                data=data,
+                data=cleaned_data,
                 link=CardLink(label="이러닝(LMS) 바로가기", route="https://lms.inu.ac.kr"),
             )
 
@@ -626,8 +661,12 @@ class CardSynthesizer:
         courses = []
         if isinstance(data, dict):
             events = data.get("events") or data.get("assignments") or []
+            courses = data.get("courses") or []
         elif isinstance(data, list):
-            events = data
+            if data and isinstance(data[0], dict) and ("fullname" in data[0] or "shortname" in data[0]) and "timesort" not in data[0]:
+                courses = data
+            else:
+                events = data
 
         for ev in events[:5]:
             if isinstance(ev, dict):
@@ -636,7 +675,7 @@ class CardSynthesizer:
                 c_name = course_info.get("fullname") if isinstance(course_info, dict) else str(course_info or "")
 
                 # 마감 일시 정밀 파싱 (formattedtime 우선, 그 다음 Unix timestamp)
-                due = ev.get("formattedtime")
+                due = cls._strip_html(ev.get("formattedtime")) if ev.get("formattedtime") else ""
                 if not due:
                     ts = ev.get("timesort") or ev.get("timestart")
                     if isinstance(ts, (int, float)) and ts > 0:
@@ -646,7 +685,7 @@ class CardSynthesizer:
                         except Exception:
                             due = str(ts)
                 if not due:
-                    due = ev.get("timedue") or ev.get("dueDate") or ev.get("date") or "마감 예정"
+                    due = cls._strip_html(ev.get("timedue") or ev.get("dueDate") or ev.get("date") or "마감 예정")
 
                 sub = f"{c_name} · {due}" if c_name else str(due)
                 direct_url = ev.get("url") or (ev.get("action") or {}).get("url") or "https://lms.inu.ac.kr"
@@ -705,10 +744,12 @@ class CardSynthesizer:
         for c in contacts:
             if isinstance(c, dict):
                 # College office contact vs individual directory entry
-                dept_name = c.get("departmentName") or c.get("deptName")
-                indiv_name = c.get("name")
-                is_office = bool(dept_name and not indiv_name)
-                name = dept_name if is_office else (indiv_name or dept_name or "연락처")
+                dept_name = c.get("departmentName") or c.get("deptName") or c.get("department")
+                indiv_name = c.get("name") or c.get("korNm") or c.get("staffName")
+                position = c.get("position") or c.get("role")
+                detail_aff = c.get("detailAffiliation") or c.get("affiliation")
+                is_office = bool(dept_name and not indiv_name and not position)
+                name = dept_name if is_office else (indiv_name or position or detail_aff or dept_name or "교내 연락처")
 
                 phone = c.get("officePhoneNumber") or c.get("phoneNumber") or c.get("phone") or c.get("tel") or ""
                 dedup_key = (str(name).strip(), str(phone).strip())
@@ -878,7 +919,59 @@ class CardSynthesizer:
                     link=CardLink(label=link_info.get("label", "도서관"), route=link_info.get("route", "/services/library")),
                 )
 
-        # 2. 열람실 잔여 좌석 목록 컴포넌트 카드 (LIBRARY_ROOMS)
+        # 2. 스터디룸 시간대 타임라인 (timeLine 포함 시)
+        if isinstance(data, dict) and isinstance(data.get("timeLine"), list):
+            room_nm = data.get("name") or "스터디룸"
+            raw_floor = data.get("floor")
+            floor_lbl = raw_floor.get("label") or raw_floor.get("name") or "" if isinstance(raw_floor, dict) else str(raw_floor or "")
+            raw_bldg = data.get("building")
+            bldg_lbl = raw_bldg.get("name") or "" if isinstance(raw_bldg, dict) else str(raw_bldg or "")
+            loc_sub = " · ".join(p for p in (room_nm, bldg_lbl, floor_lbl) if p)
+
+            tl_items: List[ListItem] = []
+            for slot in data["timeLine"]:
+                if not isinstance(slot, dict):
+                    continue
+                if "hour" in slot and isinstance(slot.get("minutes"), list):
+                    hr = int(slot["hour"])
+                    mins = slot["minutes"]
+                    avail = any(
+                        isinstance(m, dict)
+                        and m.get("selectable", True) is not False
+                        and m.get("class") not in ("disabled", "occupied")
+                        for m in mins
+                    )
+                    if not avail:
+                        continue
+                    tl_items.append(
+                        ListItem(
+                            title=f"{hr:02d}:00 ~ {hr + 1:02d}:00",
+                            subtitle=loc_sub,
+                            tag="예약 가능",
+                            link="/services/library?tab=study",
+                        )
+                    )
+                else:
+                    st = slot.get("startTime") or slot.get("beginTime") or ""
+                    et = slot.get("endTime") or ""
+                    avail = slot.get("isAvailable", slot.get("available"))
+                    tl_items.append(
+                        ListItem(
+                            title=f"{st} ~ {et}".strip(" ~") or "시간대",
+                            subtitle=loc_sub,
+                            tag="예약 가능" if avail else "예약 불가",
+                            link="/services/library?tab=study",
+                        )
+                    )
+            if tl_items:
+                return ListCard(
+                    title=f"📚 {room_nm} 예약 가능 시간대",
+                    items=tl_items[:8],
+                    footer_text="원하시는 시간대를 말씀해 주시면 예약을 진행해 드립니다.",
+                )
+            return None
+
+        # 3. 열람실 잔여 좌석 목록 컴포넌트 카드 (LIBRARY_ROOMS) — 실제 열람실 좌석 객체일 때만 생성
         raw_rooms = []
         if isinstance(data, dict):
             lib_raw = data.get("rawData") if isinstance(data.get("rawData"), dict) else (data.get("uiComponent", {}).get("data") if isinstance(data.get("uiComponent"), dict) else data)
@@ -886,13 +979,14 @@ class CardSynthesizer:
         elif isinstance(data, list):
             raw_rooms = data
 
-        if raw_rooms:
-            # INTIP 고유 LibraryRoomsCard 규격 지원 (터치 시 좌석 선택 및 배정 연결)
+        if raw_rooms and isinstance(raw_rooms[0], dict) and any(
+            k in raw_rooms[0] for k in ("seats", "available_seats", "total_seats")
+        ):
             return ComponentCard(
                 type="LIBRARY_ROOMS",
                 title="학산도서관 실시간 열람실 좌석",
                 data={"rooms": raw_rooms},
-                link=CardLink(label="학산도서관 좌석 배정", route="/services/library"),
+                link=CardLink(label="학산도서관 바로가기", route="/services/library"),
             )
 
         return None
