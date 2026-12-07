@@ -483,3 +483,25 @@ def test_unverified_menu_paths_are_replaced_but_seen_ones_kept():
     guard = _MenuPathGuard("")
     out = "".join(guard.feed(c) for c in ["안녕\n포털 > 학사정", "보 > 시간표 조회 메뉴", "를 보세요\n끝"]) + guard.flush()
     assert out == "안녕\n관련 메뉴를 보세요\n끝"
+
+
+def test_wrong_weekday_premise_gets_a_correction_note(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from app.agent import runtime as rtm
+    monkeypatch.setattr(rtm, "today_kst", lambda: date(2026, 12, 7))
+    task = SimpleNamespace(messages=[{"role": "user", "content": "오늘 일요일인데 학식 하는데 있음?"}])
+    assert "2026-12-07(월)" in rtm._weekday_premise_note(task)
+    task.messages = [{"role": "user", "content": "오늘 월요일인데 학식 뭐야"}]
+    assert rtm._weekday_premise_note(task) == ""
+
+
+def test_weekday_number_argument_says_what_today_is(monkeypatch):
+    from datetime import date
+    from app.agent import runtime as rtm
+    monkeypatch.setattr(rtm, "today_kst", lambda: date(2026, 12, 7))
+    schema = {"type": "function", "function": {"name": "api_cafeteria", "parameters": {"type": "object", "properties": {
+        "day": {"type": "integer", "description": "요일, 월요일=1부터 일요일=7"}}}}}
+    out = rtm._with_today_weekday(schema)
+    assert out["function"]["parameters"]["properties"]["day"]["description"].endswith("12월 7일 월요일 = 1.")
+    assert schema["function"]["parameters"]["properties"]["day"]["description"] == "요일, 월요일=1부터 일요일=7"

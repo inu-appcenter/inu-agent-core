@@ -41,6 +41,7 @@ from app.agent.browser.controller import (
     BrowserController,
     browser_tool_schemas,
 )
+from app.agent.dates import today_kst
 from app.agent.notice_search import SEARCH_NOTICES, search_notices, search_notices_schema
 from app.agent.prompts import build_agent_system_prompt
 from app.agent.state import (
@@ -139,6 +140,38 @@ def build_run_context(client: str, client_context: Optional[Dict[str, Any]], que
     )
 
 
+_SAID_WEEKDAY_RE = re.compile(r"오늘\s*(?:은|이|이 |는)?\s*([월화수목금토일])요일")
+
+
+def _weekday_premise_note(task: AgentTask) -> str:
+    """학생이 '오늘 일요일'처럼 실제와 다른 요일을 말하면 바로잡으라는 안내(S04)."""
+    last = next((str(m.get("content") or "") for m in reversed(task.messages) if m.get("role") == "user"), "")
+    m = _SAID_WEEKDAY_RE.search(last)
+    if not m:
+        return ""
+    today = today_kst()
+    actual = "월화수목금토일"[today.weekday()]
+    if m.group(1) == actual:
+        return ""
+    return (f"[날짜 주의] 학생은 오늘을 {m.group(1)}요일이라고 했지만 실제 오늘은 {today.isoformat()}({actual})입니다. "
+            f"답 첫 문장에서 이를 바로잡고, 메뉴·운영 여부 등은 실제 오늘({actual}요일) 기준으로 답하세요.")
+
+
+def _with_today_weekday(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """'요일, 월요일=1부터 일요일=7' 같은 정수 요일 인자에 오늘 번호를 적어 준다.
+    모델이 날짜(12/7의 7)를 요일 번호로 넣어 일요일 메뉴를 가져온 일이 있었다(S04)."""
+    props = ((schema.get("function") or {}).get("parameters") or {}).get("properties") or {}
+    day = props.get("day")
+    if not isinstance(day, dict) or day.get("type") != "integer" or "요일" not in str(day.get("description", "")):
+        return schema
+    today = today_kst()
+    note = (f" 날짜가 아니라 요일 번호입니다. 오늘은 {today.month}월 {today.day}일 "
+            f"{'월화수목금토일'[today.weekday()]}요일 = {today.weekday() + 1}.")
+    out = json.loads(json.dumps(schema))
+    out["function"]["parameters"]["properties"]["day"]["description"] = str(day.get("description", "")) + note
+    return out
+
+
 def _user_turn(task: AgentTask) -> int:
     return sum(1 for m in task.messages if m.get("role") == "user")
 
@@ -203,6 +236,10 @@ class _TokenSanitizer:
         if self.muted:
             return ""
         return held if held == "<" or held in _CALL_PREFIXES else held.replace("<|", "")
+
+
+# 확인 없이 '없다'고 하는 답 (도구를 안 부른 턴에서만 본다)
+_UNCHECKED_NO_RE = re.compile(r"찾지 못했|찾을 수 없|확인되지 않|확인되는 .{0,10}없|공지(사항)?(는|가|이)? 없|올라오지 않았|확인하지 못했")
 
 
 _MENU_SPLIT_RE = re.compile(r"\s*(?:>|›|＞)\s*")
@@ -581,6 +618,8 @@ class AgentRuntime:
         steps = 0
         retry_note = ""
         retried_broken_call = False
+        retried_unchecked_no = False
+        force_tool = False
         repeat_counts: Dict[str, int] = {}
         consecutive_browser_steps = 0
         while True:
@@ -603,11 +642,16 @@ class AgentRuntime:
             domain_tools = await self._select_tools(task, rt)
             tool_schemas = (
                 control_tool_schemas() + [search_notices_schema()] + browser_tool_schemas()
-                + [t.get_schema() for t in domain_tools]
+                + [_with_today_weekday(t.get_schema()) for t in domain_tools]
             )
             messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
             messages += self._prompt_messages(task)
 
+            tool_choice = "required" if force_tool else "auto"
+            force_tool = False
+            premise = _weekday_premise_note(task)
+            if premise:
+                messages[0]["content"] += "\n\n" + premise
             if retry_note:
                 # 대화 중간에 system 메시지를 끼우면 일부 채팅 템플릿이 거부하므로 시스템 프롬프트 끝에 붙인다
                 messages[0]["content"] += f"\n\n[이번 단계 안내] {retry_note}"
@@ -617,21 +661,28 @@ class AgentRuntime:
             streamed_content = False
             sanitizer = _TokenSanitizer()
             menu_guard = _MenuPathGuard(_turn_evidence(task))
+            # 이어지는 질문의 첫 답은 잠시 붙잡는다: 도구 없이 "없다/찾지 못했다"로 답하면 버리고 다시 찾게 한다(S26)
+            hold = (not retried_unchecked_no and _user_turn(task) > 1 and not _turn_evidence(task).strip())
+            held: List[str] = []
             try:
                 async for event_type, data in llm_client.stream_chat_with_tools(
-                    messages=messages, tools=tool_schemas, tool_choice="auto", temperature=0.1,
+                    messages=messages, tools=tool_schemas, tool_choice=tool_choice, temperature=0.1,
                 ):
                     if event_type == "thinking_chunk" and data:
                         yield AgentStreamEvent(event_type="THINKING", thinking=data)
                     elif event_type == "content_chunk" and data:
                         streamed_content = True
                         visible = menu_guard.feed(sanitizer.feed(data))
-                        if visible:
+                        if visible and hold:
+                            held.append(visible)
+                        elif visible:
                             yield AgentStreamEvent(event_type="TOKEN", content=visible)
                     elif event_type == "done":
                         response = data
                 tail = menu_guard.feed(sanitizer.flush()) + menu_guard.flush()
-                if tail:
+                if tail and hold:
+                    held.append(tail)
+                elif tail:
                     yield AgentStreamEvent(event_type="TOKEN", content=tail)
             except Exception as e:
                 logger.warning(f"[AGENT_TASK] streaming step failed: {e}; trying non-streaming")
@@ -670,6 +721,16 @@ class AgentRuntime:
                 )
                 continue
             content = _SPECIAL_TOKEN_RE.sub("", content).strip() if _SPECIAL_TOKEN_RE.search(content) else content
+            if hold:
+                if not tool_calls and _UNCHECKED_NO_RE.search(content):
+                    logger.warning(f"[AGENT_TASK] 'not found' answer without a tool call this turn in task={task.task_id}; retrying")
+                    retried_unchecked_no = True
+                    force_tool = True
+                    retry_note = ("이번 질문은 아직 도구로 확인하지 않았습니다. 앞 대화의 검색 결과만 보고 '없다'고 하지 말고, "
+                                  "이번 질문에 맞는 키워드로 search_notices(또는 알맞은 도구)를 먼저 불러 확인한 뒤 답하세요.")
+                    continue
+                if held:
+                    yield AgentStreamEvent(event_type="TOKEN", content="".join(held))
             if not tool_calls and content:
                 # 화면에 보낸 것과 같게 저장한다(확인 안 된 메뉴 경로는 '관련 메뉴'로)
                 evidence = _norm_menu(_turn_evidence(task))

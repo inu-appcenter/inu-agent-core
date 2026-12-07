@@ -60,6 +60,8 @@ DORM_BOARDS = [("생활원-입퇴사", "www.inu.ac.kr", "dorm", 2003), ("생활�
 _BOARD_ALIASES = {"장학": "장학금", "근로": "장학금", "일반/행사/모집": "일반", "행사": "일반", "모집": "일반",
                   "기숙사": "생활원", "dorm": "생활원", "학산도서관": "도서관", "library": "도서관", "공지": "전체", "공지사항": "전체"}
 
+_PINNED_TITLES = [("장학", "국가장학금"), ("근로", "국가근로장학금")]
+
 _TOPIC_BOARDS = [
     ("계절학기", ["학사", "학점교류"]),
     ("학점교류", ["학점교류"]),
@@ -540,6 +542,12 @@ class NoticeSearcher:
                 seen_boards.add(it["board"])
                 leaders.append(it)
         open_items = leaders + [it for it in open_items if it not in leaders]
+        # 전교생 대상 정기 신청(한국장학재단 국가장학금·국가근로 1차 등)은 마감이 멀어도 맨 앞에 둔다(S19)
+        pins = [p for key, p in _PINNED_TITLES if key in raw_words]
+        if pins:
+            pinned = [it for it in open_items if any(p in it["title"].replace(" ", "") for p in pins)
+                      and "신청" in it["title"] and it["deadline"] and it["deadline"] >= today][:2]
+            open_items = pinned + [it for it in open_items if it not in pinned]
         closed_items.sort(key=lambda it: -(it["posted"] or date.min).toordinal())
         limit = max(1, min(int(args.get("max_results") or 15), MAX_RESULTS))
         shown = open_items[:limit]
