@@ -11,6 +11,7 @@ class RuleTarget(BaseModel):
     headers: Dict[str, str] = Field(default_factory=dict)
     params: Dict[str, Any] = Field(default_factory=dict)
     body_template: Optional[Any] = Field(default=None, description="Request body or SSV template")
+    body_fields: Dict[str, str] = Field(default_factory=dict, description="Optional schema hints for REST JSON body/query fields")
 
 
 class FieldExtractor(BaseModel):

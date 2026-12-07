@@ -1515,7 +1515,7 @@ class AgentOrchestrator:
                     and (
                         (isinstance(tool, ClientActionTool) and "student_timetable" in tool.name.lower())
                         or (tool.category == "PORTAL" and any(k in q_lower for k in ["시간표", "수강신청", "수업시간표"]))
-                        or (is_timetable_tool and not clean_token)
+                        or (is_timetable_tool and not exec_context.get("auth"))
                     )
                 )
                 action_category = "PORTAL" if is_explicit_portal_timetable else ("TIMETABLE" if is_timetable_tool else tool.category)
