@@ -210,6 +210,41 @@ def _score(item: Dict[str, Any], queries: List[List[List[str]]],
     return score
 
 
+_LIST_ROW_RE = re.compile(
+    r'<a href="(/bbs/[A-Za-z0-9_]+/\d+/\d+/artclView\.do)"[^>]*>\s*<strong>(.*?)</strong>(.*?)(?=<a href="/bbs/|</tbody>)', re.S)
+
+
+def parse_title_search(page: str, host: str, site: str, no: int) -> List[Dict[str, Any]]:
+    """게시판 목록 화면에서 (제목, 주소, 작성자, 작성일)."""
+    items = []
+    for path, title, rest in _LIST_ROW_RE.findall(page or ""):
+        if f"/bbs/{site}/{no}/" not in path:
+            continue
+        rest_text = re.sub(r"\s+", " ", _TAG_RE.sub(" ", rest))
+        dept = re.search(r"작성자\s+(\S+)", rest_text)
+        when = re.search(r"작성일\s+(\d{4})\.(\d{2})\.(\d{2})", rest_text)
+        posted = None
+        if when:
+            try:
+                posted = date(int(when.group(1)), int(when.group(2)), int(when.group(3)))
+            except ValueError:
+                pass
+        items.append({
+            "title": re.sub(r"\s+", " ", html_lib.unescape(_TAG_RE.sub("", title))).strip(),
+            "url": f"https://{host}{path}", "posted": posted, "dept": dept.group(1) if dept else "",
+            "category": "", "excerpt": "",
+        })
+    return items
+
+
+def _title_word(queries: List[List[List[str]]]) -> str:
+    """게시판 제목 검색에 넣을 낱말 하나: 첫 검색어에서 가장 긴(구체적인) 낱말."""
+    if not queries:
+        return ""
+    words = [g[0] for g in queries[0] if g and not dept_site(g[0])]
+    return max(words, key=len) if words else ""
+
+
 def _host(url: str) -> str:
     return (urlparse(url).hostname or "").lower()
 
@@ -334,12 +369,27 @@ class NoticeSearcher:
             boards.append((f"{parsed.hostname}{path}", parsed.hostname or "", m.group(1), int(m.group(2))))
         return boards[:MAX_SITE_BOARDS], ""
 
-    async def _rss(self, board: Tuple[str, str, str, int]) -> Tuple[str, List[Dict[str, Any]], str]:
+    async def _title_search(self, board: Tuple[str, str, str, int], word: str) -> List[Dict[str, Any]]:
+        """게시판 자체 제목 검색(화면의 검색 폼과 같은 POST). RSS 200개보다 오래된 글(학기 초 공지 등)을 찾는다."""
+        label, host, site, no = board
+        form = {"srchColumn": "sj", "srchWrd": word, "layout": "", "bbsClSeq": "", "bbsOpenWrdSeq": "",
+                "isViewMine": "false", "page": "1"}
+        page, _err = await self._get_raw(f"https://{host}/bbs/{site}/{no}/artclList.do", {}, form=form)
+        return parse_title_search(page, host, site, no)
+
+    async def _rss(self, board: Tuple[str, str, str, int], word: str = "") -> Tuple[str, List[Dict[str, Any]], str]:
         label, host, site, no = board
         if site == PYXIS:
             return await self._library(label)
-        xml, err = await self._get(f"https://{host}/bbs/{site}/{no}/rssList.do?row={RSS_ROWS}")
+        jobs = [self._get(f"https://{host}/bbs/{site}/{no}/rssList.do?row={RSS_ROWS}")]
+        if word:
+            jobs.append(self._title_search(board, word))
+        got = await asyncio.gather(*jobs)
+        xml, err = got[0]
         items = parse_rss(xml)
+        if word:
+            known = {it["url"].split("?")[0] for it in items}
+            items += [it for it in got[1] if it["url"] not in known]
         if not items and not err:
             err = "글을 읽지 못함"
         for it in items:
@@ -397,11 +447,11 @@ class NoticeSearcher:
             return {"title": title, "url": CALENDAR_URL, "error": "일정을 읽지 못함"}
         return {"title": title, "url": CALENDAR_URL, "text": annotate_dates("\n".join(lines), today)}
 
-    async def _board_items(self, spec: str) -> List[Tuple[str, List[Dict[str, Any]], str]]:
+    async def _board_items(self, spec: str, word: str = "") -> List[Tuple[str, List[Dict[str, Any]], str]]:
         boards, err = await self._resolve_board(spec)
         if not boards:
             return [(spec, [], err)]
-        return list(await asyncio.gather(*(self._rss(b) for b in boards)))
+        return list(await asyncio.gather(*(self._rss(b, word) for b in boards)))
 
     async def search(self, args: Dict[str, Any]) -> str:
         today = today_kst()
@@ -447,7 +497,7 @@ class NoticeSearcher:
             page_jobs.append(self._calendar(today))
 
         board_groups, pages = await asyncio.gather(
-            asyncio.gather(*(self._board_items(b) for b in boards)), asyncio.gather(*page_jobs))
+            asyncio.gather(*(self._board_items(b, _title_word(queries)) for b in boards)), asyncio.gather(*page_jobs))
         results = [r for group in board_groups for r in group]
         seen, items, board_notes = set(), [], []
         for label, its, err in results:
@@ -463,8 +513,16 @@ class NoticeSearcher:
         open_items, closed_items = [], []
         for it in items:
             dl = latest_deadline(it["title"], today, it["posted"])
+            if dl is None:
+                # 제목에 기한이 없으면 본문 앞부분의 기한으로 순서만 정한다(앞으로 올 날짜만).
+                # 본문 앞부분의 지난 날짜(행사일 등)로 글을 '마감'으로 빼지는 않는다.
+                body_dl = latest_deadline(it["excerpt"], today, it["posted"])
+                if body_dl and body_dl >= today:
+                    dl = body_dl
+                (open_items).append(it)
+            else:
+                (closed_items if dl < today else open_items).append(it)
             it["deadline"] = dl
-            (closed_items if dl and dl < today else open_items).append(it)
 
         def order(it: Dict[str, Any]):
             # 마감 표기가 있는 열린 글을 마감 임박 순으로 → 최근 60일 글 → 오래된 글. 같은 묶음 안에서는 키워드 점수·최신 순
@@ -495,7 +553,8 @@ class NoticeSearcher:
             out = {
                 "title": annotate_dates(it["title"], today, it["posted"]),
                 "url": it["url"],
-                "posted": annotate_dates(it["posted"].isoformat(), today) if it["posted"] else "",
+                # 작성일은 요일만 붙인다('지남' 표시는 기한과 헷갈린다)
+                "posted": f"{it['posted'].isoformat()}({'월화수목금토일'[it['posted'].weekday()]})" if it["posted"] else "",
                 "dept": it["dept"],
                 "category": it["category"],
                 "board": it["board"],

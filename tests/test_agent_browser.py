@@ -653,3 +653,16 @@ def test_topic_adds_the_boards_the_model_left_out(monkeypatch):
     out = json.loads(asyncio.run(ns.NoticeSearcher(client).search({"keywords": ["계절학기"], "read_top": 0})))
     assert [b["board"] for b in out["boards"]] == ["학교 공지-전체", "학교 공지-학사", "학교 공지-학점교류"]
     assert any("을지대학교 학점교류" in r["title"] for r in out["results"])
+
+
+def test_board_title_search_finds_posts_older_than_the_rss_window():
+    from app.agent.notice_search import parse_title_search, _title_word, _queries
+    page = """<tbody><tr><td class="td-subject">
+      <a href="/bbs/inu/2611/429143/artclView.do" class="js-view-artcl"><strong>2026학년도 2학기 통학버스 및 셔틀버스 운행 안내</strong></a>
+      <div class="mobile-list"><ul><li><strong>작성자</strong> 학생지원과</li><li><strong>작성일</strong> 2026.08.24</li></ul></div>
+    </td></tr></tbody>"""
+    items = parse_title_search(page, "www.inu.ac.kr", "inu", 2611)
+    assert items[0]["url"] == "https://www.inu.ac.kr/bbs/inu/2611/429143/artclView.do"
+    assert items[0]["title"] == "2026학년도 2학기 통학버스 및 셔틀버스 운행 안내"
+    assert str(items[0]["posted"]) == "2026-08-24" and items[0]["dept"] == "학생지원과"
+    assert _title_word(_queries({"keywords": ["컴공 졸업작품"]})) == "졸업작품"
