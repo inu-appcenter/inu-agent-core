@@ -66,6 +66,14 @@ class ManageReminderTool(BaseTool):
                     "enum": ["WEEKDAYS", "EVERYDAY", "ONCE"],
                     "description": "반복 주기 (WEEKDAYS: 평일, EVERYDAY: 매일, ONCE: 1회)"
                 },
+                "toolParams": {
+                    "type": "object",
+                    "description": "도구 실행에 전달할 세부 파라미터 (예: 식당명, 정류소명 등)"
+                },
+                "schedulesJson": {
+                    "type": "string",
+                    "description": "INTIP 루틴 다중 스케줄 JSON 문자열 (예: 수업 전/공강/지정 시각 트리거)"
+                },
                 "reminderId": {
                     "type": "integer",
                     "description": "삭제 또는 토글할 알림 ID"
@@ -100,7 +108,8 @@ class ManageReminderTool(BaseTool):
         clean_token = _extract_clean_token(context)
         if not clean_token:
             return {
-                "error": "로그인이 필요한 서비스입니다. (Status: 401)",
+                "error": "INTIP 루틴·알림 설정은 INTIP 앱 계정이 필요합니다. (Status: 401)",
+                "hint": "INTIP 앱의 [마이페이지 > 알림 설정]에서 루틴을 관리하거나 INTIP 앱에서 다시 요청해 주세요.",
                 "status_code": 401,
                 "auth_required": True,
             }
@@ -125,6 +134,8 @@ class ManageReminderTool(BaseTool):
                         "toolParamsJson": json.dumps(arguments.get("toolParams", {}), ensure_ascii=False) if isinstance(arguments.get("toolParams"), dict) else "{}",
                         "route": "/mypage/notification/daily-brief?tab=agent",
                     }
+                    if arguments.get("schedulesJson"):
+                        payload["schedulesJson"] = str(arguments.get("schedulesJson"))
                     res = await client.post(f"{base_url}/api/agent/reminders", json=payload, headers=headers)
                 elif action == "DELETE":
                     rem_id = arguments.get("reminderId")
@@ -209,7 +220,8 @@ class DailyBriefTool(BaseTool):
         clean_token = _extract_clean_token(context)
         if not clean_token:
             return {
-                "error": "로그인이 필요한 서비스입니다. (Status: 401)",
+                "error": "INTIP 루틴·알림 설정은 INTIP 앱 계정이 필요합니다. (Status: 401)",
+                "hint": "INTIP 앱의 [마이페이지 > 알림 설정]에서 루틴을 관리하거나 INTIP 앱에서 다시 요청해 주세요.",
                 "status_code": 401,
                 "auth_required": True,
             }
@@ -319,7 +331,8 @@ class NoticeKeywordTool(BaseTool):
         clean_token = _extract_clean_token(context)
         if not clean_token:
             return {
-                "error": "로그인이 필요한 서비스입니다. (Status: 401)",
+                "error": "INTIP 루틴·알림 설정은 INTIP 앱 계정이 필요합니다. (Status: 401)",
+                "hint": "INTIP 앱의 [마이페이지 > 알림 설정]에서 루틴을 관리하거나 INTIP 앱에서 다시 요청해 주세요.",
                 "status_code": 401,
                 "auth_required": True,
             }
@@ -388,7 +401,8 @@ class MySettingsTool(BaseTool):
         clean_token = _extract_clean_token(context)
         if not clean_token:
             return {
-                "error": "로그인이 필요한 서비스입니다. (Status: 401)",
+                "error": "INTIP 루틴·알림 설정은 INTIP 앱 계정이 필요합니다. (Status: 401)",
+                "hint": "INTIP 앱의 [마이페이지 > 알림 설정]에서 루틴을 관리하거나 INTIP 앱에서 다시 요청해 주세요.",
                 "status_code": 401,
                 "auth_required": True,
             }
