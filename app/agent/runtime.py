@@ -78,7 +78,7 @@ MAX_PROMPT_MESSAGES = 60      # 프롬프트에 넣는 최근 메시지 수
 MAX_STORED_MESSAGES = 120
 OLD_TOOL_RESULT_CHARS = 800   # 오래된 도구 결과는 줄여서 프롬프트에 넣음
 RETRIEVE_TOP_K = 12
-MAX_DOMAIN_TOOLS = 16
+MAX_DOMAIN_TOOLS = 20
 ALWAYS_AVAILABLE_TOOLS = ["lookup_campus_sites", "read_site_guide"]
 # 레거시 엔진용 단발성 탐색 도구: 이 런타임에서는 browser_* 도구가 대신한다
 HIDDEN_LEGACY_TOOLS = {"campus_web_fetch", "campus_client_browse"}
@@ -494,6 +494,8 @@ class AgentRuntime:
         steps = 0
         retry_note = ""
         retried_broken_call = False
+        repeat_counts: Dict[str, int] = {}
+        consecutive_browser_steps = 0
         while True:
             over_budget = (
                 steps >= MAX_STEPS_PER_RUN
@@ -626,6 +628,31 @@ class AgentRuntime:
             })
 
             for idx, tc in enumerate(tool_calls):
+                tc_name = tc["function"]["name"]
+                tc_args = tc["function"].get("arguments") or {}
+                call_sig = f"{tc_name}:{json.dumps(tc_args, sort_keys=True, ensure_ascii=False)}"
+                repeat_counts[call_sig] = repeat_counts.get(call_sig, 0) + 1
+                if tc_name in ("browser_type", "browser_click"):
+                    consecutive_browser_steps += 1
+                else:
+                    consecutive_browser_steps = 0
+
+                if repeat_counts[call_sig] >= 3 or consecutive_browser_steps >= 6:
+                    logger.warning(
+                        f"[AGENT_TASK] loop guard triggered task={task.task_id} sig={call_sig[:120]} "
+                        f"repeats={repeat_counts[call_sig]} browser_steps={consecutive_browser_steps}"
+                    )
+                    async for ev in self._finalize_without_tools(
+                        task, rt,
+                        note=(
+                            "같은 도구나 화면 탐색이 반복되어 추가 시도를 멈췄습니다. "
+                            "지금까지 확인된 사실과 사용자가 직접 확인할 수 있는 공식 경로만 간결히 정리해 답하세요. "
+                            "확인하지 못한 내용은 추측하지 말고 솔직히 밝히세요."
+                        ),
+                    ):
+                        yield ev
+                    return
+
                 outcome = CallOutcome()
                 async for ev in self._handle_call(task, rt, tc, outcome):
                     yield ev
@@ -1154,6 +1181,58 @@ class AgentRuntime:
             if t is not None and t.name not in seen and t.name not in CONTROL_TOOL_NAMES:
                 seen.add(t.name)
                 selected.append(t)
+
+        # 핵심 의도 키워드 기반 필수 도구 우선 주입 (임베딩 검색 컷 탈락 방지)
+        q_lower = query.lower()
+        intent_tool_map = {
+            ("휴학", "복학", "졸업", "복수전공", "부전공", "전과", "제적", "학칙", "학사규정", "수강포기", "조기졸업"): [
+                "inuai_knowledge_search",
+                "api_inu_ai_knowledge",
+            ],
+            ("내 좌석", "내 열람실", "좌석 남은", "좌석 연장", "자리 연장", "배정된 좌석", "이용 중인 좌석", "좌석 반납", "퇴실"): [
+                "action_lib_get_my_seat",
+                "action_lib_renew_seat",
+                "action_lib_return_seat",
+            ],
+            ("좌석 배정", "자리 배정", "빈 좌석", "좌석 예약", "열람실 예약"): [
+                "library_reading_rooms_status",
+                "action_lib_get_room_seats",
+                "action_lib_reserve_seat",
+            ],
+            ("스터디룸", "세미나실"): [
+                "library_reading_rooms_status",
+                "action_lib_get_study_room_timeline",
+                "action_lib_reserve_study_room",
+                "action_lib_get_my_study_rooms",
+                "action_lib_cancel_study_room",
+            ],
+            ("알림", "루틴", "리마인더", "매일", "평일", "보내줘", "정시"): [
+                "action_manage_reminder",
+                "action_daily_brief",
+                "action_my_settings",
+            ],
+            ("키워드", "공지 알림"): ["action_notice_keyword", "action_my_settings"],
+            ("자리 나면", "빈자리", "취소표", "감시", "스나이퍼"): ["campus_seat_sniper_and_watch"],
+            ("날씨", "미세먼지", "기온", "강수", "초미세먼지"): ["api_weather"],
+            ("버스", "정류장", "정류소"): ["api_bus"],
+            ("학식", "식당", "메뉴", "점심", "저녁", "조식", "중식", "석식"): ["api_cafeteria"],
+            ("등록금", "고지서", "납부"): ["action_portal_get_tuition"],
+            ("장학금", "장학"): ["action_portal_get_scholarship"],
+            ("시간표", "수업시간표"): ["action_portal_get_student_timetable"],
+            ("성적", "평점", "gpa", "취득학점"): [
+                "action_portal_get_grade_report",
+                "action_portal_get_semester_grades",
+            ],
+            ("학적", "지도교수"): ["action_portal_get_academic_record"],
+            ("이러닝", "과제", "강좌", "lms"): [
+                "action_lms_get_upcoming_assignments",
+                "action_lms_get_courses",
+            ],
+        }
+        for keywords, aliases in intent_tool_map.items():
+            if any(kw in q_lower for kw in keywords):
+                for alias in aliases:
+                    add(tool_registry.get_tool(alias))
 
         for name in task.pinned_tools:
             add(tool_registry.get_tool(name))
