@@ -551,3 +551,18 @@ def test_broad_question_search_result_keeps_only_the_lead_item():
     out = json.loads(rtm._brief_for_broad_question(raw))
     assert [r["title"] for r in out["results"]] == ["국가장학금 1차"]
     assert out["other_open_count"] == 2 and "closed_titles" not in out
+
+
+def test_vague_followup_search_borrows_the_previous_topic():
+    from types import SimpleNamespace
+    from app.agent import runtime as rtm
+    task = SimpleNamespace(messages=[
+        {"role": "user", "content": "교외장학금 지금 모집하는거 있어?"},
+        {"role": "assistant", "content": "…", "tool_calls": [
+            {"function": {"name": "search_notices", "arguments": '{"boards": ["장학금"]}'}}]},
+        {"role": "user", "content": "협성장학금은 누가 지원할수있어?"},
+        {"role": "assistant", "content": "…"},
+        {"role": "user", "content": "접수는 어떻게 해?"}])
+    args = rtm._followup_search_args(task)
+    assert "협성장학금" in args["keywords"] and args["boards"] == ["장학금"]
+    assert rtm._UNCHECKED_NO_RE.search("공지 요약본에는 다른 전형 정보가 생략되어 있습니다")

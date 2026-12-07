@@ -212,15 +212,13 @@ def _with_today_weekday(schema: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-_QUESTION_WORDS = {"언제", "어떻게", "어디", "어디서", "뭐야", "뭐", "무엇", "몇시", "얼마", "있어", "없어", "알려줘", "알려", "해줘", "그럼", "그거"}
+_QUESTION_WORDS = {"언제", "어떻게", "어디", "어디서", "뭐야", "뭐", "무엇", "몇시", "얼마", "있어", "없어", "알려줘", "알려", "해줘", "그럼", "그거", "누가", "누구", "지원할수있", "할수있", "있나"}
 _ENDINGS = ("하는건", "하는거", "하는", "해야", "인데", "는건", "는거", "은", "는", "이", "가", "을", "를", "에", "도", "야", "어", "아", "해", "줘", "요", "까", "지", "냐", "니")
 
 
-def _followup_search_args(task: AgentTask) -> Dict[str, Any]:
-    """'택배실 정리하는건 언제 버려?' → keywords ['택배실 정리'] 비슷하게, 앞서 쓴 게시판으로."""
-    last = next((str(m.get("content") or "") for m in reversed(task.messages) if m.get("role") == "user"), "")
-    words = []
-    for w in re.findall(r"[가-힣A-Za-z0-9]{2,}", last):
+def _content_words(text: str) -> List[str]:
+    words: List[str] = []
+    for w in re.findall(r"[가-힣A-Za-z0-9]{2,}", text):
         if w in _QUESTION_WORDS:
             continue
         for end in _ENDINGS:
@@ -229,6 +227,19 @@ def _followup_search_args(task: AgentTask) -> Dict[str, Any]:
                 break
         if len(w) >= 2 and w not in _QUESTION_WORDS and w not in words:
             words.append(w)
+    return words
+
+
+def _followup_search_args(task: AgentTask) -> Dict[str, Any]:
+    """'택배실 정리하는건 언제 버려?' → keywords ['택배실 정리'] 비슷하게, 앞서 쓴 게시판으로."""
+    users = [str(m.get("content") or "") for m in task.messages if m.get("role") == "user"]
+    last = users[-1] if users else ""
+    words = _content_words(last)
+    if len(words) < 2 and len(users) > 1:
+        # '접수는 어떻게 해?'처럼 대상이 빠진 질문은 바로 앞 질문의 대상(협성장학금)을 붙인다(S30)
+        prev = _content_words(users[-2])
+        if prev and prev[0] not in words:
+            words.insert(0, prev[0])
     boards: List[str] = []
     for m in reversed(task.messages):
         for tc in m.get("tool_calls") or []:
@@ -328,7 +339,9 @@ class _TokenSanitizer:
 
 
 # 확인 없이 '없다'고 하는 답 (도구를 안 부른 턴에서만 본다)
-_UNCHECKED_NO_RE = re.compile(r"찾지 못했|찾을 수 없|확인되지 않|확인되는 .{0,10}없|공지(사항)?(는|가|이)? 없|올라오지 않았|확인하지 못했")
+_UNCHECKED_NO_RE = re.compile(r"찾지 못했|찾을 수 없|확인되지 않|확인되는 .{0,10}없|공지(사항)?(는|가|이)? 없|올라오지 않았|확인하지 못했"
+                              # 앞 턴 결과(본문이 잘린 요약)만 보고 "공지에 안 나와 있다"고 하는 경우(S30)
+                              r"|생략되어|(명시|요약|안내|기재)되어 있지 않|나와 있지 않|적혀 있지 않|요약본|첨부(파일|된|한)?.{0,15}확인")
 
 
 _MENU_SPLIT_RE = re.compile(r"\s*(?:>|›|＞)\s*")
