@@ -65,8 +65,9 @@ _HEADERS = {
 
 @dataclass
 class BrowserCapabilities:
-    client_actions: bool = False   # 확장 v2.2+ : BROWSER_ACTION 지원
+    client_actions: bool = False   # 확장 v2.2+ / 최신 INTIP 앱: BROWSER_ACTION 지원
     snapshot: bool = False         # 구버전 확장/앱: BROWSER_SNAPSHOT만
+    is_app: bool = False
 
 
 @dataclass
@@ -324,7 +325,7 @@ class BrowserController:
             if name == BROWSER_CLICK and el.get("kind") == "link" and el.get("href"):
                 return await self._open(el["href"])
             return BrowserResult(content=_err(
-                "이 환경(앱/구버전 확장)에서는 링크 이동만 할 수 있습니다. 버튼·입력이 필요한 작업은 사용자에게 직접 하는 방법을 안내하세요.",
+                "이 환경(구버전 앱/확장)에서는 링크 이동만 할 수 있습니다. 버튼·입력이 필요한 작업은 최신 버전으로 업데이트하거나 사용자에게 직접 하는 방법을 안내하세요.",
             ))
         return await self._server_interact(name, args, el)
 
@@ -358,7 +359,7 @@ class BrowserController:
             return BrowserResult(content=format_snapshot(
                 self.state,
                 note="이 페이지는 자바스크립트로 화면을 그려서 서버에서는 내용이 보이지 않습니다. "
-                     "사용자 단말기 브라우저가 연결되어 있지 않아 직접 열 수 없으니, 같은 정보가 있는 다른 페이지나 정형 도구를 쓰세요.",
+                     "사용자 단말기 브라우저(확장 프로그램 또는 최신 INTIP 앱)가 연결되어 있지 않아 직접 열 수 없으니, 같은 정보가 있는 다른 페이지나 정형 도구를 쓰세요.",
             ))
         if snap.get("login_wall"):
             if self.caps.client_actions:
@@ -369,11 +370,15 @@ class BrowserController:
         self._set_page(snap, backend="server")
         return BrowserResult(content=format_snapshot(self.state))
 
-    @staticmethod
-    def _no_device_message() -> str:
+    def _no_device_message(self) -> str:
+        if self.caps.is_app:
+            return (
+                "로그인이 필요한 페이지입니다. 현재 INTIP 앱 버전이 브라우저 조작을 지원하지 않거나 포털 계정이 연동되어 있지 않아 열 수 없습니다. "
+                "INTIP 앱을 최신 버전으로 업데이트하고 포털 계정을 연동하면 대신 확인할 수 있다고 안내하세요."
+            )
         return (
-            "로그인이 필요한 페이지입니다. 사용자 단말기(인천대 에이전트 확장 프로그램 또는 앱)가 연결되어 있지 않아 열 수 없습니다. "
-            "확장 프로그램을 설치하고 포털 계정을 연동하면 대신 확인할 수 있다고 안내하세요."
+            "로그인이 필요한 페이지입니다. 사용자 단말기(인천대 에이전트 확장 프로그램 또는 INTIP 앱)가 연결되어 있지 않아 열 수 없습니다. "
+            "확장 프로그램을 설치하거나 INTIP 앱에서 포털 계정을 연동하면 대신 확인할 수 있다고 안내하세요."
         )
 
     async def _back(self) -> BrowserResult:

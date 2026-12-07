@@ -119,6 +119,9 @@ def build_run_context(client: str, client_context: Optional[Dict[str, Any]], que
     ctx = dict(client_context or {})
     is_app = bool(ctx.get("isApp", False))
     has_runner = bool(ctx.get("hasActionRunner") or ctx.get("hasExtension") or is_app)
+    raw_caps = ctx.get("capabilities")
+    caps = {str(c) for c in raw_caps} if isinstance(raw_caps, (list, tuple, set)) else set()
+    supports_browser_actions = bool(ctx.get("browserActions")) or ("browser_action" in caps)
     token = _extract_token(ctx)
     return RunContext(
         client=client,
@@ -134,8 +137,9 @@ def build_run_context(client: str, client_context: Optional[Dict[str, Any]], que
         has_action_runner=has_runner,
         is_app=is_app,
         browser_caps=BrowserCapabilities(
-            client_actions=bool(ctx.get("browserActions")) and not is_app,
+            client_actions=supports_browser_actions,
             snapshot=has_runner,
+            is_app=is_app,
         ),
     )
 
