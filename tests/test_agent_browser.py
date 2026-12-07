@@ -666,3 +666,43 @@ def test_board_title_search_finds_posts_older_than_the_rss_window():
     assert items[0]["title"] == "2026학년도 2학기 통학버스 및 셔틀버스 운행 안내"
     assert str(items[0]["posted"]) == "2026-08-24" and items[0]["dept"] == "학생지원과"
     assert _title_word(_queries({"keywords": ["컴공 졸업작품"]})) == "졸업작품"
+
+
+def test_build_run_context_supports_app_browser_capabilities():
+    ctx_with_caps = runtime_module.build_run_context(
+        "INTIP",
+        {"isApp": True, "hasActionRunner": True, "capabilities": ["browser_action"]},
+        "STARinU 열어줘",
+    )
+    assert ctx_with_caps.is_app is True
+    assert ctx_with_caps.browser_caps.client_actions is True
+    assert ctx_with_caps.browser_caps.snapshot is True
+    assert ctx_with_caps.browser_caps.is_app is True
+
+    ctx_with_flag = runtime_module.build_run_context(
+        "INTIP",
+        {"isApp": True, "browserActions": True},
+        "STARinU 열어줘",
+    )
+    assert ctx_with_flag.browser_caps.client_actions is True
+
+    ctx_legacy_app = runtime_module.build_run_context(
+        "INTIP",
+        {"isApp": True, "hasActionRunner": True},
+        "STARinU 열어줘",
+    )
+    assert ctx_legacy_app.browser_caps.client_actions is False
+    assert ctx_legacy_app.browser_caps.snapshot is True
+
+
+def test_no_device_message_branches_between_app_and_web():
+    app_ctrl = BrowserController({}, BrowserCapabilities(client_actions=False, snapshot=False, is_app=True), "t-app")
+    web_ctrl = BrowserController({}, BrowserCapabilities(client_actions=False, snapshot=False, is_app=False), "t-web")
+
+    app_msg = app_ctrl._no_device_message()
+    web_msg = web_ctrl._no_device_message()
+
+    assert "INTIP 앱을 최신 버전으로 업데이트" in app_msg
+    assert "확장 프로그램을 설치" not in app_msg
+    assert "확장 프로그램을 설치" in web_msg
+
