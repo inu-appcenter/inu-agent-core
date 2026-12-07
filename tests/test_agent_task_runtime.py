@@ -505,3 +505,22 @@ def test_weekday_number_argument_says_what_today_is(monkeypatch):
     out = rtm._with_today_weekday(schema)
     assert out["function"]["parameters"]["properties"]["day"]["description"].endswith("12월 7일 월요일 = 1.")
     assert schema["function"]["parameters"]["properties"]["day"]["description"] == "요일, 월요일=1부터 일요일=7"
+
+
+def test_followup_search_and_said_weekday_fixes(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from app.agent import runtime as rtm
+    task = SimpleNamespace(messages=[
+        {"role": "user", "content": "기숙사 공지 최근에 뭐 올라왔어?"},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "search_notices", "arguments": {"boards": ["생활원"]}}}]},
+        {"role": "tool", "content": "{}"},
+        {"role": "user", "content": "택배실 정리하는건 언제 버려?"},
+    ])
+    args = rtm._followup_search_args(task)
+    assert args["boards"] == ["생활원"] and args["keywords"][0] == "택배실 정리"
+    assert rtm._UNCHECKED_NO_RE.search("현재 확인되는 공지사항이 없습니다")
+    monkeypatch.setattr(rtm, "today_kst", lambda: date(2026, 12, 7))
+    task = SimpleNamespace(messages=[{"role": "user", "content": "오늘 일요일인데 저녁 뭐 나와"}])
+    assert rtm._fix_said_weekday_arg(task, {"day": 7, "mealType": "DINNER"}) == {"day": 1, "mealType": "DINNER"}
+    assert rtm._fix_said_weekday_arg(task, {"day": 3}) == {"day": 3}

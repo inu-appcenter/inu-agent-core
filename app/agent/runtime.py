@@ -172,6 +172,55 @@ def _with_today_weekday(schema: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+_QUESTION_WORDS = {"언제", "어떻게", "어디", "어디서", "뭐야", "뭐", "무엇", "몇시", "얼마", "있어", "없어", "알려줘", "알려", "해줘", "그럼", "그거"}
+_ENDINGS = ("하는건", "하는거", "하는", "해야", "인데", "는건", "는거", "은", "는", "이", "가", "을", "를", "에", "도", "야", "어", "아", "해", "줘", "요", "까", "지", "냐", "니")
+
+
+def _followup_search_args(task: AgentTask) -> Dict[str, Any]:
+    """'택배실 정리하는건 언제 버려?' → keywords ['택배실 정리'] 비슷하게, 앞서 쓴 게시판으로."""
+    last = next((str(m.get("content") or "") for m in reversed(task.messages) if m.get("role") == "user"), "")
+    words = []
+    for w in re.findall(r"[가-힣A-Za-z0-9]{2,}", last):
+        if w in _QUESTION_WORDS:
+            continue
+        for end in _ENDINGS:
+            if w.endswith(end) and len(w) - len(end) >= 2:
+                w = w[: -len(end)]
+                break
+        if len(w) >= 2 and w not in _QUESTION_WORDS and w not in words:
+            words.append(w)
+    boards: List[str] = []
+    for m in reversed(task.messages):
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            if fn.get("name") != SEARCH_NOTICES:
+                continue
+            a = fn.get("arguments")
+            if isinstance(a, str):
+                try:
+                    a = json.loads(a)
+                except ValueError:
+                    a = {}
+            boards = list((a or {}).get("boards") or [])
+            break
+        if boards:
+            break
+    keywords = [" ".join(words[:2])] + words[:3] if len(words) > 1 else words[:1]
+    return {"keywords": [k for k in keywords if k] or [last[:20]], "boards": boards or ["전체"], "read_top": 2}
+
+
+def _fix_said_weekday_arg(task: AgentTask, args: Dict[str, Any]) -> Dict[str, Any]:
+    """학생이 '오늘 일요일'이라고 잘못 말해 모델이 day=7(일)로 부르면 실제 오늘 요일 번호로 바꾼다(S04)."""
+    if not isinstance(args, dict) or not isinstance(args.get("day"), int) or not _weekday_premise_note(task):
+        return args
+    last = next((str(m.get("content") or "") for m in reversed(task.messages) if m.get("role") == "user"), "")
+    m = _SAID_WEEKDAY_RE.search(last)
+    said = "월화수목금토일".index(m.group(1)) + 1 if m else None
+    if args["day"] != said:
+        return args
+    return {**args, "day": today_kst().weekday() + 1}
+
+
 def _user_turn(task: AgentTask) -> int:
     return sum(1 for m in task.messages if m.get("role") == "user")
 
@@ -619,7 +668,6 @@ class AgentRuntime:
         retry_note = ""
         retried_broken_call = False
         retried_unchecked_no = False
-        force_tool = False
         repeat_counts: Dict[str, int] = {}
         consecutive_browser_steps = 0
         while True:
@@ -647,8 +695,7 @@ class AgentRuntime:
             messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
             messages += self._prompt_messages(task)
 
-            tool_choice = "required" if force_tool else "auto"
-            force_tool = False
+            tool_choice = "auto"
             premise = _weekday_premise_note(task)
             if premise:
                 messages[0]["content"] += "\n\n" + premise
@@ -723,12 +770,14 @@ class AgentRuntime:
             content = _SPECIAL_TOKEN_RE.sub("", content).strip() if _SPECIAL_TOKEN_RE.search(content) else content
             if hold:
                 if not tool_calls and _UNCHECKED_NO_RE.search(content):
-                    logger.warning(f"[AGENT_TASK] 'not found' answer without a tool call this turn in task={task.task_id}; retrying")
+                    # 모델에게 다시 찾으라고 해도(도구 강제 포함) 앞 결과로 답하는 일이 있어, 서버가 이번 질문으로 직접 찾는다
+                    args = _followup_search_args(task)
+                    logger.warning(f"[AGENT_TASK] 'not found' answer without a tool call this turn in task={task.task_id}; "
+                                   f"searching first: {args}")
                     retried_unchecked_no = True
-                    force_tool = True
-                    retry_note = ("이번 질문은 아직 도구로 확인하지 않았습니다. 앞 대화의 검색 결과만 보고 '없다'고 하지 말고, "
-                                  "이번 질문에 맞는 키워드로 search_notices(또는 알맞은 도구)를 먼저 불러 확인한 뒤 답하세요.")
-                    continue
+                    tool_calls = self._assign_call_ids({"tool_calls": [
+                        {"type": "function", "function": {"name": SEARCH_NOTICES, "arguments": args}}]})
+                    content, held = "", []
                 if held:
                     yield AgentStreamEvent(event_type="TOKEN", content="".join(held))
             if not tool_calls and content:
@@ -1063,6 +1112,7 @@ class AgentRuntime:
         summary_parts: List[str] = []
         raw_last: Any = None
         dispatched = None
+        args = _fix_said_weekday_arg(task, args)
 
         async for res in orchestrator._execute_tool(
             tool=tool,
