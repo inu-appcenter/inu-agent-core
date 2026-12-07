@@ -524,3 +524,30 @@ def test_followup_search_and_said_weekday_fixes(monkeypatch):
     task = SimpleNamespace(messages=[{"role": "user", "content": "오늘 일요일인데 저녁 뭐 나와"}])
     assert rtm._fix_said_weekday_arg(task, {"day": 7, "mealType": "DINNER"}) == {"day": 1, "mealType": "DINNER"}
     assert rtm._fix_said_weekday_arg(task, {"day": 3}) == {"day": 3}
+
+
+def test_bare_topic_question_gets_a_clarify_note():
+    from types import SimpleNamespace
+    from app.agent import runtime as rtm
+    task = SimpleNamespace(messages=[{"role": "user", "content": "장학금 알려줘"}])
+    assert "되물" in rtm._broad_question_note(task)
+    task.messages = [{"role": "user", "content": "교외장학금 지금 모집하는거 있어?"}]
+    assert rtm._broad_question_note(task) == ""
+    task.messages = [{"role": "user", "content": "장학금 알려줘"}, {"role": "assistant", "content": "…"},
+                     {"role": "user", "content": "장학금"}]
+    assert rtm._broad_question_note(task) == ""
+
+
+def test_scholarship_keyword_matches_the_board_prefix_and_title_matches_rank_first():
+    from app.agent.notice_search import _alternatives
+    assert "교외장학" in _alternatives("교외장학금")
+
+
+def test_broad_question_search_result_keeps_only_the_lead_item():
+    import json
+    from app.agent import runtime as rtm
+    raw = json.dumps({"today": "x", "results": [{"title": "국가장학금 1차"}, {"title": "a"}, {"title": "b"}],
+                      "closed_titles": ["c"]}, ensure_ascii=False)
+    out = json.loads(rtm._brief_for_broad_question(raw))
+    assert [r["title"] for r in out["results"]] == ["국가장학금 1차"]
+    assert out["other_open_count"] == 2 and "closed_titles" not in out

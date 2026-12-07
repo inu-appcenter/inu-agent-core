@@ -157,6 +157,46 @@ def _weekday_premise_note(task: AgentTask) -> str:
             f"답 첫 문장에서 이를 바로잡고, 메뉴·운영 여부 등은 실제 오늘({actual}요일) 기준으로 답하세요.")
 
 
+_BROAD_TOPICS = ("장학금", "장학", "근로", "근로장학", "국가근로", "공지", "공지사항", "행사", "프로그램", "모집", "교외장학금", "교내장학금")
+_BROAD_FILLER_RE = re.compile(r"[\s?!.~]|알려\s*줘|알려\s*주세요|뭐\s*있어|뭐\s*있나요|있어|있나요|정보|좀|요$")
+
+
+def _broad_question_note(task: AgentTask) -> str:
+    """'장학금 알려줘'처럼 조건 없이 주제만 던진 첫 질문이면 목록을 다 늘어놓지 말고 되물으라는 안내(S19).
+    프롬프트 규칙만으로는 모델이 목록을 전부 쏟아냈다."""
+    if _user_turn(task) != 1:
+        return ""
+    last = next((str(m.get("content") or "") for m in reversed(task.messages) if m.get("role") == "user"), "")
+    core = _BROAD_FILLER_RE.sub("", last)
+    if core not in _BROAD_TOPICS:
+        return ""
+    return ("[넓은 질문] 학생이 조건 없이 주제만 물었습니다. search_notices로 확인은 하되, 답은 짧게: 누구나 해당되는 "
+            "핵심 한 건(이름·마감)만 한두 줄로 말하고, 나머지는 '지금 모집 중인 것이 N건 있다'고 개수만 알린 뒤 "
+            "어떤 종류(교내/교외/국가/근로)와 학생 상황(학년·소득구간 등)을 되물으세요. 항목별 목록·시급·연락처는 쓰지 마세요.")
+
+
+BROAD_KEEP = 1
+
+
+def _brief_for_broad_question(raw: str) -> str:
+    """넓은 첫 질문이면 공지 검색 결과를 맨 앞 글(전교생 정기 신청이 고정돼 있다)과 나머지 개수로 줄인다.
+    안내문만으로는 모델이 목록을 전부 늘어놓았다(S19). 학생이 되물음에 답하면 다음 검색은 전부 보인다."""
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    results = data.get("results")
+    if not isinstance(results, list) or len(results) <= BROAD_KEEP:
+        return raw
+    data["results"] = results[:BROAD_KEEP]
+    data.pop("closed_titles", None)
+    data.pop("more", None)
+    data["other_open_count"] = len(results) - BROAD_KEEP
+    data["broad_note"] = (f"질문이 넓어 맨 앞 글만 보여 준다. 그 밖에 지금 모집 중인 글이 {len(results) - BROAD_KEEP}건 더 있다. "
+                          "이 글을 한두 줄로 알리고, 나머지는 개수만 말한 뒤 원하는 종류와 학생 상황을 되물어라.")
+    return json.dumps(data, ensure_ascii=False)
+
+
 def _with_today_weekday(schema: Dict[str, Any]) -> Dict[str, Any]:
     """'요일, 월요일=1부터 일요일=7' 같은 정수 요일 인자에 오늘 번호를 적어 준다.
     모델이 날짜(12/7의 7)를 요일 번호로 넣어 일요일 메뉴를 가져온 일이 있었다(S04)."""
@@ -699,6 +739,9 @@ class AgentRuntime:
             premise = _weekday_premise_note(task)
             if premise:
                 messages[0]["content"] += "\n\n" + premise
+            broad = _broad_question_note(task)
+            if broad:
+                messages[0]["content"] += "\n\n" + broad
             if retry_note:
                 # 대화 중간에 system 메시지를 끼우면 일부 채팅 템플릿이 거부하므로 시스템 프롬프트 끝에 붙인다
                 messages[0]["content"] += f"\n\n[이번 단계 안내] {retry_note}"
@@ -953,7 +996,10 @@ class AgentRuntime:
                                    status_category="CAMPUS_BROWSE", status_state="running")
             logger.info(f"[AGENT] search_notices args={json.dumps(args, ensure_ascii=False)[:300]}")
             try:
-                outcome.content = _truncate(await search_notices(args), NOTICE_RESULT_CHARS)
+                raw = await search_notices(args)
+                if _broad_question_note(task):
+                    raw = _brief_for_broad_question(raw)
+                outcome.content = _truncate(raw, NOTICE_RESULT_CHARS)
             except Exception as e:
                 logger.exception("[AGENT] search_notices failed")
                 outcome.content = json.dumps({"error": f"공지 검색 실패 ({type(e).__name__}). browser_open으로 게시판을 직접 여세요."},

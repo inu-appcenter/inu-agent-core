@@ -164,6 +164,9 @@ def extract_library_article(raw: str) -> str:
 
 def _alternatives(token: str) -> List[str]:
     alts = [token]
+    # 게시판 말머리는 '[교외장학]'처럼 '금' 없이 쓰므로 '교외장학금'도 '교외장학'으로 찾는다(S30)
+    if token.endswith("장학금") and len(token) > 3:
+        alts.append(token[:-1])
     for key, extra in _SYNONYMS:
         if key in token:
             alts.extend(extra)
@@ -531,7 +534,10 @@ class NoticeSearcher:
             dl = it["deadline"]
             posted = it["posted"] or date.min
             group = 0 if dl else (1 if (today - posted).days <= 60 else 2)
-            return (group, dl or date.max, -it["score"], -posted.toordinal())
+            # 제목에 검색어가 그대로 있는 글(점수 3 이상)을 본문에만 걸린 글보다 앞에 둔다.
+            # 마감 표기가 없는 '[교외장학] 협성장학생' 글이 본문만 걸린 마감 글들에 밀려 빠진 일이 있었다(S30)
+            strong = 0 if it["score"] >= 3 else 1
+            return (strong, group, dl or date.max, -it["score"], -posted.toordinal())
 
         open_items.sort(key=order)
         # 게시판을 여러 개 넣었으면 게시판마다 가장 잘 맞는 글을 맨 앞에 하나씩 둔다.
@@ -592,7 +598,9 @@ class NoticeSearcher:
             if pages:
                 head["pages"] = list(pages)
                 head["pages_note"] = ("pages는 이 주제의 고정 안내 페이지(시간표·시설·학사일정) 내용이다. "
-                                      "공지보다 이 내용을 먼저 보고, 답에 쓰면 그 url을 출처로 준다.")
+                                      "공지보다 이 내용을 먼저 보고, 답에 쓰면 그 url을 출처로 준다. "
+                                      "results에 이 주제의 운행·운영 기간 공지(학기 운행 안내 등)가 있으면 그 기간이 언제 끝나는지"
+                                      "(예: ~12/14(월)까지)와 빠지는 기간(보강기간·방학 등)을 시간표와 함께 꼭 알린다.")
             if added_sites:
                 head["dept_sites"] = added_sites
             result = {**head, **result}
