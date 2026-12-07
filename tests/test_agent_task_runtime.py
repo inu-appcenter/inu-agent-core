@@ -469,3 +469,17 @@ def test_made_up_confirmation_tool_name_maps_to_the_real_mutation_tool():
     assert tool is not None and "외박" in tool.rule.title
     # 일반적인 말만 있으면 짐작하지 않는다
     assert _closest_mutation_tool("apply", "신청 진행") is None
+
+
+def test_unverified_menu_paths_are_replaced_but_seen_ones_kept():
+    from app.agent.runtime import _MenuPathGuard, _check_menu_line, _norm_menu
+    seen = _norm_menu("고지서: 포털 로그인 > 통합정보시스템 > 학사행정 > 등록 > 등록금고지서(계절학기)")
+    made_up = "로그인하신 후, **종합정보시스템(ERP) > 개인학적조회 > 성적·이수·졸업** 메뉴에서 확인하세요."
+    assert _check_menu_line(made_up, seen) == "로그인하신 후, 관련 메뉴에서 확인하세요."
+    kept = "* **포털 로그인 > 통합정보시스템 > 학사행정 > 등록 > 등록금고지서(계절학기)**"
+    assert _check_menu_line(kept, seen) == kept
+    for other in ("| a > b | c > d |", "점수 3 > 2 > 1", "> 인용 > 문단", "포털 > 성적조회"):
+        assert _check_menu_line(other, seen) == other
+    guard = _MenuPathGuard("")
+    out = "".join(guard.feed(c) for c in ["안녕\n포털 > 학사정", "보 > 시간표 조회 메뉴", "를 보세요\n끝"]) + guard.flush()
+    assert out == "안녕\n관련 메뉴를 보세요\n끝"

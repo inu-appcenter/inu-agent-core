@@ -205,6 +205,70 @@ class _TokenSanitizer:
         return held if held == "<" or held in _CALL_PREFIXES else held.replace("<|", "")
 
 
+_MENU_SPLIT_RE = re.compile(r"\s*(?:>|›|＞)\s*")
+_MENU_TAIL_STOP_RE = re.compile(r"\*\*|`| 메뉴|에서|으로|로 |을 |를 |,|\.|$")
+
+
+def _norm_menu(text: str) -> str:
+    return re.sub(r"[\s*`'\"‘’“”]", "", text or "")
+
+
+def _check_menu_line(line: str, evidence: str) -> str:
+    """'포털 > 학사정보 > 시간표 조회'처럼 메뉴 경로가 든 줄에서, 이번 턴 도구 결과에 없는 경로를 '관련 메뉴'로 바꾼다.
+    모델이 확인하지 않은 메뉴 경로를 지어내는 일이 프롬프트 규칙만으로는 막히지 않았다."""
+    if line.count(">") + line.count("›") + line.count("＞") < 2 or "|" in line or "<" in line:
+        return line
+    parts = _MENU_SPLIT_RE.split(line)
+    if len(parts) < 3 or not parts[0].strip() or any(not p.strip() or len(p.strip()) > 40 for p in parts[1:-1]):
+        return line
+    last = parts[-1]
+    lead_marks = re.match(r"^[*`\s]*", last).group(0)
+    m = _MENU_TAIL_STOP_RE.search(last, len(lead_marks))
+    head, rest = last[: m.start()], last[m.start():]
+    pieces = [p for p in parts[1:-1]] + ([head] if head.strip(" *`") else [])
+    if not all(re.search(r"[가-힣A-Za-z]", p) for p in parts[1:-1]):
+        return line
+    if all(_norm_menu(p) and _norm_menu(p) in evidence for p in pieces):
+        return line
+    first = parts[0]
+    cut = max(first.rfind(" "), first.rfind(","), first.rfind(":"))
+    lead = first[: cut + 1]
+    rest = re.sub(r"^(?:\*\*|`)*(?:\s*메뉴)?", "", rest)
+    return f"{lead}관련 메뉴{rest}"
+
+
+class _MenuPathGuard:
+    """스트리밍 답변을 줄 단위로 붙잡아 _check_menu_line으로 거른다."""
+
+    def __init__(self, evidence: str) -> None:
+        self._evidence = _norm_menu(evidence)
+        self._line = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._line += chunk
+        if "\n" not in self._line:
+            return ""
+        done, self._line = self._line.rsplit("\n", 1)
+        return "\n".join(_check_menu_line(l, self._evidence) for l in done.split("\n")) + "\n"
+
+    def flush(self) -> str:
+        line, self._line = self._line, ""
+        return _check_menu_line(line, self._evidence) if line else ""
+
+
+def _turn_evidence(task: AgentTask) -> str:
+    """이번 사용자 턴의 도구 결과 글(메뉴 경로 확인용)."""
+    parts: List[str] = []
+    for m in reversed(task.messages):
+        if m.get("role") == "user":
+            break
+        if m.get("role") == "tool":
+            parts.append(str(m.get("content") or ""))
+    return "\n".join(parts)
+
+
 def _parse_leaked_calls(content: str, valid_names: set) -> tuple:
     """Gemma 템플릿 형식 'call:name{key:<|"|>값<|"|>,n:3}'이 글자로 나온 경우 실제 도구 호출로 바꾼다.
     (도구 호출 목록, 호출 앞의 설명 글) — 못 바꾸면 ([], content)."""
@@ -552,6 +616,7 @@ class AgentRuntime:
             response = None
             streamed_content = False
             sanitizer = _TokenSanitizer()
+            menu_guard = _MenuPathGuard(_turn_evidence(task))
             try:
                 async for event_type, data in llm_client.stream_chat_with_tools(
                     messages=messages, tools=tool_schemas, tool_choice="auto", temperature=0.1,
@@ -560,12 +625,12 @@ class AgentRuntime:
                         yield AgentStreamEvent(event_type="THINKING", thinking=data)
                     elif event_type == "content_chunk" and data:
                         streamed_content = True
-                        visible = sanitizer.feed(data)
+                        visible = menu_guard.feed(sanitizer.feed(data))
                         if visible:
                             yield AgentStreamEvent(event_type="TOKEN", content=visible)
                     elif event_type == "done":
                         response = data
-                tail = sanitizer.flush()
+                tail = menu_guard.feed(sanitizer.flush()) + menu_guard.flush()
                 if tail:
                     yield AgentStreamEvent(event_type="TOKEN", content=tail)
             except Exception as e:
@@ -605,6 +670,10 @@ class AgentRuntime:
                 )
                 continue
             content = _SPECIAL_TOKEN_RE.sub("", content).strip() if _SPECIAL_TOKEN_RE.search(content) else content
+            if not tool_calls and content:
+                # 화면에 보낸 것과 같게 저장한다(확인 안 된 메뉴 경로는 '관련 메뉴'로)
+                evidence = _norm_menu(_turn_evidence(task))
+                content = "\n".join(_check_menu_line(l, evidence) for l in content.split("\n"))
 
             if not tool_calls:
                 if content.strip():
@@ -1167,12 +1236,13 @@ class AgentRuntime:
         messages.append({"role": "system", "content": note + " 도구는 더 호출할 수 없으니 call: 형식을 쓰지 말고 답변 글만 쓰세요."})
         chunks: List[str] = []
         sanitizer = _TokenSanitizer()  # 도구 호출 형식이 글자로 새어 나와도 화면에는 내보내지 않는다
+        menu_guard = _MenuPathGuard(_turn_evidence(task))
         async for token in llm_client.stream_chat(messages=messages):
-            visible = sanitizer.feed(token)
+            visible = menu_guard.feed(sanitizer.feed(token))
             if visible:
                 chunks.append(visible)
                 yield AgentStreamEvent(event_type="TOKEN", content=visible)
-        tail = sanitizer.flush()
+        tail = menu_guard.feed(sanitizer.flush()) + menu_guard.flush()
         if tail:
             chunks.append(tail)
             yield AgentStreamEvent(event_type="TOKEN", content=tail)
