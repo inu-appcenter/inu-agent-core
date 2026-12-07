@@ -41,6 +41,7 @@ from app.agent.browser.controller import (
     BrowserController,
     browser_tool_schemas,
 )
+from app.agent.dates import today_kst
 from app.agent.notice_search import SEARCH_NOTICES, search_notices, search_notices_schema
 from app.agent.prompts import build_agent_system_prompt
 from app.agent.state import (
@@ -139,6 +140,138 @@ def build_run_context(client: str, client_context: Optional[Dict[str, Any]], que
     )
 
 
+_SAID_WEEKDAY_RE = re.compile(r"오늘\s*(?:은|이|이 |는)?\s*([월화수목금토일])요일")
+
+
+def _weekday_premise_note(task: AgentTask) -> str:
+    """학생이 '오늘 일요일'처럼 실제와 다른 요일을 말하면 바로잡으라는 안내(S04)."""
+    last = next((str(m.get("content") or "") for m in reversed(task.messages) if m.get("role") == "user"), "")
+    m = _SAID_WEEKDAY_RE.search(last)
+    if not m:
+        return ""
+    today = today_kst()
+    actual = "월화수목금토일"[today.weekday()]
+    if m.group(1) == actual:
+        return ""
+    return (f"[날짜 주의] 학생은 오늘을 {m.group(1)}요일이라고 했지만 실제 오늘은 {today.isoformat()}({actual})입니다. "
+            f"답 첫 문장에서 이를 바로잡고, 메뉴·운영 여부 등은 실제 오늘({actual}요일) 기준으로 답하세요.")
+
+
+_BROAD_TOPICS = ("장학금", "장학", "근로", "근로장학", "국가근로", "공지", "공지사항", "행사", "프로그램", "모집", "교외장학금", "교내장학금")
+_BROAD_FILLER_RE = re.compile(r"[\s?!.~]|알려\s*줘|알려\s*주세요|뭐\s*있어|뭐\s*있나요|있어|있나요|정보|좀|요$")
+
+
+def _broad_question_note(task: AgentTask) -> str:
+    """'장학금 알려줘'처럼 조건 없이 주제만 던진 첫 질문이면 목록을 다 늘어놓지 말고 되물으라는 안내(S19).
+    프롬프트 규칙만으로는 모델이 목록을 전부 쏟아냈다."""
+    if _user_turn(task) != 1:
+        return ""
+    last = next((str(m.get("content") or "") for m in reversed(task.messages) if m.get("role") == "user"), "")
+    core = _BROAD_FILLER_RE.sub("", last)
+    if core not in _BROAD_TOPICS:
+        return ""
+    return ("[넓은 질문] 학생이 조건 없이 주제만 물었습니다. search_notices로 확인은 하되, 답은 짧게: 누구나 해당되는 "
+            "핵심 한 건(이름·마감)만 한두 줄로 말하고, 나머지는 '지금 모집 중인 것이 N건 있다'고 개수만 알린 뒤 "
+            "어떤 종류(교내/교외/국가/근로)와 학생 상황(학년·소득구간 등)을 되물으세요. 항목별 목록·시급·연락처는 쓰지 마세요.")
+
+
+BROAD_KEEP = 1
+
+
+def _brief_for_broad_question(raw: str) -> str:
+    """넓은 첫 질문이면 공지 검색 결과를 맨 앞 글(전교생 정기 신청이 고정돼 있다)과 나머지 개수로 줄인다.
+    안내문만으로는 모델이 목록을 전부 늘어놓았다(S19). 학생이 되물음에 답하면 다음 검색은 전부 보인다."""
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    results = data.get("results")
+    if not isinstance(results, list) or len(results) <= BROAD_KEEP:
+        return raw
+    data["results"] = results[:BROAD_KEEP]
+    data.pop("closed_titles", None)
+    data.pop("more", None)
+    data["other_open_count"] = len(results) - BROAD_KEEP
+    data["broad_note"] = (f"질문이 넓어 맨 앞 글만 보여 준다. 그 밖에 지금 모집 중인 글이 {len(results) - BROAD_KEEP}건 더 있다. "
+                          "이 글을 한두 줄로 알리고, 나머지는 개수만 말한 뒤 원하는 종류와 학생 상황을 되물어라.")
+    return json.dumps(data, ensure_ascii=False)
+
+
+def _with_today_weekday(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """'요일, 월요일=1부터 일요일=7' 같은 정수 요일 인자에 오늘 번호를 적어 준다.
+    모델이 날짜(12/7의 7)를 요일 번호로 넣어 일요일 메뉴를 가져온 일이 있었다(S04)."""
+    props = ((schema.get("function") or {}).get("parameters") or {}).get("properties") or {}
+    day = props.get("day")
+    if not isinstance(day, dict) or day.get("type") != "integer" or "요일" not in str(day.get("description", "")):
+        return schema
+    today = today_kst()
+    note = (f" 날짜가 아니라 요일 번호입니다. 오늘은 {today.month}월 {today.day}일 "
+            f"{'월화수목금토일'[today.weekday()]}요일 = {today.weekday() + 1}.")
+    out = json.loads(json.dumps(schema))
+    out["function"]["parameters"]["properties"]["day"]["description"] = str(day.get("description", "")) + note
+    return out
+
+
+_QUESTION_WORDS = {"언제", "어떻게", "어디", "어디서", "뭐야", "뭐", "무엇", "몇시", "얼마", "있어", "없어", "알려줘", "알려", "해줘", "그럼", "그거", "누가", "누구", "지원할수있", "할수있", "있나"}
+_ENDINGS = ("하는건", "하는거", "하는", "해야", "인데", "는건", "는거", "은", "는", "이", "가", "을", "를", "에", "도", "야", "어", "아", "해", "줘", "요", "까", "지", "냐", "니")
+
+
+def _content_words(text: str) -> List[str]:
+    words: List[str] = []
+    for w in re.findall(r"[가-힣A-Za-z0-9]{2,}", text):
+        if w in _QUESTION_WORDS:
+            continue
+        for end in _ENDINGS:
+            if w.endswith(end) and len(w) - len(end) >= 2:
+                w = w[: -len(end)]
+                break
+        if len(w) >= 2 and w not in _QUESTION_WORDS and w not in words:
+            words.append(w)
+    return words
+
+
+def _followup_search_args(task: AgentTask) -> Dict[str, Any]:
+    """'택배실 정리하는건 언제 버려?' → keywords ['택배실 정리'] 비슷하게, 앞서 쓴 게시판으로."""
+    users = [str(m.get("content") or "") for m in task.messages if m.get("role") == "user"]
+    last = users[-1] if users else ""
+    words = _content_words(last)
+    if len(words) < 2 and len(users) > 1:
+        # '접수는 어떻게 해?'처럼 대상이 빠진 질문은 바로 앞 질문의 대상(협성장학금)을 붙인다(S30)
+        prev = _content_words(users[-2])
+        if prev and prev[0] not in words:
+            words.insert(0, prev[0])
+    boards: List[str] = []
+    for m in reversed(task.messages):
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            if fn.get("name") != SEARCH_NOTICES:
+                continue
+            a = fn.get("arguments")
+            if isinstance(a, str):
+                try:
+                    a = json.loads(a)
+                except ValueError:
+                    a = {}
+            boards = list((a or {}).get("boards") or [])
+            break
+        if boards:
+            break
+    keywords = [" ".join(words[:2])] + words[:3] if len(words) > 1 else words[:1]
+    return {"keywords": [k for k in keywords if k] or [last[:20]], "boards": boards or ["전체"], "read_top": 2}
+
+
+def _fix_said_weekday_arg(task: AgentTask, args: Dict[str, Any]) -> Dict[str, Any]:
+    """학생이 '오늘 일요일'이라고 잘못 말해 모델이 day=7(일)로 부르면 실제 오늘 요일 번호로 바꾼다(S04)."""
+    if not isinstance(args, dict) or not isinstance(args.get("day"), int) or not _weekday_premise_note(task):
+        return args
+    last = next((str(m.get("content") or "") for m in reversed(task.messages) if m.get("role") == "user"), "")
+    m = _SAID_WEEKDAY_RE.search(last)
+    said = "월화수목금토일".index(m.group(1)) + 1 if m else None
+    if args["day"] != said:
+        return args
+    return {**args, "day": today_kst().weekday() + 1}
+
+
 def _user_turn(task: AgentTask) -> int:
     return sum(1 for m in task.messages if m.get("role") == "user")
 
@@ -203,6 +336,76 @@ class _TokenSanitizer:
         if self.muted:
             return ""
         return held if held == "<" or held in _CALL_PREFIXES else held.replace("<|", "")
+
+
+# 확인 없이 '없다'고 하는 답 (도구를 안 부른 턴에서만 본다)
+_UNCHECKED_NO_RE = re.compile(r"찾지 못했|찾을 수 없|확인되지 않|확인되는 .{0,10}없|공지(사항)?(는|가|이)? 없|올라오지 않았|확인하지 못했"
+                              # 앞 턴 결과(본문이 잘린 요약)만 보고 "공지에 안 나와 있다"고 하는 경우(S30)
+                              r"|생략되어|(명시|요약|안내|기재)되어 있지 않|나와 있지 않|적혀 있지 않|요약본|첨부(파일|된|한)?.{0,15}확인")
+
+
+_MENU_SPLIT_RE = re.compile(r"\s*(?:>|›|＞)\s*")
+_MENU_TAIL_STOP_RE = re.compile(r"\*\*|`| 메뉴|에서|으로|로 |을 |를 |,|\.|$")
+
+
+def _norm_menu(text: str) -> str:
+    return re.sub(r"[\s*`'\"‘’“”]", "", text or "")
+
+
+def _check_menu_line(line: str, evidence: str) -> str:
+    """'포털 > 학사정보 > 시간표 조회'처럼 메뉴 경로가 든 줄에서, 이번 턴 도구 결과에 없는 경로를 '관련 메뉴'로 바꾼다.
+    모델이 확인하지 않은 메뉴 경로를 지어내는 일이 프롬프트 규칙만으로는 막히지 않았다."""
+    if line.count(">") + line.count("›") + line.count("＞") < 2 or "|" in line or "<" in line:
+        return line
+    parts = _MENU_SPLIT_RE.split(line)
+    if len(parts) < 3 or not parts[0].strip() or any(not p.strip() or len(p.strip()) > 40 for p in parts[1:-1]):
+        return line
+    last = parts[-1]
+    lead_marks = re.match(r"^[*`\s]*", last).group(0)
+    m = _MENU_TAIL_STOP_RE.search(last, len(lead_marks))
+    head, rest = last[: m.start()], last[m.start():]
+    pieces = [p for p in parts[1:-1]] + ([head] if head.strip(" *`") else [])
+    if not all(re.search(r"[가-힣A-Za-z]", p) for p in parts[1:-1]):
+        return line
+    if all(_norm_menu(p) and _norm_menu(p) in evidence for p in pieces):
+        return line
+    first = parts[0]
+    cut = max(first.rfind(" "), first.rfind(","), first.rfind(":"))
+    lead = first[: cut + 1]
+    rest = re.sub(r"^(?:\*\*|`)*(?:\s*메뉴)?", "", rest)
+    return f"{lead}관련 메뉴{rest}"
+
+
+class _MenuPathGuard:
+    """스트리밍 답변을 줄 단위로 붙잡아 _check_menu_line으로 거른다."""
+
+    def __init__(self, evidence: str) -> None:
+        self._evidence = _norm_menu(evidence)
+        self._line = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._line += chunk
+        if "\n" not in self._line:
+            return ""
+        done, self._line = self._line.rsplit("\n", 1)
+        return "\n".join(_check_menu_line(l, self._evidence) for l in done.split("\n")) + "\n"
+
+    def flush(self) -> str:
+        line, self._line = self._line, ""
+        return _check_menu_line(line, self._evidence) if line else ""
+
+
+def _turn_evidence(task: AgentTask) -> str:
+    """이번 사용자 턴의 도구 결과 글(메뉴 경로 확인용)."""
+    parts: List[str] = []
+    for m in reversed(task.messages):
+        if m.get("role") == "user":
+            break
+        if m.get("role") == "tool":
+            parts.append(str(m.get("content") or ""))
+    return "\n".join(parts)
 
 
 def _parse_leaked_calls(content: str, valid_names: set) -> tuple:
@@ -273,12 +476,35 @@ def _did_work_this_turn(task: AgentTask) -> bool:
 _NO_DEVICE_RESULT = json.dumps({
     "error": "NO_DEVICE",
     "note": "이 작업은 사용자 단말기(인천대 에이전트 확장 프로그램 또는 앱)에서만 실행됩니다. 지금은 연결된 단말기가 없어 실행할 수 없습니다. "
-            "승인을 요청하지 말고, 확장 프로그램 설치·포털 계정 연동 방법과 사용자가 직접 신청할 수 있는 경로를 안내하세요.",
+            "승인을 요청하지 말고, 확장 프로그램 설치·포털 계정 연동 방법과, 도구 결과·사이트 가이드에서 확인한 직접 신청 경로만 안내하세요(메뉴 경로를 지어내지 마세요).",
 }, ensure_ascii=False)
 
 
 def _needs_missing_device(rt: "RunContext", tool: Any) -> bool:
     return isinstance(tool, ClientActionTool) and not rt.has_action_runner
+
+
+_GENERIC_WORDS = {"신청", "취소", "조회", "작업", "요청", "진행", "처리", "변경"}
+
+
+def _closest_mutation_tool(name: str, title: str) -> Optional[ClientActionTool]:
+    """'생활관 외박 신청' 같은 카드 제목·지어낸 도구 이름에 맞는 실제 변경(MUTATION) 도구 하나. 애매하면 None."""
+    words = set(re.findall(r"[가-힣]{2,}", f"{title} {name}"))
+    key_words = words - _GENERIC_WORDS
+    if not key_words:
+        return None
+    scored = []
+    for t in tool_registry.list_tools():
+        if not isinstance(t, ClientActionTool) or not str(getattr(t.rule, "action_type", "")).endswith("MUTATION"):
+            continue
+        text = f"{t.rule.title} {t.rule.description}"
+        hits = [w for w in key_words if w in text]
+        if hits:
+            scored.append((len(hits) + sum(w in text for w in words & _GENERIC_WORDS), t))
+    scored.sort(key=lambda x: -x[0])
+    if not scored or (len(scored) > 1 and scored[0][0] == scored[1][0]):
+        return None
+    return scored[0][1]
 
 
 def _has_intent_credit(task: AgentTask) -> bool:
@@ -494,6 +720,7 @@ class AgentRuntime:
         steps = 0
         retry_note = ""
         retried_broken_call = False
+        retried_unchecked_no = False
         repeat_counts: Dict[str, int] = {}
         consecutive_browser_steps = 0
         while True:
@@ -516,11 +743,18 @@ class AgentRuntime:
             domain_tools = await self._select_tools(task, rt)
             tool_schemas = (
                 control_tool_schemas() + [search_notices_schema()] + browser_tool_schemas()
-                + [t.get_schema() for t in domain_tools]
+                + [_with_today_weekday(t.get_schema()) for t in domain_tools]
             )
             messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
             messages += self._prompt_messages(task)
 
+            tool_choice = "auto"
+            premise = _weekday_premise_note(task)
+            if premise:
+                messages[0]["content"] += "\n\n" + premise
+            broad = _broad_question_note(task)
+            if broad:
+                messages[0]["content"] += "\n\n" + broad
             if retry_note:
                 # 대화 중간에 system 메시지를 끼우면 일부 채팅 템플릿이 거부하므로 시스템 프롬프트 끝에 붙인다
                 messages[0]["content"] += f"\n\n[이번 단계 안내] {retry_note}"
@@ -529,21 +763,29 @@ class AgentRuntime:
             response = None
             streamed_content = False
             sanitizer = _TokenSanitizer()
+            menu_guard = _MenuPathGuard(_turn_evidence(task))
+            # 이어지는 질문의 첫 답은 잠시 붙잡는다: 도구 없이 "없다/찾지 못했다"로 답하면 버리고 다시 찾게 한다(S26)
+            hold = (not retried_unchecked_no and _user_turn(task) > 1 and not _turn_evidence(task).strip())
+            held: List[str] = []
             try:
                 async for event_type, data in llm_client.stream_chat_with_tools(
-                    messages=messages, tools=tool_schemas, tool_choice="auto", temperature=0.1,
+                    messages=messages, tools=tool_schemas, tool_choice=tool_choice, temperature=0.1,
                 ):
                     if event_type == "thinking_chunk" and data:
                         yield AgentStreamEvent(event_type="THINKING", thinking=data)
                     elif event_type == "content_chunk" and data:
                         streamed_content = True
-                        visible = sanitizer.feed(data)
-                        if visible:
+                        visible = menu_guard.feed(sanitizer.feed(data))
+                        if visible and hold:
+                            held.append(visible)
+                        elif visible:
                             yield AgentStreamEvent(event_type="TOKEN", content=visible)
                     elif event_type == "done":
                         response = data
-                tail = sanitizer.flush()
-                if tail:
+                tail = menu_guard.feed(sanitizer.flush()) + menu_guard.flush()
+                if tail and hold:
+                    held.append(tail)
+                elif tail:
                     yield AgentStreamEvent(event_type="TOKEN", content=tail)
             except Exception as e:
                 logger.warning(f"[AGENT_TASK] streaming step failed: {e}; trying non-streaming")
@@ -582,6 +824,22 @@ class AgentRuntime:
                 )
                 continue
             content = _SPECIAL_TOKEN_RE.sub("", content).strip() if _SPECIAL_TOKEN_RE.search(content) else content
+            if hold:
+                if not tool_calls and _UNCHECKED_NO_RE.search(content):
+                    # 모델에게 다시 찾으라고 해도(도구 강제 포함) 앞 결과로 답하는 일이 있어, 서버가 이번 질문으로 직접 찾는다
+                    args = _followup_search_args(task)
+                    logger.warning(f"[AGENT_TASK] 'not found' answer without a tool call this turn in task={task.task_id}; "
+                                   f"searching first: {args}")
+                    retried_unchecked_no = True
+                    tool_calls = self._assign_call_ids({"tool_calls": [
+                        {"type": "function", "function": {"name": SEARCH_NOTICES, "arguments": args}}]})
+                    content, held = "", []
+                if held:
+                    yield AgentStreamEvent(event_type="TOKEN", content="".join(held))
+            if not tool_calls and content:
+                # 화면에 보낸 것과 같게 저장한다(확인 안 된 메뉴 경로는 '관련 메뉴'로)
+                evidence = _norm_menu(_turn_evidence(task))
+                content = "\n".join(_check_menu_line(l, evidence) for l in content.split("\n"))
 
             if not tool_calls:
                 if content.strip():
@@ -710,11 +968,18 @@ class AgentRuntime:
                 bound_name and bound_name not in CONTROL_TOOL_NAMES and tool_registry.get_tool(bound_name) is not None
             )
             if not known:
-                outcome.content = json.dumps(
-                    {"error": f"승인 후 실행할 도구 '{bound_name}'를 찾을 수 없습니다. 올바른 도구 이름으로 다시 요청하세요."},
-                    ensure_ascii=False,
-                )
-                return
+                # 모델이 도구 이름을 지어내는 일이 있다(검색으로 고른 도구 목록에 그 작업 도구가 없을 때).
+                # 카드 제목·이름으로 실제 변경 도구를 찾아 이어 쓰고, 없으면 내부 사정을 말하지 말라고 알린다.
+                match = _closest_mutation_tool(bound_name, str(args.get("title") or ""))
+                if match is None:
+                    outcome.content = json.dumps({
+                        "error": f"'{bound_name}' 작업 도구가 없습니다.",
+                        "note": "이 작업은 대신 처리할 수 없습니다. 사용자에게 도구 이름이나 '도구를 찾지 못했다' 같은 내부 사정은 말하지 말고, "
+                                "지금은 대신 처리할 수 없다고 한 뒤 확인된 공식 경로나 문의처만 안내하세요.",
+                    }, ensure_ascii=False)
+                    return
+                logger.info(f"[AGENT] request_confirmation tool '{bound_name}' → '{match.name}'")
+                bound_name = match.name
             if bound_name not in BROWSER_TOOL_NAMES and _needs_missing_device(rt, tool_registry.get_tool(bound_name)):
                 outcome.content = _NO_DEVICE_RESULT
                 return
@@ -744,7 +1009,10 @@ class AgentRuntime:
                                    status_category="CAMPUS_BROWSE", status_state="running")
             logger.info(f"[AGENT] search_notices args={json.dumps(args, ensure_ascii=False)[:300]}")
             try:
-                outcome.content = _truncate(await search_notices(args), NOTICE_RESULT_CHARS)
+                raw = await search_notices(args)
+                if _broad_question_note(task):
+                    raw = _brief_for_broad_question(raw)
+                outcome.content = _truncate(raw, NOTICE_RESULT_CHARS)
             except Exception as e:
                 logger.exception("[AGENT] search_notices failed")
                 outcome.content = json.dumps({"error": f"공지 검색 실패 ({type(e).__name__}). browser_open으로 게시판을 직접 여세요."},
@@ -903,6 +1171,7 @@ class AgentRuntime:
         summary_parts: List[str] = []
         raw_last: Any = None
         dispatched = None
+        args = _fix_said_weekday_arg(task, args)
 
         async for res in orchestrator._execute_tool(
             tool=tool,
@@ -1099,7 +1368,7 @@ class AgentRuntime:
             code = str(error_code or "").upper()
             result: Dict[str, Any] = {"success": False, "error_code": code or None, "error_message": error_message}
             if code in ("AUTH_REQUIRED", "NO_CREDENTIALS"):
-                result["hint"] = "사용자 포털 계정 연동이 필요합니다. 연동 후 다시 요청하도록 짧게 안내하세요."
+                result["hint"] = "사용자 포털 계정 연동이 필요합니다. 연동 후 다시 요청하도록 짧게 안내하세요. 포털 메뉴 경로는 확인한 것이 아니면 쓰지 마세요."
                 card = CardSynthesizer.synthesize_for_domain(domain="PORTAL", data="AUTH_REQUIRED", query=query, is_app=rt.is_app)
                 if card:
                     events.append(AgentStreamEvent(event_type="CARD", card=card))
@@ -1137,12 +1406,13 @@ class AgentRuntime:
         messages.append({"role": "system", "content": note + " 도구는 더 호출할 수 없으니 call: 형식을 쓰지 말고 답변 글만 쓰세요."})
         chunks: List[str] = []
         sanitizer = _TokenSanitizer()  # 도구 호출 형식이 글자로 새어 나와도 화면에는 내보내지 않는다
+        menu_guard = _MenuPathGuard(_turn_evidence(task))
         async for token in llm_client.stream_chat(messages=messages):
-            visible = sanitizer.feed(token)
+            visible = menu_guard.feed(sanitizer.feed(token))
             if visible:
                 chunks.append(visible)
                 yield AgentStreamEvent(event_type="TOKEN", content=visible)
-        tail = sanitizer.flush()
+        tail = menu_guard.feed(sanitizer.flush()) + menu_guard.flush()
         if tail:
             chunks.append(tail)
             yield AgentStreamEvent(event_type="TOKEN", content=tail)

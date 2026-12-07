@@ -459,3 +459,110 @@ async def test_select_tools_uses_recent_assistant_history_for_short_followup(mon
     assert "action_portal_get_grade_report" in names
 
 
+
+
+def test_made_up_confirmation_tool_name_maps_to_the_real_mutation_tool():
+    from app.agent.runtime import _closest_mutation_tool
+    from app.tools.registry import tool_registry
+    tool_registry.register_client_action_rules()
+    tool = _closest_mutation_tool("dorm_sleepover_apply", "생활관 외박 신청")
+    assert tool is not None and "외박" in tool.rule.title
+    # 일반적인 말만 있으면 짐작하지 않는다
+    assert _closest_mutation_tool("apply", "신청 진행") is None
+
+
+def test_unverified_menu_paths_are_replaced_but_seen_ones_kept():
+    from app.agent.runtime import _MenuPathGuard, _check_menu_line, _norm_menu
+    seen = _norm_menu("고지서: 포털 로그인 > 통합정보시스템 > 학사행정 > 등록 > 등록금고지서(계절학기)")
+    made_up = "로그인하신 후, **종합정보시스템(ERP) > 개인학적조회 > 성적·이수·졸업** 메뉴에서 확인하세요."
+    assert _check_menu_line(made_up, seen) == "로그인하신 후, 관련 메뉴에서 확인하세요."
+    kept = "* **포털 로그인 > 통합정보시스템 > 학사행정 > 등록 > 등록금고지서(계절학기)**"
+    assert _check_menu_line(kept, seen) == kept
+    for other in ("| a > b | c > d |", "점수 3 > 2 > 1", "> 인용 > 문단", "포털 > 성적조회"):
+        assert _check_menu_line(other, seen) == other
+    guard = _MenuPathGuard("")
+    out = "".join(guard.feed(c) for c in ["안녕\n포털 > 학사정", "보 > 시간표 조회 메뉴", "를 보세요\n끝"]) + guard.flush()
+    assert out == "안녕\n관련 메뉴를 보세요\n끝"
+
+
+def test_wrong_weekday_premise_gets_a_correction_note(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from app.agent import runtime as rtm
+    monkeypatch.setattr(rtm, "today_kst", lambda: date(2026, 12, 7))
+    task = SimpleNamespace(messages=[{"role": "user", "content": "오늘 일요일인데 학식 하는데 있음?"}])
+    assert "2026-12-07(월)" in rtm._weekday_premise_note(task)
+    task.messages = [{"role": "user", "content": "오늘 월요일인데 학식 뭐야"}]
+    assert rtm._weekday_premise_note(task) == ""
+
+
+def test_weekday_number_argument_says_what_today_is(monkeypatch):
+    from datetime import date
+    from app.agent import runtime as rtm
+    monkeypatch.setattr(rtm, "today_kst", lambda: date(2026, 12, 7))
+    schema = {"type": "function", "function": {"name": "api_cafeteria", "parameters": {"type": "object", "properties": {
+        "day": {"type": "integer", "description": "요일, 월요일=1부터 일요일=7"}}}}}
+    out = rtm._with_today_weekday(schema)
+    assert out["function"]["parameters"]["properties"]["day"]["description"].endswith("12월 7일 월요일 = 1.")
+    assert schema["function"]["parameters"]["properties"]["day"]["description"] == "요일, 월요일=1부터 일요일=7"
+
+
+def test_followup_search_and_said_weekday_fixes(monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+    from app.agent import runtime as rtm
+    task = SimpleNamespace(messages=[
+        {"role": "user", "content": "기숙사 공지 최근에 뭐 올라왔어?"},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "search_notices", "arguments": {"boards": ["생활원"]}}}]},
+        {"role": "tool", "content": "{}"},
+        {"role": "user", "content": "택배실 정리하는건 언제 버려?"},
+    ])
+    args = rtm._followup_search_args(task)
+    assert args["boards"] == ["생활원"] and args["keywords"][0] == "택배실 정리"
+    assert rtm._UNCHECKED_NO_RE.search("현재 확인되는 공지사항이 없습니다")
+    monkeypatch.setattr(rtm, "today_kst", lambda: date(2026, 12, 7))
+    task = SimpleNamespace(messages=[{"role": "user", "content": "오늘 일요일인데 저녁 뭐 나와"}])
+    assert rtm._fix_said_weekday_arg(task, {"day": 7, "mealType": "DINNER"}) == {"day": 1, "mealType": "DINNER"}
+    assert rtm._fix_said_weekday_arg(task, {"day": 3}) == {"day": 3}
+
+
+def test_bare_topic_question_gets_a_clarify_note():
+    from types import SimpleNamespace
+    from app.agent import runtime as rtm
+    task = SimpleNamespace(messages=[{"role": "user", "content": "장학금 알려줘"}])
+    assert "되물" in rtm._broad_question_note(task)
+    task.messages = [{"role": "user", "content": "교외장학금 지금 모집하는거 있어?"}]
+    assert rtm._broad_question_note(task) == ""
+    task.messages = [{"role": "user", "content": "장학금 알려줘"}, {"role": "assistant", "content": "…"},
+                     {"role": "user", "content": "장학금"}]
+    assert rtm._broad_question_note(task) == ""
+
+
+def test_scholarship_keyword_matches_the_board_prefix_and_title_matches_rank_first():
+    from app.agent.notice_search import _alternatives
+    assert "교외장학" in _alternatives("교외장학금")
+
+
+def test_broad_question_search_result_keeps_only_the_lead_item():
+    import json
+    from app.agent import runtime as rtm
+    raw = json.dumps({"today": "x", "results": [{"title": "국가장학금 1차"}, {"title": "a"}, {"title": "b"}],
+                      "closed_titles": ["c"]}, ensure_ascii=False)
+    out = json.loads(rtm._brief_for_broad_question(raw))
+    assert [r["title"] for r in out["results"]] == ["국가장학금 1차"]
+    assert out["other_open_count"] == 2 and "closed_titles" not in out
+
+
+def test_vague_followup_search_borrows_the_previous_topic():
+    from types import SimpleNamespace
+    from app.agent import runtime as rtm
+    task = SimpleNamespace(messages=[
+        {"role": "user", "content": "교외장학금 지금 모집하는거 있어?"},
+        {"role": "assistant", "content": "…", "tool_calls": [
+            {"function": {"name": "search_notices", "arguments": '{"boards": ["장학금"]}'}}]},
+        {"role": "user", "content": "협성장학금은 누가 지원할수있어?"},
+        {"role": "assistant", "content": "…"},
+        {"role": "user", "content": "접수는 어떻게 해?"}])
+    args = rtm._followup_search_args(task)
+    assert "협성장학금" in args["keywords"] and args["boards"] == ["장학금"]
+    assert rtm._UNCHECKED_NO_RE.search("공지 요약본에는 다른 전형 정보가 생략되어 있습니다")

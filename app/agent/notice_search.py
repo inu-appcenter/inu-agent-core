@@ -60,7 +60,19 @@ DORM_BOARDS = [("생활원-입퇴사", "www.inu.ac.kr", "dorm", 2003), ("생활�
 _BOARD_ALIASES = {"장학": "장학금", "근로": "장학금", "일반/행사/모집": "일반", "행사": "일반", "모집": "일반",
                   "기숙사": "생활원", "dorm": "생활원", "학산도서관": "도서관", "library": "도서관", "공지": "전체", "공지사항": "전체"}
 
-_BBS_PATH_RE = re.compile(r"/bbs/([A-Za-z0-9_]+)/(\d+)/")
+_PINNED_TITLES = [("장학", "국가장학금"), ("근로", "국가근로장학금")]
+
+_TOPIC_BOARDS = [
+    ("계절학기", ["학사", "학점교류"]),
+    ("학점교류", ["학점교류"]),
+    ("장학", ["장학금"]),
+    ("근로", ["장학금"]),
+    ("기숙사", ["생활원"]),
+    ("생활원", ["생활원"]),
+    ("도서관", ["도서관"]),
+]
+
+_BBS_PATH_RE =re.compile(r"/bbs/([A-Za-z0-9_]+)/(\d+)/")
 _ITEM_RE = re.compile(r"<item>(.*?)</item>", re.S)
 _TAG_RE = re.compile(r"<[^>]+>")
 
@@ -152,6 +164,9 @@ def extract_library_article(raw: str) -> str:
 
 def _alternatives(token: str) -> List[str]:
     alts = [token]
+    # 게시판 말머리는 '[교외장학]'처럼 '금' 없이 쓰므로 '교외장학금'도 '교외장학'으로 찾는다(S30)
+    if token.endswith("장학금") and len(token) > 3:
+        alts.append(token[:-1])
     for key, extra in _SYNONYMS:
         if key in token:
             alts.extend(extra)
@@ -198,6 +213,41 @@ def _score(item: Dict[str, Any], queries: List[List[List[str]]],
         elif all(own_site(g) or any(a.replace(" ", "") in allt for a in g) for g in q):
             score += 1
     return score
+
+
+_LIST_ROW_RE = re.compile(
+    r'<a href="(/bbs/[A-Za-z0-9_]+/\d+/\d+/artclView\.do)"[^>]*>\s*<strong>(.*?)</strong>(.*?)(?=<a href="/bbs/|</tbody>)', re.S)
+
+
+def parse_title_search(page: str, host: str, site: str, no: int) -> List[Dict[str, Any]]:
+    """게시판 목록 화면에서 (제목, 주소, 작성자, 작성일)."""
+    items = []
+    for path, title, rest in _LIST_ROW_RE.findall(page or ""):
+        if f"/bbs/{site}/{no}/" not in path:
+            continue
+        rest_text = re.sub(r"\s+", " ", _TAG_RE.sub(" ", rest))
+        dept = re.search(r"작성자\s+(\S+)", rest_text)
+        when = re.search(r"작성일\s+(\d{4})\.(\d{2})\.(\d{2})", rest_text)
+        posted = None
+        if when:
+            try:
+                posted = date(int(when.group(1)), int(when.group(2)), int(when.group(3)))
+            except ValueError:
+                pass
+        items.append({
+            "title": re.sub(r"\s+", " ", html_lib.unescape(_TAG_RE.sub("", title))).strip(),
+            "url": f"https://{host}{path}", "posted": posted, "dept": dept.group(1) if dept else "",
+            "category": "", "excerpt": "",
+        })
+    return items
+
+
+def _title_word(queries: List[List[List[str]]]) -> str:
+    """게시판 제목 검색에 넣을 낱말 하나: 첫 검색어에서 가장 긴(구체적인) 낱말."""
+    if not queries:
+        return ""
+    words = [g[0] for g in queries[0] if g and not dept_site(g[0])]
+    return max(words, key=len) if words else ""
 
 
 def _host(url: str) -> str:
@@ -324,17 +374,36 @@ class NoticeSearcher:
             boards.append((f"{parsed.hostname}{path}", parsed.hostname or "", m.group(1), int(m.group(2))))
         return boards[:MAX_SITE_BOARDS], ""
 
-    async def _rss(self, board: Tuple[str, str, str, int]) -> Tuple[str, List[Dict[str, Any]], str]:
+    async def _title_search(self, board: Tuple[str, str, str, int], word: str) -> List[Dict[str, Any]]:
+        """게시판 자체 제목 검색(화면의 검색 폼과 같은 POST). RSS 200개보다 오래된 글(학기 초 공지 등)을 찾는다."""
+        label, host, site, no = board
+        form = {"srchColumn": "sj", "srchWrd": word, "layout": "", "bbsClSeq": "", "bbsOpenWrdSeq": "",
+                "isViewMine": "false", "page": "1"}
+        page, _err = await self._get_raw(f"https://{host}/bbs/{site}/{no}/artclList.do", {}, form=form)
+        return parse_title_search(page, host, site, no)
+
+    async def _rss(self, board: Tuple[str, str, str, int], word: str = "") -> Tuple[str, List[Dict[str, Any]], str]:
         label, host, site, no = board
         if site == PYXIS:
             return await self._library(label)
-        xml, err = await self._get(f"https://{host}/bbs/{site}/{no}/rssList.do?row={RSS_ROWS}")
+        jobs = [self._get(f"https://{host}/bbs/{site}/{no}/rssList.do?row={RSS_ROWS}")]
+        if word:
+            jobs.append(self._title_search(board, word))
+        got = await asyncio.gather(*jobs)
+        xml, err = got[0]
         items = parse_rss(xml)
+        if word:
+            known = {it["url"].split("?")[0] for it in items}
+            items += [it for it in got[1] if it["url"] not in known]
         if not items and not err:
             err = "글을 읽지 못함"
         for it in items:
             it["board"] = label
             it["host"] = host.lower()
+            # 학과 사이트 RSS도 글 주소를 www.inu.ac.kr로 준다. 같은 글이 학과 사이트에서도 열리니 학과 주소로 바꾼다
+            parsed = urlparse(it["url"])
+            if parsed.hostname and parsed.hostname != host and parsed.path.startswith(f"/bbs/{site}/"):
+                it["url"] = parsed._replace(netloc=host).geturl()
         return label, items, err
 
     async def _library(self, label: str) -> Tuple[str, List[Dict[str, Any]], str]:
@@ -383,11 +452,11 @@ class NoticeSearcher:
             return {"title": title, "url": CALENDAR_URL, "error": "일정을 읽지 못함"}
         return {"title": title, "url": CALENDAR_URL, "text": annotate_dates("\n".join(lines), today)}
 
-    async def _board_items(self, spec: str) -> List[Tuple[str, List[Dict[str, Any]], str]]:
+    async def _board_items(self, spec: str, word: str = "") -> List[Tuple[str, List[Dict[str, Any]], str]]:
         boards, err = await self._resolve_board(spec)
         if not boards:
             return [(spec, [], err)]
-        return list(await asyncio.gather(*(self._rss(b) for b in boards)))
+        return list(await asyncio.gather(*(self._rss(b, word) for b in boards)))
 
     async def search(self, args: Dict[str, Any]) -> str:
         today = today_kst()
@@ -397,7 +466,16 @@ class NoticeSearcher:
         if isinstance(boards, str):
             boards = [b for b in re.split(r"[,\n]", boards) if b.strip()]
         boards = list(dict.fromkeys(str(b) for b in boards))[:MAX_BOARDS]
-        read = max(0, min(int(args.get("read_top") if args.get("read_top") is not None else 3), MAX_READ))
+        # 주제에 맞는 게시판을 모델이 빠뜨려도 함께 훑는다(예: 계절학기 → 타대학 학점교류 모집이 학점교류 게시판에만 있음)
+        raw_words = " ".join(w for q in queries for g in q for w in g)
+        chosen = {_BOARD_ALIASES.get(b, b) for b in boards}
+        for key, extra in _TOPIC_BOARDS:
+            if key in raw_words:
+                for b in extra:
+                    if b not in chosen and len(boards) < MAX_BOARDS:
+                        boards.append(b)
+                        chosen.add(b)
+        read =max(0, min(int(args.get("read_top") if args.get("read_top") is not None else 3), MAX_READ))
         include_closed = bool(args.get("include_closed"))
 
         # 검색어에 학과 이름이 있으면 그 학과 사이트 게시판도 함께 훑는다(학과 공지는 학교 공지에 안 올라온다)
@@ -424,7 +502,7 @@ class NoticeSearcher:
             page_jobs.append(self._calendar(today))
 
         board_groups, pages = await asyncio.gather(
-            asyncio.gather(*(self._board_items(b) for b in boards)), asyncio.gather(*page_jobs))
+            asyncio.gather(*(self._board_items(b, _title_word(queries)) for b in boards)), asyncio.gather(*page_jobs))
         results = [r for group in board_groups for r in group]
         seen, items, board_notes = set(), [], []
         for label, its, err in results:
@@ -440,15 +518,26 @@ class NoticeSearcher:
         open_items, closed_items = [], []
         for it in items:
             dl = latest_deadline(it["title"], today, it["posted"])
+            if dl is None:
+                # 제목에 기한이 없으면 본문 앞부분의 기한으로 순서만 정한다(앞으로 올 날짜만).
+                # 본문 앞부분의 지난 날짜(행사일 등)로 글을 '마감'으로 빼지는 않는다.
+                body_dl = latest_deadline(it["excerpt"], today, it["posted"])
+                if body_dl and body_dl >= today:
+                    dl = body_dl
+                (open_items).append(it)
+            else:
+                (closed_items if dl < today else open_items).append(it)
             it["deadline"] = dl
-            (closed_items if dl and dl < today else open_items).append(it)
 
         def order(it: Dict[str, Any]):
             # 마감 표기가 있는 열린 글을 마감 임박 순으로 → 최근 60일 글 → 오래된 글. 같은 묶음 안에서는 키워드 점수·최신 순
             dl = it["deadline"]
             posted = it["posted"] or date.min
             group = 0 if dl else (1 if (today - posted).days <= 60 else 2)
-            return (group, dl or date.max, -it["score"], -posted.toordinal())
+            # 제목에 검색어가 그대로 있는 글(점수 3 이상)을 본문에만 걸린 글보다 앞에 둔다.
+            # 마감 표기가 없는 '[교외장학] 협성장학생' 글이 본문만 걸린 마감 글들에 밀려 빠진 일이 있었다(S30)
+            strong = 0 if it["score"] >= 3 else 1
+            return (strong, group, dl or date.max, -it["score"], -posted.toordinal())
 
         open_items.sort(key=order)
         # 게시판을 여러 개 넣었으면 게시판마다 가장 잘 맞는 글을 맨 앞에 하나씩 둔다.
@@ -459,6 +548,12 @@ class NoticeSearcher:
                 seen_boards.add(it["board"])
                 leaders.append(it)
         open_items = leaders + [it for it in open_items if it not in leaders]
+        # 전교생 대상 정기 신청(한국장학재단 국가장학금·국가근로 1차 등)은 마감이 멀어도 맨 앞에 둔다(S19)
+        pins = [p for key, p in _PINNED_TITLES if key in raw_words]
+        if pins:
+            pinned = [it for it in open_items if any(p in it["title"].replace(" ", "") for p in pins)
+                      and "신청" in it["title"] and it["deadline"] and it["deadline"] >= today][:2]
+            open_items = pinned + [it for it in open_items if it not in pinned]
         closed_items.sort(key=lambda it: -(it["posted"] or date.min).toordinal())
         limit = max(1, min(int(args.get("max_results") or 15), MAX_RESULTS))
         shown = open_items[:limit]
@@ -472,7 +567,8 @@ class NoticeSearcher:
             out = {
                 "title": annotate_dates(it["title"], today, it["posted"]),
                 "url": it["url"],
-                "posted": annotate_dates(it["posted"].isoformat(), today) if it["posted"] else "",
+                # 작성일은 요일만 붙인다('지남' 표시는 기한과 헷갈린다)
+                "posted": f"{it['posted'].isoformat()}({'월화수목금토일'[it['posted'].weekday()]})" if it["posted"] else "",
                 "dept": it["dept"],
                 "category": it["category"],
                 "board": it["board"],
@@ -502,7 +598,9 @@ class NoticeSearcher:
             if pages:
                 head["pages"] = list(pages)
                 head["pages_note"] = ("pages는 이 주제의 고정 안내 페이지(시간표·시설·학사일정) 내용이다. "
-                                      "공지보다 이 내용을 먼저 보고, 답에 쓰면 그 url을 출처로 준다.")
+                                      "공지보다 이 내용을 먼저 보고, 답에 쓰면 그 url을 출처로 준다. "
+                                      "results에 이 주제의 운행·운영 기간 공지(학기 운행 안내 등)가 있으면 그 기간이 언제 끝나는지"
+                                      "(예: ~12/14(월)까지)와 빠지는 기간(보강기간·방학 등)을 시간표와 함께 꼭 알린다.")
             if added_sites:
                 head["dept_sites"] = added_sites
             result = {**head, **result}
