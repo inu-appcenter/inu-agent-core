@@ -62,6 +62,10 @@ class AgentTask(BaseModel):
     pinned_tools: List[str] = Field(default_factory=list)
     # 에이전트 브라우저 상태 (현재 페이지, 요소 번호, 방문 기록). app/agent/browser 참고
     browser: Dict[str, Any] = Field(default_factory=dict)
+    # 이번 턴의 브라우저 조작 이력 (Playbook 추출용, 입력값 제외)
+    browser_trace: List[Dict[str, Any]] = Field(default_factory=list)
+    # 이번 턴 프롬프트에 힌트로 주입된 Playbook ID 목록
+    injected_playbooks: List[str] = Field(default_factory=list)
     # 사용자가 승인 카드를 거절한 사용자 턴 번호 → 그 턴의 계획은 완료로 표시하지 않는다
     declined_turn: Optional[int] = None
     step_count: int = 0

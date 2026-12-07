@@ -229,6 +229,8 @@ def mutation_reason(state: Dict[str, Any], name: str, args: Dict[str, Any]) -> O
         return f"사이트가 확인을 요청했습니다: {message[:120]}" if message else "사이트가 확인을 요청했습니다"
     if kind == "link" and el.get("href") and not el.get("js"):
         return None  # 일반 링크 이동
+    if el.get("nav"):
+        return None  # 사이트 메뉴 이동(등록/출석인정신청 등)은 화면 열기용이므로 승인 불필요
     if _MUTATION_RE.search(label) and not _SAFE_RE.search(label):
         return f"'{label}' 버튼을 누릅니다"
     if el.get("submit") and _form_method(state, el) == "POST" and not _SAFE_RE.search(label):
@@ -580,7 +582,13 @@ class BrowserController:
             )
         self._set_client_page(data, op)
         note = ""
-        if op == "open_escalated":
+        url_now = str(data.get("url") or "")
+        if "erp.inu.ac.kr" in url_now and not (self.state.get("elements") or []) and len(str(self.state.get("text") or "").strip()) < 50:
+            note = (
+                "통합정보시스템 화면 요소를 읽지 못했습니다. 단말기(인천대 에이전트 확장 프로그램 또는 INTIP 앱)를 "
+                "최신 버전으로 업데이트하면 통합정보시스템 화면을 직접 열 수 있습니다."
+            )
+        elif op == "open_escalated":
             note = "서버에서 할 수 없는 조작이라 사용자 단말기 브라우저로 같은 페이지를 다시 열었습니다. 요소 번호가 바뀌었으니 아래 번호로 다시 시도하세요."
         elif data.get("navigated") is False and op in ("click", "type", "select"):
             note = "페이지 주소는 그대로입니다. 화면 내용이 바뀌었는지 본문을 확인하세요."
@@ -614,7 +622,7 @@ class BrowserController:
             if isinstance(el, dict) and el.get("ref"):
                 elements.append({k: el[k] for k in (
                     "ref", "kind", "name", "href", "value", "options", "checked", "submit",
-                    "formMethod", "field", "disabled", "js", "form",
+                    "formMethod", "field", "disabled", "js", "form", "nav",
                 ) if k in el})
         self._set_page({
             "url": str(data.get("url") or self.state.get("url") or ""),

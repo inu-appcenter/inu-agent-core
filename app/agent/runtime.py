@@ -43,6 +43,7 @@ from app.agent.browser.controller import (
 )
 from app.agent.dates import today_kst
 from app.agent.notice_search import SEARCH_NOTICES, search_notices, search_notices_schema
+from app.agent.playbook import extract_playbook_from_task, format_playbook_hints, playbook_store
 from app.agent.prompts import build_agent_system_prompt
 from app.agent.state import (
     AWAITING_STATUS_BY_KIND,
@@ -638,6 +639,8 @@ class AgentRuntime:
             else:
                 task.messages.append({"role": "user", "content": request.message})
                 task.turn_count += 1
+                task.browser_trace.clear()
+                task.injected_playbooks.clear()
 
             async for ev in self._run_loop(task, rt):
                 yield ev
@@ -727,6 +730,15 @@ class AgentRuntime:
         retried_unchecked_no = False
         repeat_counts: Dict[str, int] = {}
         consecutive_browser_steps = 0
+        playbook_hint_text = ""
+        if not task.injected_playbooks:
+            try:
+                hits = await playbook_store.search(self._retrieval_query(task))
+                if hits:
+                    playbook_hint_text = format_playbook_hints(hits)
+                    task.injected_playbooks = [pb.playbook_id for pb in hits]
+            except Exception as e:
+                logger.warning(f"[AGENT_TASK] playbook search failed: {e}")
         while True:
             over_budget = (
                 steps >= MAX_STEPS_PER_RUN
@@ -759,6 +771,8 @@ class AgentRuntime:
             broad = _broad_question_note(task)
             if broad:
                 messages[0]["content"] += "\n\n" + broad
+            if playbook_hint_text:
+                messages[0]["content"] += "\n\n" + playbook_hint_text
             if retry_note:
                 # 대화 중간에 system 메시지를 끼우면 일부 채팅 템플릿이 거부하므로 시스템 프롬프트 끝에 붙인다
                 messages[0]["content"] += f"\n\n[이번 단계 안내] {retry_note}"
@@ -899,11 +913,16 @@ class AgentRuntime:
                 else:
                     consecutive_browser_steps = 0
 
-                if repeat_counts[call_sig] >= 3 or consecutive_browser_steps >= 6:
+                if repeat_counts[call_sig] >= 3 or consecutive_browser_steps >= 10:
                     logger.warning(
                         f"[AGENT_TASK] loop guard triggered task={task.task_id} sig={call_sig[:120]} "
                         f"repeats={repeat_counts[call_sig]} browser_steps={consecutive_browser_steps}"
                     )
+                    if task.injected_playbooks:
+                        try:
+                            await playbook_store.record_failure(task.injected_playbooks)
+                        except Exception as e:
+                            logger.warning(f"[AGENT_TASK] playbook failure record failed: {e}")
                     async for ev in self._finalize_without_tools(
                         task, rt,
                         note=(
@@ -915,9 +934,12 @@ class AgentRuntime:
                         yield ev
                     return
 
+                prev_url = task.browser.get("url")
                 outcome = CallOutcome()
                 async for ev in self._handle_call(task, rt, tc, outcome):
                     yield ev
+                if task.browser.get("url") != prev_url:
+                    consecutive_browser_steps = 0
                 if outcome.pending is not None:
                     outcome.pending.payload["skipped_call_ids"] = [
                         {"id": later["id"], "name": later["function"]["name"]} for later in tool_calls[idx + 1:]
@@ -1108,6 +1130,22 @@ class AgentRuntime:
             )
             return
         controller = BrowserController(task.browser, rt.browser_caps, task.task_id)
+        el_kind, el_label = None, None
+        if args.get("ref"):
+            ref_id = str(args.get("ref")).strip().strip("[]")
+            for el in task.browser.get("elements") or []:
+                if isinstance(el, dict) and el.get("ref") == ref_id:
+                    el_kind = el.get("kind")
+                    el_label = el.get("name")
+                    break
+        trace_op = name.replace("browser_", "") if name.startswith("browser_") else name
+        trace_entry: Dict[str, Any] = {
+            "op": trace_op,
+            "url": str(args.get("url") or task.browser.get("url") or ""),
+            "element_kind": el_kind,
+            "element_label": el_label,
+            "ok": False,
+        }
         explicit = approved or call_signature(name, {**args, "_url": task.browser.get("url")}) in task.approved_signatures
         status_id = f"browser_{tool_call_id[-8:] if tool_call_id else uuid4().hex[:8]}"
         yield _browser_status(status_id, name, args, task.browser.get("url"), "running")
@@ -1136,6 +1174,7 @@ class AgentRuntime:
             return
 
         if result.action is not None:
+            task.browser_trace.append(trace_entry)
             yield AgentStreamEvent(event_type="ACTION_REQUIRED", action=result.action)
             outcome.pending = PendingInterrupt(
                 kind="client_action",
@@ -1148,7 +1187,18 @@ class AgentRuntime:
                 },
             )
             return
-        outcome.content = _truncate(result.content or "{}", BROWSER_RESULT_CHARS)
+        content_text = _truncate(result.content or "{}", BROWSER_RESULT_CHARS)
+        is_err = False
+        try:
+            parsed_res = json.loads(result.content or "{}")
+            is_err = isinstance(parsed_res, dict) and bool(parsed_res.get("error"))
+        except (TypeError, ValueError):
+            is_err = False
+        if not is_err and trace_op in ("open", "click", "type", "select", "back"):
+            trace_entry["ok"] = True
+            trace_entry["url"] = str(task.browser.get("url") or trace_entry["url"])
+            task.browser_trace.append(trace_entry)
+        outcome.content = content_text
 
     async def _execute_domain_tool(
         self,
@@ -1353,6 +1403,10 @@ class AgentRuntime:
         if payload.get("browser_op"):
             controller = BrowserController(task.browser, rt.browser_caps, task.task_id)
             content = controller.apply_client_result(payload["browser_op"], success, data, error_code, error_message)
+            if task.browser_trace:
+                task.browser_trace[-1]["ok"] = bool(success)
+                if task.browser.get("url"):
+                    task.browser_trace[-1]["url"] = str(task.browser.get("url"))
             events: List[AgentStreamEvent] = []
             if str(error_code or "").upper() in ("AUTH_REQUIRED", "NO_CREDENTIALS"):
                 card = CardSynthesizer.synthesize_for_domain(
@@ -1431,6 +1485,12 @@ class AgentRuntime:
     async def _complete(self, task: AgentTask) -> AsyncGenerator[AgentStreamEvent, None]:
         task.status = "completed"
         task.pending = None
+        try:
+            pb = extract_playbook_from_task(task)
+            if pb is not None:
+                await playbook_store.record_success(pb)
+        except Exception as e:
+            logger.warning(f"[AGENT_TASK] playbook save failed: {e}")
         if len(task.messages) > MAX_STORED_MESSAGES:
             task.messages = self._trim_to_user_boundary(task.messages[-MAX_STORED_MESSAGES:])
         await agent_task_store.save(task)
