@@ -388,6 +388,23 @@ def parse_timetable_courses(data: Any) -> Optional[List[Dict[str, Any]]]:
     return courses
 
 
+def _parse_credit_number(raw: Any) -> Optional[float]:
+    """Parse a credit string into float, returning None if empty or non-numeric."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _format_credit_sum(total: float) -> Any:
+    """Format summed credits as int when whole, otherwise rounded float."""
+    rounded = round(total, 2)
+    return int(rounded) if rounded.is_integer() else rounded
+
+
 def parse_grade_report(data: Any) -> Optional[Dict[str, Any]]:
     """
     Parse semesterGradesSsv (DS_SCOR400V), courseGradesSsv (DS_SCOR300V1),
@@ -494,14 +511,34 @@ def parse_grade_report(data: Any) -> Optional[Dict[str, Any]]:
                     if graduation_requirements:
                         break
 
+    counted_semesters = [
+        r for r in semester_grades
+        if r.get("year") and r.get("semester")
+    ]
+    sem_acquired_vals = [
+        v for v in (_parse_credit_number(r.get("acquiredCredits")) for r in counted_semesters)
+        if v is not None
+    ]
+    sem_applied_vals = [
+        v for v in (_parse_credit_number(r.get("appliedCredits")) for r in counted_semesters)
+        if v is not None
+    ]
+    computed_totals: Dict[str, Any] = {
+        "semesterCount": len(counted_semesters),
+        "totalAcquiredCreditsFromSemesters": _format_credit_sum(sum(sem_acquired_vals)),
+        "totalAppliedCreditsFromSemesters": _format_credit_sum(sum(sem_applied_vals)),
+        "courseCount": len(course_grades),
+    }
+
     return {
         "reportType": "GRADE_REPORT",
         "targetYear": str(data.get("yy") or "").strip(),
         "targetSemester": str(data.get("tmGbn") or "").strip(),
-        "semesterGrades": semester_grades,
-        "courseGrades": course_grades,
+        "computedTotals": computed_totals,
         "creditSummary": credit_summary,
         "graduationRequirements": graduation_requirements,
+        "semesterGrades": semester_grades,
+        "courseGrades": course_grades,
     }
 
 

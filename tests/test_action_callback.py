@@ -1011,3 +1011,93 @@ async def test_action_callback_semester_grades_ssv_envelope():
     assert "캡스톤디자인" in prompt_blob
     assert "A+" in prompt_blob
     assert "성적 조회를 지원하지 않습니다" in prompt_blob
+
+
+def test_parse_grade_report_precomputes_totals_and_orders_summary_before_courses():
+    import json
+    from app.core.ssv_parser import parse_grade_report
+
+    rs = "\x1e"
+    us = "\x1f"
+    sem_rows = [
+        ("2022", "10", "18", "18"),
+        ("2022", "20", "18", "18"),
+        ("2023", "10", "20", "20"),
+        ("2023", "20", "18", "18"),
+        ("2024", "10", "17", "17"),
+        ("2024", "20", "18", "18"),
+        ("2025", "10", "20", "20"),
+        ("2025", "20", "11", "11"),
+        ("", "", "140", "140"),  # 빈 연도/학기 요약 행은 중복 합산하지 않음
+    ]
+    sem_ssv = (
+        f"SSV:utf-8{rs}ErrorCode:int=0{rs}Dataset:DS_SCOR400V{rs}"
+        f"_RowType_{us}yy:string(10){us}tmGbn:string(10){us}aplyHp:string(10){us}acqHp:string(10){us}avgMrks:string(10){us}sumMrksAvg:string(10){us}totRank:string(10){rs}"
+        + "".join(
+            f"N{us}{yy}{us}{tm}{us}{aply}{us}{acq}{us}4.0{us}4.0{us}{rs}"
+            for yy, tm, aply, acq in sem_rows
+        )
+    )
+    crs_ssv = (
+        f"SSV:utf-8{rs}ErrorCode:int=0{rs}Dataset:DS_SCOR300V1{rs}"
+        f"_RowType_{us}yy:string(10){us}tmGbn:string(10){us}scCd:string(20){us}scNm:string(80){us}hp:string(10){us}mrksGrdGbn:string(10){us}mrks:string(10){us}mrksDipsYn:string(4){rs}"
+        + "".join(
+            f"N{us}2025{us}10{us}CSE{100 + i}{us}전공필수과목테스트이름이매우긴과목_{i}{us}3{us}A0{us}4.0{us}0{rs}"
+            for i in range(65)
+        )
+    )
+    credit_ssv = (
+        f"SSV:utf-8{rs}ErrorCode:int=0{rs}Dataset:DS_SCOR300V2{rs}"
+        f"_RowType_{us}scoTot:string(10){us}scoMj:string(10){us}scoCul:string(10){rs}"
+        f"N{us}140{us}72{us}36{rs}"
+    )
+    grad_ssv = (
+        f"SSV:utf-8{rs}ErrorCode:int=0{rs}Dataset:DS_GRDT{rs}"
+        f"_RowType_{us}areaNm:string(40){us}reqHp:string(10){us}acqHp:string(10){rs}"
+        f"N{us}전공필수{us}24{us}24{rs}"
+    )
+
+    parsed = parse_grade_report(
+        {
+            "yy": "2025",
+            "tmGbn": "20",
+            "semesterGradesSsv": sem_ssv,
+            "courseGradesSsv": crs_ssv,
+            "creditSummarySsv": credit_ssv,
+            "graduationSsv": grad_ssv,
+        }
+    )
+    assert parsed is not None
+    assert parsed["computedTotals"]["semesterCount"] == 8
+    assert parsed["computedTotals"]["totalAcquiredCreditsFromSemesters"] == 140
+    assert parsed["computedTotals"]["totalAppliedCreditsFromSemesters"] == 140
+    assert parsed["computedTotals"]["courseCount"] == 65
+
+    keys = list(parsed.keys())
+    assert keys.index("computedTotals") < keys.index("courseGrades")
+    assert keys.index("creditSummary") < keys.index("courseGrades")
+    assert keys.index("graduationRequirements") < keys.index("courseGrades")
+    assert keys.index("semesterGrades") < keys.index("courseGrades")
+
+    truncated = json.dumps(parsed, ensure_ascii=False)[:6000]
+    assert '"computedTotals"' in truncated
+    assert '"creditSummary"' in truncated
+    assert '"graduationRequirements"' in truncated
+    assert '"totalAcquiredCreditsFromSemesters": 140' in truncated
+
+
+def test_parse_grade_report_fractional_credits():
+    from app.core.ssv_parser import parse_grade_report
+
+    rs = "\x1e"
+    us = "\x1f"
+    sem_ssv = (
+        f"SSV:utf-8{rs}ErrorCode:int=0{rs}Dataset:DS_SCOR400V{rs}"
+        f"_RowType_{us}yy:string(10){us}tmGbn:string(10){us}aplyHp:string(10){us}acqHp:string(10){rs}"
+        f"N{us}2024{us}10{us}18.5{us}18.5{rs}"
+        f"N{us}2024{us}20{us}17.5{us}17{rs}"
+    )
+    parsed = parse_grade_report({"semesterGradesSsv": sem_ssv})
+    assert parsed is not None
+    assert parsed["computedTotals"]["totalAppliedCreditsFromSemesters"] == 36
+    assert parsed["computedTotals"]["totalAcquiredCreditsFromSemesters"] == 35.5
