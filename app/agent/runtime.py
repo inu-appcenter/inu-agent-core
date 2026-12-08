@@ -74,6 +74,7 @@ MAX_STEPS_PER_RUN = 16        # 한 번의 스트림(사용자 요청/재개)에
 MAX_STEPS_TOTAL = 60          # Task 전체 누적 상한
 RUN_TIME_BUDGET_SECONDS = 150
 MAX_TOOL_RESULT_CHARS = 6000
+GRADE_RESULT_CHARS = 12000  # 성적·취득학점 종합 조회(요약+졸업요건+학기별+과목별)
 NOTICE_RESULT_CHARS = 9000  # 공지 검색은 본문 몇 개를 함께 돌려주므로 조금 더 길게 둔다
 BROWSER_RESULT_CHARS = 9000   # 페이지 스냅샷 (본문 + 요소 목록)
 MAX_PROMPT_MESSAGES = 60      # 프롬프트에 넣는 최근 메시지 수
@@ -1450,7 +1451,11 @@ class AgentRuntime:
                         events.append(AgentStreamEvent(event_type="CARD", card=card))
                 except Exception as e:
                     logger.warning(f"[AGENT_TASK] card synthesis failed for {domain}: {e}")
-                content = _truncate(_mask(json.dumps({"success": True, "data": normalized}, ensure_ascii=False, default=str)))
+                limit = GRADE_RESULT_CHARS if domain == "GRADE" else MAX_TOOL_RESULT_CHARS
+                content = _truncate(
+                    _mask(json.dumps({"success": True, "data": normalized}, ensure_ascii=False, default=str)),
+                    limit,
+                )
 
         self._close_pending(task, content)
         return events
@@ -1519,7 +1524,13 @@ class AgentRuntime:
         # 핵심 의도 키워드 기반 필수 도구 우선 주입 (임베딩 검색 컷 탈락 방지)
         q_lower = query.lower()
         intent_tool_map = {
-            ("휴학", "복학", "졸업", "복수전공", "부전공", "전과", "제적", "학칙", "학사규정", "수강포기", "조기졸업"): [
+            ("졸업", "졸업요건", "졸업학점", "졸업가능", "졸업 가능", "이수현황", "이수학점", "전공학점", "교양학점", "조기졸업"): [
+                "action_portal_get_academic_record",
+                "action_portal_get_grade_report",
+                "inuai_knowledge_search",
+                "api_inu_ai_knowledge",
+            ],
+            ("휴학", "복학", "복수전공", "부전공", "전과", "제적", "학칙", "학사규정", "수강포기"): [
                 "inuai_knowledge_search",
                 "api_inu_ai_knowledge",
             ],
@@ -1557,7 +1568,7 @@ class AgentRuntime:
                 "action_portal_get_grade_report",
                 "action_portal_get_semester_grades",
             ],
-            ("학적", "지도교수"): ["action_portal_get_academic_record"],
+            ("학적", "지도교수", "내 학과", "무슨 과", "학번", "몇 학년", "이수학기"): ["action_portal_get_academic_record"],
             ("이러닝", "과제", "강좌", "lms"): [
                 "action_lms_get_upcoming_assignments",
                 "action_lms_get_courses",

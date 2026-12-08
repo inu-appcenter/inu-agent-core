@@ -566,3 +566,98 @@ def test_vague_followup_search_borrows_the_previous_topic():
     args = rtm._followup_search_args(task)
     assert "협성장학금" in args["keywords"] and args["boards"] == ["장학금"]
     assert rtm._UNCHECKED_NO_RE.search("공지 요약본에는 다른 전형 정보가 생략되어 있습니다")
+
+
+@pytest.mark.asyncio
+async def test_select_tools_includes_portal_academic_and_grade_for_graduation_queries(monkeypatch):
+    from app.agent.runtime import RunContext
+    from app.agent.state import AgentTask
+    from app.orchestrator.retriever import tool_retriever
+
+    if not tool_registry.get_tool("action_portal_get_grade_report"):
+        tool_registry.register_client_action_rules()
+    if not tool_retriever.is_indexed:
+        await tool_retriever.index_tools(tool_registry.list_tools())
+
+    monkeypatch.setattr(runtime_module.AgentRuntime, "_select_tools", _ORIG_SELECT_TOOLS)
+    rt_instance = runtime_module.AgentRuntime()
+    ctx = RunContext(client="WEB", client_context=EXT_CTX, exec_context={}, has_action_runner=True, is_app=False)
+
+    for q in ("내 졸업요건 조회해줘", "나 졸업 가능?"):
+        task = AgentTask(task_id=f"test_grad_{hash(q)}", messages=[{"role": "user", "content": q}])
+        selected = await rt_instance._select_tools(task, ctx)
+        names = [t.name for t in selected]
+        assert "action_portal_get_academic_record" in names
+        assert "action_portal_get_grade_report" in names
+
+
+def test_apply_action_result_preserves_grade_summary_with_many_courses():
+    from app.agent.runtime import RunContext
+    from app.agent.state import AgentTask, PendingInterrupt
+
+    rs = "\x1e"
+    us = "\x1f"
+    sem_ssv = (
+        f"SSV:utf-8{rs}ErrorCode:int=0{rs}Dataset:DS_SCOR400V{rs}"
+        f"_RowType_{us}yy:string(10){us}tmGbn:string(10){us}aplyHp:string(10){us}acqHp:string(10){rs}"
+        + "".join(f"N{us}202{i}{us}10{us}20{us}20{rs}" for i in range(7))
+    )
+    crs_ssv = (
+        f"SSV:utf-8{rs}ErrorCode:int=0{rs}Dataset:DS_SCOR300V1{rs}"
+        f"_RowType_{us}yy:string(10){us}tmGbn:string(10){us}scCd:string(20){us}scNm:string(80){us}hp:string(10){us}mrksGrdGbn:string(10){us}mrks:string(10){us}mrksDipsYn:string(4){rs}"
+        + "".join(
+            f"N{us}2025{us}10{us}CSE{100 + i}{us}졸업사정검증용매우긴교과목명칭_{i}{us}3{us}A+{us}4.5{us}0{rs}"
+            for i in range(65)
+        )
+    )
+    credit_ssv = (
+        f"SSV:utf-8{rs}ErrorCode:int=0{rs}Dataset:DS_SCOR300V2{rs}"
+        f"_RowType_{us}scoTot:string(10){us}scoMj:string(10){us}scoCul:string(10){rs}"
+        f"N{us}140{us}75{us}35{rs}"
+    )
+    grad_ssv = (
+        f"SSV:utf-8{rs}ErrorCode:int=0{rs}Dataset:DS_GRDT{rs}"
+        f"_RowType_{us}areaNm:string(40){us}reqHp:string(10){us}acqHp:string(10){rs}"
+        f"N{us}전공필수{us}24{us}24{rs}"
+    )
+
+    task = AgentTask(
+        task_id="test_grade_truncation",
+        messages=[{"role": "user", "content": "내 졸업 가능?"}],
+        pending=PendingInterrupt(
+            kind="client_action",
+            tool_call_id="call_grade_1",
+            tool_name="action_portal_get_grade_report",
+            payload={"action_id": "act_portal_get_grade_report_1", "category": "PORTAL"},
+        ),
+    )
+    rt_ctx = RunContext(client="WEB", client_context=EXT_CTX, exec_context={}, has_action_runner=True, is_app=False)
+    rt_instance = runtime_module.AgentRuntime()
+    rt_instance._apply_action_result(
+        task,
+        rt_ctx,
+        True,
+        {
+            "semesterGradesSsv": sem_ssv,
+            "courseGradesSsv": crs_ssv,
+            "creditSummarySsv": credit_ssv,
+            "graduationSsv": grad_ssv,
+        },
+        None,
+        None,
+    )
+    tool_msg = next(m for m in task.messages if m.get("role") == "tool")
+    content = tool_msg["content"]
+    assert '"computedTotals"' in content
+    assert '"creditSummary"' in content
+    assert '"graduationRequirements"' in content
+    assert '"totalAcquiredCreditsFromSemesters": 140' in content
+
+
+def test_system_prompt_contains_proactive_lookup_and_exact_sum_rules():
+    from app.agent.prompts import build_agent_system_prompt
+
+    prompt = build_agent_system_prompt(client="WEB", has_action_runner=True)
+    assert "조회해 드릴까요?" in prompt
+    assert "computedTotals" in prompt
+    assert "M003440" in prompt
