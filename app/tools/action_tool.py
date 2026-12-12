@@ -15,7 +15,38 @@ BODY_COLUMN_HINTS = {
     "startDt": "시작일 (YYYYMMDD, 예: 20261212)",
     "endDt": "종료일 (YYYYMMDD, 예: 20261213)",
     "reason": "사유 (예: 귀가, 가족 행사)",
+    "yy": "조회할 연도 4자리 (예: 2025). 비우면 현재 학기 기준",
+    "tmGbn": "조회할 학기 코드: 10=1학기, 20=2학기, 30=여름 계절학기, 40=겨울 계절학기. 비우면 현재 학기",
+    "subjectCode": "교과목 코드",
 }
+
+# 단말기가 직접 채우거나 고정값인 인자: 모델에게 보이지 않고, 모델이 넣어도 버린다
+INTERNAL_ARG_KEYS = {"menuId", "pgmId", "stuno", "korNm", "gbn", "colgGrscCd", "colgCd", "earnMintStom"}
+
+_TERM_CODES = {
+    "1": "10", "10": "10", "1학기": "10",
+    "2": "20", "20": "20", "2학기": "20",
+    "30": "30", "여름": "30", "여름학기": "30", "하계": "30", "여름계절": "30", "여름계절학기": "30",
+    "40": "40", "겨울": "40", "겨울학기": "40", "동계": "40", "겨울계절": "40", "겨울계절학기": "40",
+}
+
+
+def _normalize_term_args(arguments: Dict[str, Any]) -> None:
+    """모델이 '2025년', '2학기', 2 처럼 넣은 연도·학기 값을 ERP 형식(2025, 20)으로 맞춘다."""
+    yy = arguments.get("yy")
+    if yy is not None:
+        digits = re.sub(r"\D", "", str(yy))
+        if len(digits) == 4:
+            arguments["yy"] = digits
+        elif not digits:
+            arguments.pop("yy")
+    tm = arguments.get("tmGbn")
+    if tm is not None:
+        key = re.sub(r"\s", "", str(tm))
+        if key in _TERM_CODES:
+            arguments["tmGbn"] = _TERM_CODES[key]
+        elif not key:
+            arguments.pop("tmGbn")
 
 
 class ClientActionTool(BaseTool):
@@ -42,6 +73,8 @@ class ClientActionTool(BaseTool):
             }
             required.append(path_key)
         for k, v in self.rule.target.params.items():
+            if k in INTERNAL_ARG_KEYS:
+                continue
             properties[k] = {
                 "type": "string" if isinstance(v, str) else "number",
                 "description": f"Parameter: {k}",
@@ -53,6 +86,8 @@ class ClientActionTool(BaseTool):
             }
         # 변경 작업(SSV 데이터셋 본문)에 들어갈 컬럼도 인자로 노출 (예: 외박 startDt/endDt/reason)
         for col in self._body_columns():
+            if col in INTERNAL_ARG_KEYS:
+                continue
             properties.setdefault(col, {
                 "type": "string",
                 "description": BODY_COLUMN_HINTS.get(col, f"요청 본문 값: {col}"),
@@ -77,7 +112,9 @@ class ClientActionTool(BaseTool):
         """
         unique_action_id = f"act_{self.rule.action_id.lower()}_{uuid4().hex[:8]}"
 
-        arguments = dict(arguments or {})
+        arguments = {k: v for k, v in dict(arguments or {}).items() if k not in INTERNAL_ARG_KEYS}
+        if "tmGbn" in self._body_columns():  # ERP SSV 조회만 10/20 코드. 강의계획서 다운로드는 1/2를 쓴다
+            _normalize_term_args(arguments)
         if isinstance(arguments.get("hopeDate"), str):
             hd = arguments["hopeDate"].strip()
             if len(hd) == 8 and hd.isdigit():

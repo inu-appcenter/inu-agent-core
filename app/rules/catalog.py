@@ -277,7 +277,7 @@ DEFAULT_ACTION_RULES: Dict[str, ActionRule] = {
         domain="PORTAL",
         protocol="NEXACRO_SSV",
         title="학생별 수강신청 내역 및 시간표 조회",
-        description="학교 포털 종합정보시스템(ERP 개인학적조회 수강신청 내역 탭)에서 공식 수강신청 교과목, 강의실, 강의 시간표 목록을 조회합니다.",
+        description="학교 포털 종합정보시스템(ERP 개인학적조회 수강신청 내역 탭)에서 공식 수강신청 교과목, 강의실, 강의 시간표 목록을 조회합니다. yy(연도)·tmGbn(10=1학기, 20=2학기)을 넣으면 지난 학기 수강 과목도 조회합니다(예: 2025년 2학기 → yy=2025, tmGbn=20). 비우면 현재 학기입니다.",
         version="2.0.0",
         target=RuleTarget(
             url="/uni/sreg/TsimCtr/findTlsnAplyDetaCtntList.do",

@@ -917,11 +917,11 @@ class AgentRuntime:
             sanitizer = _TokenSanitizer()
             menu_guard = _MenuPathGuard(_turn_evidence(task))
             # 이어지는 질문의 첫 답은 잠시 붙잡는다: 도구 없이 "없다/찾지 못했다"로 답하면 버리고 다시 찾게 한다(S26)
-            hold = (not retried_unchecked_no and _user_turn(task) > 1 and not _turn_evidence(task).strip())
+            followup_hold = (not retried_unchecked_no and _user_turn(task) > 1 and not _turn_evidence(task).strip())
             # 페이지를 하나도 열지 않은 답은 붙잡아 두었다가 '없다'로 끝나면 확인시킨다
             absence_hold = (not checked_absence and _looked_up_this_turn(task)
                             and not _opened_page_this_turn(task) and not _turn_auth_blocked(task))
-            hold = hold or absence_hold
+            hold = followup_hold or absence_hold
             # 규정 근거로 쓰는 답은 화면에 바로 흘리지 않고 모았다가 근거와 대조해 고친 뒤 보낸다
             review = rt.used_knowledge
             held: List[str] = []
@@ -988,7 +988,7 @@ class AgentRuntime:
                 retry_note = _ABSENCE_NOTE
                 continue
             if hold:
-                if not tool_calls and _UNCHECKED_NO_RE.search(content):
+                if followup_hold and not tool_calls and _UNCHECKED_NO_RE.search(content):
                     # 모델에게 다시 찾으라고 해도(도구 강제 포함) 앞 결과로 답하는 일이 있어, 서버가 이번 질문으로 직접 찾는다
                     args = _followup_search_args(task)
                     logger.warning(f"[AGENT_TASK] 'not found' answer without a tool call this turn in task={task.task_id}; "
@@ -1721,7 +1721,8 @@ class AgentRuntime:
                 selected.append(t)
 
         # 핵심 의도 키워드 기반 필수 도구 우선 주입 (임베딩 검색 컷 탈락 방지)
-        q_lower = query.lower()
+        # "2025년 2학기는?"처럼 짧은 후속 질문은 앞 사용자 발화의 의도를 이어받는다.
+        q_lower = f"{self._previous_user_message(task)} {query}".lower()
         intent_tool_map = {
             ("졸업", "졸업요건", "졸업학점", "졸업가능", "졸업 가능", "이수현황", "이수학점", "전공학점", "교양학점", "조기졸업"): [
                 "action_portal_get_academic_record",
@@ -1762,7 +1763,10 @@ class AgentRuntime:
             ("학식", "식당", "메뉴", "점심", "저녁", "조식", "중식", "석식"): ["api_cafeteria"],
             ("등록금", "고지서", "납부"): ["action_portal_get_tuition"],
             ("장학금", "장학"): ["action_portal_get_scholarship"],
-            ("시간표", "수업시간표"): ["action_portal_get_student_timetable"],
+            ("시간표", "수업시간표", "수강", "들은 과목", "듣는 과목", "들었던 과목", "학기 과목", "강의 목록"): [
+                "action_portal_get_student_timetable",
+                "action_portal_get_semester_grades",
+            ],
             ("성적", "평점", "gpa", "취득학점"): [
                 "action_portal_get_grade_report",
                 "action_portal_get_semester_grades",
@@ -1804,6 +1808,18 @@ class AgentRuntime:
             add(tool_registry.get_tool(name))
         selected = [t for t in selected if t.name not in hidden]
         return selected[:MAX_DOMAIN_TOOLS]
+
+    @staticmethod
+    def _previous_user_message(task: AgentTask) -> str:
+        """마지막 사용자 발화 바로 앞의 사용자 발화 (없으면 빈 문자열)."""
+        seen_latest = False
+        for msg in reversed(task.messages):
+            if msg.get("role") != "user" or not isinstance(msg.get("content"), str):
+                continue
+            if seen_latest:
+                return msg["content"]
+            seen_latest = True
+        return ""
 
     @staticmethod
     def _retrieval_history(task: AgentTask) -> List[Dict[str, str]]:
