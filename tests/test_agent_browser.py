@@ -248,11 +248,14 @@ def test_runtime_browser_click_requires_approval_then_runs_on_device(monkeypatch
     assert "신청하기" in confirm["title"]
     assert not of_type(events, "ACTION_REQUIRED")
     assert task_status(events) == "awaiting_confirmation"
+    # 작업 화면에서 승인 대상(신청하기 버튼)을 강조할 수 있게 위치를 함께 준다
+    assert confirm["browser_target"] == {"tab_key": task_id, "ref": "e1", "label": "신청하기"}
 
     events = resume(task_id, "confirmation", ctx=DEVICE_CTX, approved=True)
     click = of_type(events, "ACTION_REQUIRED")[0]["action"]
     assert click["request"]["body"] == {
-        "op": "click", "tabKey": task_id, "currentUrl": "https://starinu.inu.ac.kr/pgm.do", "ref": "e1", "approved": True,
+        "op": "click", "tabKey": task_id, "currentUrl": "https://starinu.inu.ac.kr/pgm.do", "ref": "e1",
+        "label": "신청하기", "approved": True,
     }
     assert click["user_confirmed"] is True
 
@@ -706,3 +709,54 @@ def test_no_device_message_branches_between_app_and_web():
     assert "확장 프로그램을 설치" not in app_msg
     assert "확장 프로그램을 설치" in web_msg
 
+
+
+# --------------------------------------------------------------------------- #
+# 작업 화면 보기: 넘겨받기 잠금과 돌려주기
+# --------------------------------------------------------------------------- #
+def test_user_in_control_tells_the_model_to_wait():
+    c = BrowserController({}, BrowserCapabilities(client_actions=True), "t")
+    text = c.apply_client_result("click", False, None, "USER_IN_CONTROL", None)
+    assert "직접 조작" in text and "돌려주기" in text
+
+
+async def _client_page_controller():
+    state = {
+        "backend": "client", "url": "https://starinu.inu.ac.kr/pgm.do", "title": "목록", "text": "",
+        "elements": [{"ref": "e1", "kind": "button", "name": "신청하기"}], "refresh_pending": True,
+    }
+    return BrowserController(state, BrowserCapabilities(client_actions=True), "task_1")
+
+
+def test_after_handback_old_refs_are_refused_until_the_screen_is_read_again():
+    import asyncio
+
+    async def run():
+        c = await _client_page_controller()
+        refused = await c.run("browser_click", {"ref": "e1"})
+        assert refused.action is None and "browser_read" in refused.content
+        read = await c.run("browser_read", {})
+        assert read.action is not None
+        assert read.action.request.body["op"] == "read"
+        assert read.action.request.body["tabKey"] == "task_1"
+        assert "refresh_pending" not in c.state
+        # 다시 읽은 뒤에는 평소처럼 동작
+        again = await c.run("browser_read", {})
+        assert again.action is None
+
+    asyncio.run(run())
+
+
+def test_handback_context_marks_the_device_screen_for_refresh():
+    from app.agent.runtime import _apply_browser_handback
+    from app.agent.state import AgentTask
+
+    task = AgentTask(client="web")
+    task.browser = {"backend": "client", "url": "https://starinu.inu.ac.kr/pgm.do"}
+    _apply_browser_handback(task, {"browserHandback": {"taskId": "other", "url": "https://starinu.inu.ac.kr/x.do"}})
+    assert "refresh_pending" not in task.browser
+    _apply_browser_handback(task, {"browserHandback": {"taskId": task.task_id, "url": "https://evil.example.com/"}})
+    assert task.browser["refresh_pending"] is True
+    assert task.browser["url"] == "https://starinu.inu.ac.kr/pgm.do"
+    _apply_browser_handback(task, {"browserHandback": {"taskId": task.task_id, "url": "https://starinu.inu.ac.kr/detail.do"}})
+    assert task.browser["url"] == "https://starinu.inu.ac.kr/detail.do"

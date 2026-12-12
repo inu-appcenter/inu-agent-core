@@ -190,6 +190,8 @@ class ConfirmationPayload(BaseModel):
     details: List[ConfirmationDetail] = Field(default_factory=list)
     confirm_label: str = "실행"
     cancel_label: str = "취소"
+    # 단말기 작업 화면에서 승인 대상 요소를 강조해 보여 주기 위한 정보 (tab_key, ref, label)
+    browser_target: Optional[Dict[str, str]] = None
 
 
 class PlanItemPayload(BaseModel):

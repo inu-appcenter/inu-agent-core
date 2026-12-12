@@ -293,6 +293,16 @@ class BrowserController:
 
     # ----------------------------------------------------------- entry point
     async def run(self, name: str, args: Dict[str, Any], approved: bool = False) -> BrowserResult:
+        if self.state.get("refresh_pending") and self.state.get("backend") == "client":
+            # 사용자가 작업 화면을 직접 조작한 뒤 돌려줌: 예전 번호는 믿을 수 없으니 단말기 화면을 다시 읽는다
+            if name == BROWSER_READ:
+                self.state.pop("refresh_pending", None)
+                return self._client_action("read", {})
+            if name != BROWSER_OPEN:
+                return BrowserResult(content=_err(
+                    "사용자가 화면을 직접 바꾼 뒤 돌려줬습니다. 먼저 browser_read로 지금 화면을 다시 확인하세요.",
+                ))
+            self.state.pop("refresh_pending", None)
         if name == BROWSER_READ:
             return BrowserResult(content=self._read(args))
         if name == BROWSER_OPEN:
@@ -521,6 +531,10 @@ class BrowserController:
         for key in ("ref", "text", "value", "submit"):
             if key in args and args[key] is not None:
                 body[key] = args[key]
+        # 단말기 작업 화면의 강조 표시 문구용 요소 이름(개인정보는 스냅샷 단계에서 이미 가려짐)
+        target = _element(self.state, args.get("ref")) if args.get("ref") else None
+        if target and target.get("name"):
+            body["label"] = str(target["name"])[:40]
         if approved:
             body["approved"] = True
         action = ClientActionInstruction(
@@ -555,6 +569,12 @@ class BrowserController:
             if code in ("AUTH_REQUIRED", "NO_CREDENTIALS", "LOGIN_FAILED"):
                 return _err(
                     "사용자의 포털 계정 연동이 필요하거나 로그인이 실패했습니다. 사용하는 확장 프로그램이나 INTIP 앱에서 포털 계정을 연동한 뒤 다시 요청하도록 짧게 안내하세요.",
+                    error_code=code,
+                )
+            if code == "USER_IN_CONTROL":
+                return _err(
+                    "사용자가 작업 화면을 직접 조작하고 있어 지금은 브라우저를 움직일 수 없습니다. "
+                    "다른 브라우저 도구를 부르지 말고, 사용자가 '에이전트에게 돌려주기'를 누르면 이어서 하겠다고 짧게 안내한 뒤 멈추세요.",
                     error_code=code,
                 )
             if code == "UNSUPPORTED_ACTION":
