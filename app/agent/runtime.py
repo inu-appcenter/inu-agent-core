@@ -42,7 +42,8 @@ from app.agent.browser.controller import (
     browser_tool_schemas,
 )
 from app.agent.dates import today_kst
-from app.agent.answer_review import review_regulation_answer
+from app.core.config import settings
+from app.agent.answer_review import MIN_KEEP_RATIO, stream_review_tokens
 from app.agent.knowledge_search import (
     SEARCH_KNOWLEDGE,
     knowledge_search_enabled,
@@ -1006,12 +1007,17 @@ class AgentRuntime:
                 status_id = f"review_{uuid4().hex[:8]}"
                 yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="답변을 학칙 근거와 대조하는 중...",
                                        status_category="INU_AI_KNOWLEDGE", status_state="running")
-                content = await review_regulation_answer(
-                    question=_review_question(task), draft=content, evidence=_turn_evidence(task),
-                    today=today_kst().isoformat(),
-                )
-                content = _EVIDENCE_ID_RE.sub("", _SPECIAL_TOKEN_RE.sub("", content)).strip()
-                streamed_content = False  # 모아 둔 초안 대신 고친 답을 보낸다
+                # 고친 답은 다 쓰일 때까지 기다리지 않고 줄 단위로 바로 보낸다(학생이 첫 글자를 보는 시간을 줄인다).
+                # 다만 초안의 MIN_KEEP_RATIO만큼 쓰이기 전에는 붙잡아 둔다: 검토가 중간에 끊기거나 지나치게 짧으면 초안을 대신 보낸다.
+                draft, shown_lines = content, []
+                async for line in self._stream_review(task, draft, shown_lines):
+                    yield AgentStreamEvent(event_type="TOKEN", content=line)
+                if shown_lines:
+                    content = "".join(shown_lines).strip()
+                    streamed_content = True
+                else:
+                    content = _EVIDENCE_ID_RE.sub("", _SPECIAL_TOKEN_RE.sub("", draft)).strip()
+                    streamed_content = False
                 yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="답변 검토 완료",
                                        status_category="INU_AI_KNOWLEDGE", status_state="completed")
             if not tool_calls and content:
@@ -1217,6 +1223,9 @@ class AgentRuntime:
                 outcome.content = _truncate(raw, KNOWLEDGE_RESULT_CHARS)
                 if '"results"' in raw and '"count": 0' not in raw:
                     rt.used_knowledge = True
+                    if settings.REVIEW_SHORT_DRAFT:
+                        outcome.content += ("\n[초안 작성]: 이 답은 서버가 근거와 대조해 다시 씁니다. 결론과 근거에서 찾은 사실"
+                                            "(숫자·조건·예외·조문)만 짧은 항목으로 쓰세요. 인사·꾸밈말·안내 문장은 쓰지 마세요.")
                     if _TIMING_RE.search(task.latest_user_message()) and not _called_this_turn(task, SEARCH_NOTICES):
                         outcome.content += ("\n[이번 학기 일정]: 학생이 기간·시기를 묻습니다. 규정의 일반 시기만 말하지 말고 "
                                             "search_notices로 이번 학기 신청 기간 공지를 찾아 날짜를 함께 쓰세요.")
@@ -1662,6 +1671,45 @@ class AgentRuntime:
     # ------------------------------------------------------------------ #
     # 마무리
     # ------------------------------------------------------------------ #
+    async def _stream_review(self, task: AgentTask, draft: str, shown: List[str]):
+        """검토 답을 줄 단위로 흘린다. 흘린 줄은 shown에 담는다. 아무것도 흘리지 못했으면 shown은 비어 있다."""
+        evidence = _turn_evidence(task)
+        evidence_norm = _norm_menu(evidence)
+
+        def clean(text: str) -> str:
+            text = _EVIDENCE_ID_RE.sub("", _SPECIAL_TOKEN_RE.sub("", text))
+            return "\n".join(_check_menu_line(l, evidence_norm) for l in text.split("\n"))
+
+        threshold = len(draft.strip()) * MIN_KEEP_RATIO
+        written, pending, started = 0, "", False
+        try:
+            async for token in stream_review_tokens(
+                question=_review_question(task), draft=draft, evidence=evidence, today=today_kst().isoformat(),
+            ):
+                pending += token
+                written += len(token)
+                if not started:
+                    if written < threshold or not pending.strip():
+                        continue
+                    started = True
+                    pending = pending.lstrip()
+                if "\n" in pending:
+                    done, pending = pending.rsplit("\n", 1)
+                    line = clean(done) + "\n"
+                    shown.append(line)
+                    yield line
+        except Exception as e:
+            logger.warning(f"[AGENT] regulation answer review failed in task={task.task_id}: {e}")
+            if not started:
+                return
+        if not started:
+            logger.warning(f"[AGENT] regulation answer review looked truncated ({written} < {threshold:.0f}); keeping draft")
+            return
+        if pending.strip():
+            line = clean(pending)
+            shown.append(line)
+            yield line
+
     async def _finalize_without_tools(self, task: AgentTask, rt: RunContext, note: str) -> AsyncGenerator[AgentStreamEvent, None]:
         messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
         messages += self._prompt_messages(task)

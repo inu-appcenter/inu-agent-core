@@ -92,6 +92,15 @@ def setup_runtime(monkeypatch):
     agent_task_store._memory_locks.clear()
 
 
+def patch_review(monkeypatch, review):
+    """review(question, draft, evidence, today) -> str 를 스트리밍 검토 자리에 끼운다(조각 단위로 흘린다)."""
+    async def tokens(question, draft, evidence, today):
+        text = await review(question, draft, evidence, today)
+        for i in range(0, len(text), 7):
+            yield text[i:i + 7]
+    monkeypatch.setattr(runtime_module, "stream_review_tokens", tokens)
+
+
 def use_llm(monkeypatch, script):
     llm = ScriptedLLM(script)
     monkeypatch.setattr(runtime_module.llm_client, "stream_chat_with_tools", llm.stream_chat_with_tools)
@@ -744,7 +753,7 @@ def test_search_knowledge_is_dispatched_when_key_is_set(monkeypatch):
         reviewed.update(question=question, draft=draft, evidence=evidence)
         return draft
 
-    monkeypatch.setattr(runtime_module, "review_regulation_answer", fake_review)
+    patch_review(monkeypatch, fake_review)
     llm = use_recording_llm(monkeypatch, [
         tool_step(("search_knowledge", {"queries": ["휴학 최대 기간"]})),
         answer_step("일반휴학은 통산 3년까지입니다."),
@@ -778,7 +787,7 @@ def test_regulation_answer_is_replaced_by_reviewed_answer(monkeypatch):
         return "3.7이면 21학점까지 신청할 수 있습니다.\n\n출처: 인천대학교 학칙 제56조(취득학점수)"
 
     monkeypatch.setattr(runtime_module, "search_knowledge", fake_search)
-    monkeypatch.setattr(runtime_module, "review_regulation_answer", fake_review)
+    patch_review(monkeypatch, fake_review)
     use_llm(monkeypatch, [
         tool_step(("search_knowledge", {"queries": ["수강신청 최대 학점"]})),
         answer_step("원칙적으로 21학점일 가능성이 높습니다. 포털 > 학사 > 수강 메뉴에서 신청하세요."),
@@ -796,7 +805,7 @@ def test_answer_without_knowledge_is_not_reviewed(monkeypatch):
     async def must_not_review(**kwargs):
         raise AssertionError("review should not run without knowledge evidence")
 
-    monkeypatch.setattr(runtime_module, "review_regulation_answer", must_not_review)
+    patch_review(monkeypatch, must_not_review)
     use_llm(monkeypatch, [answer_step("안녕하세요!")])
     events = start("안녕")
     assert "안녕하세요!" in "".join(e.get("content", "") for e in of_type(events, "TOKEN"))
@@ -911,7 +920,7 @@ def test_timing_question_gets_notice_hint_after_knowledge(monkeypatch):
         return draft
 
     monkeypatch.setattr(runtime_module, "search_knowledge", fake_search)
-    monkeypatch.setattr(runtime_module, "review_regulation_answer", keep_draft)
+    patch_review(monkeypatch, keep_draft)
     llm = use_llm(monkeypatch, [
         tool_step(("search_knowledge", {"queries": ["군 원격수업 학점 인정 신청"]})),
         answer_step("기간 내 신청하세요."),
@@ -1014,3 +1023,55 @@ def test_system_prompt_routes_past_semester_courses_to_structured_tool():
     prompt = build_agent_system_prompt(client="INTIP", has_action_runner=True)
     assert "yy=2025, tmGbn=20" in prompt
     assert "같은 조작을 되풀이하지 말고" in prompt
+
+
+
+def test_reviewed_answer_streams_in_lines_and_falls_back_when_cut_short(monkeypatch):
+    from app.agent import knowledge_search as ks
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "test-key")
+
+    async def fake_search(args):
+        return json.dumps({"count": 1, "results": [{"id": "K1", "cite": "학칙 제23조", "text": "휴학은 통산 6학기"}]}, ensure_ascii=False)
+
+    monkeypatch.setattr(runtime_module, "search_knowledge", fake_search)
+
+    async def long_review(question, draft, evidence, today):
+        return "결론: 통산 6학기까지 휴학할 수 있습니다.\n근거는 학칙 제23조입니다. [K1]\n출처: 학칙 제23조"
+
+    patch_review(monkeypatch, long_review)
+    use_llm(monkeypatch, [tool_step(("search_knowledge", {"queries": ["휴학"]})), answer_step("휴학은 6학기까지입니다.")])
+    tokens = [e["content"] for e in of_type(start("휴학 몇 학기까지?"), "TOKEN")]
+    assert len(tokens) >= 2  # 한 번에 몰아 보내지 않고 줄 단위로 보낸다
+    shown = "".join(tokens)
+    assert "통산 6학기" in shown and "[K1]" not in shown and "6학기까지입니다" not in shown
+
+    async def broken(question, draft, evidence, today):
+        raise RuntimeError("boom")
+        yield ""
+
+    monkeypatch.setattr(runtime_module, "stream_review_tokens", broken)
+    use_llm(monkeypatch, [tool_step(("search_knowledge", {"queries": ["휴학"]})), answer_step("휴학은 6학기까지입니다.")])
+    shown = "".join(e["content"] for e in of_type(start("휴학 몇 학기까지?"), "TOKEN"))
+    assert shown.strip() == "휴학은 6학기까지입니다."
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_short_draft_note_follows_setting(monkeypatch, short):
+    from app.agent import knowledge_search as ks
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "test-key")
+    monkeypatch.setattr(runtime_module.settings, "REVIEW_SHORT_DRAFT", short)
+
+    async def fake_search(args):
+        return json.dumps({"count": 1, "results": [{"id": "K1", "cite": "학칙", "text": "근거"}]}, ensure_ascii=False)
+
+    async def keep(question, draft, evidence, today):
+        return draft
+
+    monkeypatch.setattr(runtime_module, "search_knowledge", fake_search)
+    patch_review(monkeypatch, keep)
+    llm = use_llm(monkeypatch, [tool_step(("search_knowledge", {"queries": ["휴학"]})), answer_step("답")])
+    start("휴학 규정?")
+    content = [m for m in llm.calls[-1] if m.get("role") == "tool"][0]["content"]
+    assert ("[초안 작성]" in content) is short

@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     INUCHAT_BASE_URL: str = "https://ai-server.inuappcenter.kr"
     # AI 서버 내부 검색 API(/inuchat/retrieve) 키. 비어 있으면 search_knowledge 도구를 노출하지 않는다.
     AI_SERVER_INTERNAL_API_KEY: str = ""
+    # 규정 답은 서버가 근거와 대조해 다시 쓰므로, 켜면 첫 초안을 짧게(결론·근거 사실만) 쓰게 해 응답 시간을 줄인다
+    REVIEW_SHORT_DRAFT: bool = False
     INU_INTERNAL_S2S_SECRET: str = Field(
         default="",
         description="Shared secret for internal service-to-service communication",
