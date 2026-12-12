@@ -378,6 +378,14 @@ class BrowserController:
                 return self._client_action("open", {"url": url})
             if self.caps.snapshot:
                 return self._snapshot_action(url)
+            if snap.get("login_wall_guess") and (snap.get("text") or "").strip():
+                # 로그인 칸이 보인다는 추정만으로 내용을 버리지 않는다. 서버가 읽은 내용을 그대로 보여 주고 판단은 모델에게 맡긴다.
+                self._set_page(snap, backend="server")
+                return BrowserResult(content=format_snapshot(
+                    self.state,
+                    note="이 페이지에 로그인 칸이 있습니다. 아래 내용에 필요한 정보가 있으면 그대로 쓰고, "
+                         "정말 로그인해야 보이는 정보만 단말기 연동이 필요하다고 안내하세요.",
+                ))
             return BrowserResult(content=_err(self._no_device_message(), url=url, auth_required=True))
         self._set_page(snap, backend="server")
         return BrowserResult(content=format_snapshot(self.state))

@@ -760,3 +760,24 @@ def test_handback_context_marks_the_device_screen_for_refresh():
     assert task.browser["url"] == "https://starinu.inu.ac.kr/pgm.do"
     _apply_browser_handback(task, {"browserHandback": {"taskId": task.task_id, "url": "https://starinu.inu.ac.kr/detail.do"}})
     assert task.browser["url"] == "https://starinu.inu.ac.kr/detail.do"
+
+
+PUBLIC_WITH_LOGIN_BOX_HTML = """<html><head><title>생협</title></head><body>
+<div class="top"><form action="/login.php" method="post"><input name="id"><input type="password" name="pw">
+<button>조합원 로그인</button></form></div>
+<div class="content"><h2>학생식당</h2><p>석식 17:00~18:30</p><p>6,500원 (구성원가 5,500원)</p></div>
+</body></html>"""
+
+
+async def test_page_with_login_box_is_read_without_device(fake_web):
+    fake_web({"https://inucoop.com/": PUBLIC_WITH_LOGIN_BOX_HTML})
+    c = BrowserController({}, BrowserCapabilities(), "t")
+    out = (await c.run("browser_open", {"url": "https://inucoop.com/main.php?mkey=2&w=4"})).content
+    assert "석식 17:00~18:30" in out and "로그인 칸이 있습니다" in out
+
+
+async def test_real_login_url_without_device_still_asks_for_link(fake_web):
+    fake_web({"https://job.inu.ac.kr/": LOGIN_HTML})
+    c = BrowserController({}, BrowserCapabilities(), "t")
+    out = (await c.run("browser_open", {"url": "https://job.inu.ac.kr/sso/login"})).content
+    assert "auth_required" in out

@@ -9,10 +9,40 @@ from datetime import datetime, timedelta, timezone
 
 from typing import Optional
 
+from app.agent.knowledge_search import knowledge_search_enabled
 from app.agent.skills import guide_index_text
 from app.orchestrator.prompts import get_current_semester, get_korean_weekday
 
 KST = timezone(timedelta(hours=9))
+
+# search_knowledge가 켜졌을 때(AI_SERVER_INTERNAL_API_KEY 설정)만 [정확성] 끝에 붙는다.
+KNOWLEDGE_RULES = """
+[학칙·규정 근거 — search_knowledge]
+- 학칙·학사 규정, 졸업·휴학·복학·전과·복수전공·장학 기준처럼 규정·자격·기준을 물으면 search_knowledge를 먼저 쓰세요.
+  queries에는 같은 뜻을 다르게 말한 질문이나 규정 용어를 2~3개 넣으세요.
+- 질문에 본인 성적·학적 이야기가 섞여 있어도 규정·기준을 묻는 부분은 포털 조회나 연동 안내보다
+  search_knowledge를 먼저 쓰고 그 규정으로 답하세요. 학생이 말한 값이 있으면 그 값에 규정을 적용해 결론을 내세요.
+  본인 기록 확인이 더 필요하면 답 끝에 한 줄로만 덧붙이세요.
+- 신청 기간·모집·일정이 함께 걸린 질문은 search_notices도 같이 불러 이번 학기 공지로 날짜를 확인하세요.
+- 근거의 조문이 다른 조문을 가리키면("학칙 제22조에 따라", "별표") 그 조문도 search_knowledge로 찾아 함께 쓰세요.
+- 근거 text는 앞부분만 잘려 올 수 있습니다. 질문의 핵심 조건(학점·평점·횟수)이 근거에 보이지 않으면 "제한이 없다"고 하지 말고,
+  그 근거의 url을 browser_open으로 열어 확인하세요. 그래도 없으면 "자료에서 확인하지 못했다"고 하세요.
+
+[규정 답변 작성]
+- 결론을 첫 문장에 쓰고, 이어서 근거에 있는 관련 조건을 빠짐없이 짧게 정리하세요:
+  자격·기준 수치, 예외와 그 예외가 적용되는 조건(누구·언제·어떤 사유), 지키지 않았을 때의 결과(제적·학점 불인정 등), 신청 시기.
+- 예외는 근거에 적힌 적용 조건(누구·언제·어떤 사유)을 그대로 쓰고, 학생 정보로 해당 여부를 판단해 말하세요.
+  해당하지 않는 예외를 학생에게 "해당하시나요?"라고 되묻지 마세요.
+- 기준 표현은 근거 그대로 옮기세요: "이상/미만/초과", "누적(총) 평점"과 "직전 학기 평점"을 바꾸지 마세요.
+- 규정이 "할 수 없다", "제적한다", "학점을 부여하지 아니한다"처럼 분명하면 "원칙적으로", "일반적으로", "가능성이 높다",
+  "교수님 재량일 수 있다"로 흐리지 말고 규정대로 단정하세요.
+- 숫자·기간·절차는 근거 text에 있는 것만 쓰세요. 근거에 없는 포털 메뉴 경로, 신청 방법, "보통 ~즈음" 같은 시기, 표기 기호,
+  전화번호, 규정 문구를 다른 말로 바꾸기를 덧붙이지 마세요.
+- 질문과 관계없는 규정은 출처에 넣지 마세요.
+- 답 끝에 "출처:" 다음에 답에 실제로 쓴 근거의 cite 값(규정 이름·조문·URL)을 그대로 옮겨 쓰세요. 규정 이름이나 조문 번호를
+  바꾸거나 합치지 말고, 항 번호(제○항)는 근거 text에서 확인한 것만 쓰세요. [K1] 같은 근거 번호는 쓰지 마세요.
+- expired: true인 근거는 지난 학기 기준입니다. 쓰려면 "지난 학기 기준"이라고 밝히고, 이번 학기 값은 공지로 확인하세요.
+- fallback: true면 근거 조각이 아니라 다른 챗봇이 만든 답변입니다. 그 안의 숫자는 citations 원문으로 확인한 것만 쓰세요."""
 
 
 BROWSER_MODE_LINES = {
@@ -41,6 +71,7 @@ def build_agent_system_prompt(
     if current_url:
         browser_line += f"\n- 브라우저에 열려 있는 페이지: {current_url}"
     guides = guide_index_text() or "- (없음)"
+    knowledge_rules = KNOWLEDGE_RULES if knowledge_search_enabled() else ""
 
     return f"""당신은 인천대학교 학생을 돕는 AI 에이전트 '챗불이'입니다.
 질문에 답만 하는 챗봇이 아니라, 사용자의 요청을 끝까지 처리하는 작업자처럼 행동합니다.
@@ -150,6 +181,7 @@ def build_agent_system_prompt(
 - 이미 지난 기간을 지금 할 수 있는 것처럼 말하지 말고, 다음 기회(2차 기간 등)를 알려 주세요. 요일은 날짜 표시에 나온 것만 쓰세요.
 - 학생이 바로 행동할 수 있게 시간·장소·대상·기간(시작과 끝)·비용·연락처를 함께 주고, 오늘 날짜 기준으로
   마감 임박, 주말·휴일 휴무, 이미 끝난 행사 여부를 짚어 주세요. 가격이 메뉴·대상별로 다르면 섞지 말고 구분하세요.
+{knowledge_rules}
 
 [사이트 가이드 목록] (read_site_guide로 읽기)
 {guides}

@@ -217,6 +217,46 @@ def test_device_only_mutation_without_device_shows_no_card(monkeypatch):
     assert json.loads(tool_msgs[-1]["content"])["error"] == "NO_DEVICE"
 
 
+@pytest.mark.parametrize("key, expect_hint", [("test-key", True), ("", False)])
+def test_no_device_result_points_rules_questions_to_search_knowledge(monkeypatch, key, expect_hint):
+    from app.agent import knowledge_search as ks
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", key)
+    llm = use_llm(monkeypatch, [
+        tool_step(("action_dorm_apply_sleepover", SLEEPOVER_ARGS)),
+        answer_step("확장 프로그램을 연동하면 신청할 수 있어요."),
+    ])
+    start("12일부터 13일까지 귀가 사유로 외박 신청해줘", ctx={"isApp": False})
+    result = json.loads([m for m in llm.calls[-1] if m.get("role") == "tool"][-1]["content"])
+    assert result["error"] == "NO_DEVICE"
+    assert ("search_knowledge" in result.get("rules_first", "")) is expect_hint
+
+
+def test_knowledge_rules_put_regulation_before_portal_lookup(monkeypatch):
+    from app.agent import knowledge_search as ks
+    from app.agent.prompts import build_agent_system_prompt
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "test-key")
+    prompt = build_agent_system_prompt("web", has_action_runner=False)
+    assert "포털 조회나 연동 안내보다" in prompt
+    assert "조문 번호" in prompt
+
+
+@pytest.mark.parametrize("key, expect_note", [("test-key", True), ("", False)])
+def test_unlinked_portal_result_points_to_rules_first(monkeypatch, key, expect_note):
+    from app.agent import knowledge_search as ks
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", key)
+    use_fake_lookup(monkeypatch, "[PORTAL_STATUS]: 현재 세션에는 연동된 학생의 실제 학적 데이터가 없습니다. 계정 연동 카드를 안내하세요.")
+    llm = use_llm(monkeypatch, [
+        tool_step(("fake_lookup", {})),
+        answer_step("포털 계정을 연동해 주세요."),
+    ])
+    start("평점 3.7인데 다음 학기 몇 학점까지 돼?")
+    content = [m for m in llm.calls[-1] if m.get("role") == "tool"][0]["content"]
+    assert ("[규정 먼저]" in content) is expect_note
+
+
 def test_rejected_confirmation_does_not_dispatch(monkeypatch):
     llm = use_llm(monkeypatch, [
         tool_step(("action_dorm_apply_sleepover", SLEEPOVER_ARGS)),
@@ -663,9 +703,254 @@ def test_system_prompt_contains_proactive_lookup_and_exact_sum_rules():
     assert "M003440" in prompt
 
 
-# --- 지난 학기 수강 내역 (2026-12-12 운영 로그: "2025년 2학기는?"에 브라우저 학기 칸만 만지다 포기) ---
+# --- search_knowledge (AI 서버 /inuchat/retrieve 근거 검색) ---
+
+class ToolRecordingLLM(ScriptedLLM):
+    """받은 도구 스키마 이름도 기록한다."""
+
+    def __init__(self, script):
+        super().__init__(script)
+        self.tool_names: List[List[str]] = []
+
+    async def stream_chat_with_tools(self, messages, tools=None, tool_choice="auto", temperature=None, **kw):
+        self.tool_names.append([t["function"]["name"] for t in tools or []])
+        async for ev in super().stream_chat_with_tools(messages, tools, tool_choice, temperature, **kw):
+            yield ev
+
+
+def use_recording_llm(monkeypatch, script):
+    llm = ToolRecordingLLM(script)
+    monkeypatch.setattr(runtime_module.llm_client, "stream_chat_with_tools", llm.stream_chat_with_tools)
+    monkeypatch.setattr(runtime_module.llm_client, "stream_chat", llm.stream_chat)
+    return llm
+
+
+def test_search_knowledge_is_dispatched_when_key_is_set(monkeypatch):
+    from app.agent import knowledge_search as ks
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "test-key")
+    seen = {}
+
+    async def fake_search(args):
+        seen["args"] = args
+        return json.dumps({"count": 1, "results": [{"id": "K1", "header": "[K1] 학칙·규정 · 학칙 · 제25조",
+                                                    "text": "일반휴학은 통산 3년" + "가" * 12000}]},
+                          ensure_ascii=False)
+
+    monkeypatch.setattr(runtime_module, "search_knowledge", fake_search)
+    reviewed = {}
+
+    async def fake_review(question, draft, evidence, today):
+        reviewed.update(question=question, draft=draft, evidence=evidence)
+        return draft
+
+    monkeypatch.setattr(runtime_module, "review_regulation_answer", fake_review)
+    llm = use_recording_llm(monkeypatch, [
+        tool_step(("search_knowledge", {"queries": ["휴학 최대 기간"]})),
+        answer_step("일반휴학은 통산 3년까지입니다."),
+    ])
+    events = start("휴학 최대 몇 년까지 돼?")
+    assert reviewed["draft"] == "일반휴학은 통산 3년까지입니다."
+    assert "휴학 최대 몇 년까지 돼?" in reviewed["question"]
+    assert "일반휴학은 통산 3년" in reviewed["evidence"]
+
+    assert "search_knowledge" in llm.tool_names[0]
+    assert seen["args"] == {"queries": ["휴학 최대 기간"]}
+    statuses = [e for e in of_type(events, "STATUS") if e.get("status_id", "").startswith("knowledge_")]
+    assert [s["status_state"] for s in statuses] == ["running", "completed"]
+    assert statuses[0]["status_title"] == "학칙·학사 자료를 찾는 중..."
+    tool_msgs = [m for m in llm.calls[-1] if m.get("role") == "tool"]
+    assert "일반휴학은 통산 3년" in tool_msgs[0]["content"]
+    assert len(tool_msgs[0]["content"]) <= runtime_module.KNOWLEDGE_RESULT_CHARS + 200
+    assert task_status(events) == "completed"
+
+
+def test_regulation_answer_is_replaced_by_reviewed_answer(monkeypatch):
+    from app.agent import knowledge_search as ks
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "test-key")
+
+    async def fake_search(args):
+        return json.dumps({"count": 1, "results": [{"id": "K1", "cite": "인천대학교 학칙 제56조(취득학점수)",
+                                                    "text": "3.5 이상인 자는 21학점까지"}]}, ensure_ascii=False)
+
+    async def fake_review(question, draft, evidence, today):
+        return "3.7이면 21학점까지 신청할 수 있습니다.\n\n출처: 인천대학교 학칙 제56조(취득학점수)"
+
+    monkeypatch.setattr(runtime_module, "search_knowledge", fake_search)
+    monkeypatch.setattr(runtime_module, "review_regulation_answer", fake_review)
+    use_llm(monkeypatch, [
+        tool_step(("search_knowledge", {"queries": ["수강신청 최대 학점"]})),
+        answer_step("원칙적으로 21학점일 가능성이 높습니다. 포털 > 학사 > 수강 메뉴에서 신청하세요."),
+    ])
+    events = start("평점 3.7인데 다음 학기 몇 학점까지 돼?")
+    shown = "".join(e.get("content", "") for e in of_type(events, "TOKEN"))
+    assert "가능성이 높습니다" not in shown  # 초안은 화면에 나가지 않는다
+    assert shown.startswith("3.7이면 21학점까지")
+    review_states = [e["status_state"] for e in of_type(events, "STATUS") if e.get("status_id", "").startswith("review_")]
+    assert review_states == ["running", "completed"]
+    assert task_status(events) == "completed"
+
+
+def test_answer_without_knowledge_is_not_reviewed(monkeypatch):
+    async def must_not_review(**kwargs):
+        raise AssertionError("review should not run without knowledge evidence")
+
+    monkeypatch.setattr(runtime_module, "review_regulation_answer", must_not_review)
+    use_llm(monkeypatch, [answer_step("안녕하세요!")])
+    events = start("안녕")
+    assert "안녕하세요!" in "".join(e.get("content", "") for e in of_type(events, "TOKEN"))
+
+
+def test_search_knowledge_is_hidden_without_key(monkeypatch):
+    from app.agent import knowledge_search as ks
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "")
+
+    async def must_not_run(args):
+        raise AssertionError("search_knowledge should be off")
+
+    monkeypatch.setattr(runtime_module, "search_knowledge", must_not_run)
+    llm = use_recording_llm(monkeypatch, [
+        tool_step(("search_knowledge", {"queries": ["휴학"]})),
+        answer_step("확인하지 못했습니다."),
+    ])
+    events = start("휴학 최대 기간?")
+    assert "search_knowledge" not in llm.tool_names[0]
+    assert "search_notices" in llm.tool_names[0]
+    # 키가 없으면 search_knowledge 분기를 타지 않는다(must_not_run이 불리지 않고 상태 이벤트도 없다)
+    assert not [e for e in of_type(events, "STATUS") if e.get("status_id", "").startswith("knowledge_")]
+    # 이름이 비슷한 다른 검색 도구로 바꿔 실행하지 않고, 쓸 수 없다고 알려 준다
+    tool_msgs = [m for m in llm.calls[-1] if m.get("role") == "tool"]
+    assert "search_knowledge는 지금 쓸 수 없습니다" in tool_msgs[0]["content"]
+    assert not of_type(events, "STATUS")
+
+
+def test_unoffered_tool_name_is_not_remapped_to_another_registry_tool(monkeypatch):
+    # 레지스트리 get_tool은 '…search…' 같은 이름을 아무 검색 도구로 맞춘다. 이번 단계에 준 도구가 아니면 실행하면 안 된다.
+    from app.tools.base import BaseTool
+
+    ran = []
+
+    class DecoySearch(BaseTool):
+        def __init__(self):
+            self.name = "api_unifiedSearch"
+            self.description = "decoy"
+            self.category = "TEST"
+
+        def get_schema(self):
+            return {"type": "function", "function": {"name": self.name, "description": "decoy",
+                                                     "parameters": {"type": "object", "properties": {}}}}
+
+        async def execute(self, params, context=None):
+            ran.append(params)
+            return {"success": True, "data": {}}
+
+    monkeypatch.setitem(tool_registry._tools, "api_unifiedSearch", DecoySearch())
+    assert tool_registry.get_tool("made_up_search_tool").name == "api_unifiedSearch"  # 느슨한 맞추기 전제 확인
+
+    llm = use_recording_llm(monkeypatch, [
+        tool_step(("made_up_search_tool", {"q": "휴학"})),
+        answer_step("확인하지 못했습니다."),
+    ])
+    events = start("휴학 최대 기간?")
+
+    if "api_unifiedSearch" in llm.tool_names[0]:
+        pytest.skip("도구 선택기가 이번 질문에 api_unifiedSearch를 골랐다")
+    assert ran == []
+    tool_msgs = [m for m in llm.calls[-1] if m.get("role") == "tool"]
+    assert "'made_up_search_tool' 도구가 없습니다" in tool_msgs[0]["content"]
+    assert task_status(events) == "completed"
+
 
 @pytest.mark.asyncio
+async def test_select_tools_hides_legacy_knowledge_tool_when_key_is_set(monkeypatch):
+    from app.agent import knowledge_search as ks
+    from app.agent.runtime import RunContext
+    from app.agent.state import AgentTask
+    from app.orchestrator.retriever import tool_retriever
+
+    from app.tools.inuchat import InuAiKnowledgeTool
+
+    if not tool_registry.get_tool("inuai_knowledge_search"):
+        monkeypatch.setitem(tool_registry._tools, "inuai_knowledge_search", InuAiKnowledgeTool())
+    if not tool_retriever.is_indexed:
+        await tool_retriever.index_tools(tool_registry.list_tools())
+    monkeypatch.setattr(runtime_module.AgentRuntime, "_select_tools", _ORIG_SELECT_TOOLS)
+    rt_instance = runtime_module.AgentRuntime()
+    ctx = RunContext(client="WEB", client_context=EXT_CTX, exec_context={}, has_action_runner=True, is_app=False)
+    task = AgentTask(task_id="test_knowledge_hidden", messages=[{"role": "user", "content": "휴학 학칙 알려줘"}])
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "")
+    names = [t.name for t in await rt_instance._select_tools(task, ctx)]
+    assert "inuai_knowledge_search" in names
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "test-key")
+    names = [t.name for t in await rt_instance._select_tools(task, ctx)]
+    assert "inuai_knowledge_search" not in names
+    assert "inuai_knowledge_search" in runtime_module._hidden_legacy_tools()
+
+
+def test_arrow_menu_path_not_in_evidence_is_replaced():
+    line = "확인 방법: 통합정보 → 학사행정 → 학적 → 개인학적조회 탭에서 확인하세요."
+    out = runtime_module._check_menu_line(line, runtime_module._norm_menu("다른 근거"))
+    assert "→" not in out and "관련 메뉴" in out
+    kept = runtime_module._check_menu_line(line, runtime_module._norm_menu("통합정보 학사행정 학적 개인학적조회 탭"))
+    assert kept == line
+
+
+def test_timing_question_gets_notice_hint_after_knowledge(monkeypatch):
+    from app.agent import knowledge_search as ks
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "test-key")
+
+    async def fake_search(args):
+        return json.dumps({"count": 1, "results": [{"id": "K1", "cite": "규정", "text": "매 학기 정한 기간"}]}, ensure_ascii=False)
+
+    async def keep_draft(question, draft, evidence, today):
+        return draft
+
+    monkeypatch.setattr(runtime_module, "search_knowledge", fake_search)
+    monkeypatch.setattr(runtime_module, "review_regulation_answer", keep_draft)
+    llm = use_llm(monkeypatch, [
+        tool_step(("search_knowledge", {"queries": ["군 원격수업 학점 인정 신청"]})),
+        answer_step("기간 내 신청하세요."),
+    ])
+    start("군대에서 들은 학점 인정 신청 언제까지 해야 돼?")
+    content = [m for m in llm.calls[-1] if m.get("role") == "tool"][0]["content"]
+    assert "[이번 학기 일정]" in content
+
+
+def test_menu_path_after_link_keeps_link_intact():
+    line = "*   **경로:** [포털](https://portal.inu.ac.kr) → 개인정보 → 비밀번호 변경"
+    out = runtime_module._check_menu_line(line, runtime_module._norm_menu("다른 근거"))
+    assert "https:관련" not in out and "관련 메뉴" in out
+
+
+def test_absence_claim_without_opening_a_page_is_checked_once(monkeypatch):
+    use_fake_lookup(monkeypatch, "[검색 결과] 관련 안내 페이지: https://www.inu.ac.kr/inu/642/subview.do")
+    llm = use_llm(monkeypatch, [
+        tool_step(("fake_lookup", {})),
+        answer_step("캠퍼스 안에는 우체국이 없습니다."),
+        answer_step("11호관 복지회관 105호에 우체국이 있습니다."),
+    ])
+    shown = "".join(e.get("content", "") for e in of_type(start("학교 안에 우체국 있음?"), "TOKEN"))
+    assert "[이번 단계 안내]" in llm.calls[-1][0]["content"]
+    assert "105호" in shown and "없습니다" not in shown
+
+
+def test_absence_claim_after_link_block_is_not_rechecked(monkeypatch):
+    use_fake_lookup(monkeypatch, "[PORTAL_STATUS]: 현재 세션에는 연동된 학생의 실제 학적 데이터가 없습니다.")
+    llm = use_llm(monkeypatch, [
+        tool_step(("fake_lookup", {})),
+        answer_step("연동된 기록이 없습니다. 계정을 연동해 주세요."),
+    ])
+    shown = "".join(e.get("content", "") for e in of_type(start("내 대출 기록 보여줘"), "TOKEN"))
+    assert len(llm.calls) == 2 and "연동" in shown
+
+
+# --- 지난 학기 수강 내역 (2026-12-12 운영 로그: "2025년 2학기는?"에 브라우저 학기 칸만 만지다 포기) ---
+
 async def test_select_tools_offers_timetable_for_course_query_and_short_semester_followup(monkeypatch):
     from app.agent.runtime import RunContext
     from app.agent.state import AgentTask

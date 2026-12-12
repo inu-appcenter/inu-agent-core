@@ -42,6 +42,13 @@ from app.agent.browser.controller import (
     browser_tool_schemas,
 )
 from app.agent.dates import today_kst
+from app.agent.answer_review import review_regulation_answer
+from app.agent.knowledge_search import (
+    SEARCH_KNOWLEDGE,
+    knowledge_search_enabled,
+    search_knowledge,
+    search_knowledge_schema,
+)
 from app.agent.notice_search import SEARCH_NOTICES, search_notices, search_notices_schema
 from app.agent.playbook import extract_playbook_from_task, format_playbook_hints, playbook_store
 from app.agent.prompts import build_agent_system_prompt
@@ -76,6 +83,7 @@ RUN_TIME_BUDGET_SECONDS = 150
 MAX_TOOL_RESULT_CHARS = 6000
 GRADE_RESULT_CHARS = 12000  # 성적·취득학점 종합 조회(요약+졸업요건+학기별+과목별)
 NOTICE_RESULT_CHARS = 9000  # 공지 검색은 본문 몇 개를 함께 돌려주므로 조금 더 길게 둔다
+KNOWLEDGE_RESULT_CHARS = 9000  # 학칙·규정 근거 조각 최대 15개
 BROWSER_RESULT_CHARS = 9000   # 페이지 스냅샷 (본문 + 요소 목록)
 MAX_PROMPT_MESSAGES = 60      # 프롬프트에 넣는 최근 메시지 수
 MAX_STORED_MESSAGES = 120
@@ -85,6 +93,14 @@ MAX_DOMAIN_TOOLS = 20
 ALWAYS_AVAILABLE_TOOLS = ["lookup_campus_sites", "read_site_guide"]
 # 레거시 엔진용 단발성 탐색 도구: 이 런타임에서는 browser_* 도구가 대신한다
 HIDDEN_LEGACY_TOOLS = {"campus_web_fetch", "campus_client_browse"}
+# search_knowledge가 켜지면(AI_SERVER_INTERNAL_API_KEY 설정) 생성 답변을 받던 예전 지식 도구는 숨긴다
+KNOWLEDGE_LEGACY_TOOLS = {"inuai_knowledge_search", "api_inu_ai_knowledge"}
+
+
+def _hidden_legacy_tools() -> set:
+    if knowledge_search_enabled():
+        return HIDDEN_LEGACY_TOOLS | KNOWLEDGE_LEGACY_TOOLS
+    return HIDDEN_LEGACY_TOOLS
 
 _STUDENT_ID_RE = re.compile(r"\b(?:19|20)\d{7}\b")
 
@@ -99,6 +115,10 @@ class RunContext:
     is_app: bool
     browser_caps: BrowserCapabilities = field(default_factory=BrowserCapabilities)
     started_at: float = field(default_factory=time.monotonic)
+    # 이번 단계에 모델에게 준 도구 이름. 느슨한 이름 맞추기로 바뀐 도구는 이 안에 있을 때만 실행한다.
+    offered_tools: set = field(default_factory=set)
+    # 이번 요청에서 search_knowledge가 근거를 돌려줬는지. 그렇다면 최종 답을 근거와 대조하는 검토를 한 번 거친다.
+    used_knowledge: bool = False
 
 
 @dataclass
@@ -381,7 +401,7 @@ _UNCHECKED_NO_RE = re.compile(r"찾지 못했|찾을 수 없|확인되지 않|�
                               r"|생략되어|(명시|요약|안내|기재)되어 있지 않|나와 있지 않|적혀 있지 않|요약본|첨부(파일|된|한)?.{0,15}확인")
 
 
-_MENU_SPLIT_RE = re.compile(r"\s*(?:>|›|＞)\s*")
+_MENU_SPLIT_RE = re.compile(r"\s*(?:>|›|＞|→)\s*")
 _MENU_TAIL_STOP_RE = re.compile(r"\*\*|`| 메뉴|에서|으로|로 |을 |를 |,|\.|$")
 
 
@@ -392,7 +412,7 @@ def _norm_menu(text: str) -> str:
 def _check_menu_line(line: str, evidence: str) -> str:
     """'포털 > 학사정보 > 시간표 조회'처럼 메뉴 경로가 든 줄에서, 이번 턴 도구 결과에 없는 경로를 '관련 메뉴'로 바꾼다.
     모델이 확인하지 않은 메뉴 경로를 지어내는 일이 프롬프트 규칙만으로는 막히지 않았다."""
-    if line.count(">") + line.count("›") + line.count("＞") < 2 or "|" in line or "<" in line:
+    if line.count(">") + line.count("›") + line.count("＞") + line.count("→") < 2 or "|" in line or "<" in line:
         return line
     parts = _MENU_SPLIT_RE.split(line)
     if len(parts) < 3 or not parts[0].strip() or any(not p.strip() or len(p.strip()) > 40 for p in parts[1:-1]):
@@ -407,7 +427,9 @@ def _check_menu_line(line: str, evidence: str) -> str:
     if all(_norm_menu(p) and _norm_menu(p) in evidence for p in pieces):
         return line
     first = parts[0]
-    cut = max(first.rfind(" "), first.rfind(","), first.rfind(":"))
+    # 링크·URL 안의 ':'(https:)에서 자르지 않도록 가린 뒤 자를 곳을 찾는다
+    masked = re.sub(r"\[[^\]]*\]\([^)]*\)|https?://\S+", lambda m: "x" * len(m.group(0)), first)
+    cut = max(masked.rfind(" "), masked.rfind(","), masked.rfind(":"))
     lead = first[: cut + 1]
     rest = re.sub(r"^(?:\*\*|`)*(?:\s*메뉴)?", "", rest)
     return f"{lead}관련 메뉴{rest}"
@@ -432,6 +454,58 @@ class _MenuPathGuard:
     def flush(self) -> str:
         line, self._line = self._line, ""
         return _check_menu_line(line, self._evidence) if line else ""
+
+
+# "캠퍼스에 ○○은 없다"처럼 있고 없음을 단정하는 답. 안내 페이지를 열어 보지 않고 이렇게 끝내지 않게 한 번 확인시킨다(S17).
+_ABSENCE_RE = re.compile(r"없습니다|없어요|없는 것으로|운영되지 않|운영하지 않|존재하지 않")
+_PAGE_TOOLS = ("browser_open", "read_site_guide", SEARCH_NOTICES, SEARCH_KNOWLEDGE)
+_ABSENCE_NOTE = ("방금 쓴 답은 '없다'고 단정하지만 이번 질문에서 안내 페이지를 하나도 열어 보지 않았습니다. "
+                 "lookup_campus_sites나 read_site_guide가 알려 준 관련 안내 페이지를 browser_open으로 열거나 "
+                 "search_knowledge로 찾아 확인한 뒤 답하세요. 확인해도 없으면 그때 없다고 하세요.")
+
+
+def _turn_auth_blocked(task: AgentTask) -> bool:
+    """이번 턴에 연동·단말기가 없어 막힌 결과가 있으면, '기록이 없다'는 답은 확인할 페이지가 없는 정상 답이다."""
+    ev = _turn_evidence(task)
+    return bool(re.search(r"NO_DEVICE|auth_required|LOGIN_REQUIRED|로그인이 필요", ev)) or bool(_LINK_NEEDED_RE.search(ev))
+
+
+def _looked_up_this_turn(task: AgentTask) -> bool:
+    """이번 턴에 계획 갱신 말고 무언가를 찾아본 도구가 있었는지."""
+    for m in reversed(task.messages):
+        if m.get("role") == "user":
+            return False
+        for tc in m.get("tool_calls") or []:
+            if (tc.get("function") or {}).get("name") != "update_plan":
+                return True
+    return False
+
+
+def _opened_page_this_turn(task: AgentTask) -> bool:
+    return any(_called_this_turn(task, name) for name in _PAGE_TOOLS)
+
+
+_TIMING_RE = re.compile(r"언제|기간|마감|며칠|까지 ?신청|신청 ?해야|신청하")
+
+
+def _called_this_turn(task: AgentTask, name: str) -> bool:
+    for m in reversed(task.messages):
+        if m.get("role") == "user":
+            return False
+        for tc in m.get("tool_calls") or []:
+            if (tc.get("function") or {}).get("name") == name:
+                return True
+    return False
+
+
+# 근거 번호([K1], [K2, K5])는 답에 쓰지 않는다
+_EVIDENCE_ID_RE = re.compile(r"[ \t]*\[K\d+(?:\s*,\s*K\d+)*\]")
+
+
+def _review_question(task: AgentTask, max_turns: int = 4) -> str:
+    """검토자에게 줄 질문 맥락: 최근 학생 메시지들(되묻기에 답한 학년·학번 등 포함)."""
+    users = [str(m.get("content")) for m in task.messages if m.get("role") == "user" and isinstance(m.get("content"), str)]
+    return "\n".join(f"- {u}" for u in users[-max_turns:])
 
 
 def _turn_evidence(task: AgentTask) -> str:
@@ -515,6 +589,24 @@ _NO_DEVICE_RESULT = json.dumps({
     "note": "이 작업은 사용자 단말기(인천대 에이전트 확장 프로그램 또는 앱)에서만 실행됩니다. 지금은 연결된 단말기가 없어 실행할 수 없습니다. "
             "승인을 요청하지 말고, 확장 프로그램 설치·포털 계정 연동 방법과, 도구 결과·사이트 가이드에서 확인한 직접 신청 경로만 안내하세요(메뉴 경로를 지어내지 마세요).",
 }, ensure_ascii=False)
+
+
+_NO_DEVICE_RULES_NOTE = (
+    "질문에 학칙·규정으로 답할 수 있는 부분(기준·상한·자격·횟수·학점)이 있으면 연동 안내로 끝내지 말고 search_knowledge로 찾아 먼저 답하세요. "
+    "학생이 말한 성적·학년·학기 같은 정보가 있으면 그 값으로 규정을 적용해 결론을 내고, 본인 기록 확인은 그 뒤에 덧붙이세요."
+)
+
+
+# 도메인 도구가 "포털 계정이 연동되지 않았다"고 돌려줄 때 쓰는 문구들
+_LINK_NEEDED_RE = re.compile(r"계정 연동|연동된 학생의 실제 학적 데이터가 없|AUTH_REQUIRED|NO_CREDENTIALS")
+
+
+def _no_device_result() -> str:
+    if not knowledge_search_enabled():
+        return _NO_DEVICE_RESULT
+    data = json.loads(_NO_DEVICE_RESULT)
+    data["rules_first"] = _NO_DEVICE_RULES_NOTE
+    return json.dumps(data, ensure_ascii=False)
 
 
 def _needs_missing_device(rt: "RunContext", tool: Any) -> bool:
@@ -761,6 +853,7 @@ class AgentRuntime:
         retry_note = ""
         retried_broken_call = False
         retried_unchecked_no = False
+        checked_absence = False
         repeat_counts: Dict[str, int] = {}
         consecutive_browser_steps = 0
         playbook_hint_text = ""
@@ -791,9 +884,12 @@ class AgentRuntime:
 
             domain_tools = await self._select_tools(task, rt)
             tool_schemas = (
-                control_tool_schemas() + [search_notices_schema()] + browser_tool_schemas()
+                control_tool_schemas() + [search_notices_schema()]
+                + ([search_knowledge_schema()] if knowledge_search_enabled() else [])
+                + browser_tool_schemas()
                 + [_with_today_weekday(t.get_schema()) for t in domain_tools]
             )
+            rt.offered_tools = {t["function"]["name"] for t in tool_schemas if t.get("function")}
             messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
             messages += self._prompt_messages(task)
 
@@ -821,7 +917,13 @@ class AgentRuntime:
             sanitizer = _TokenSanitizer()
             menu_guard = _MenuPathGuard(_turn_evidence(task))
             # 이어지는 질문의 첫 답은 잠시 붙잡는다: 도구 없이 "없다/찾지 못했다"로 답하면 버리고 다시 찾게 한다(S26)
-            hold = (not retried_unchecked_no and _user_turn(task) > 1 and not _turn_evidence(task).strip())
+            followup_hold = (not retried_unchecked_no and _user_turn(task) > 1 and not _turn_evidence(task).strip())
+            # 페이지를 하나도 열지 않은 답은 붙잡아 두었다가 '없다'로 끝나면 확인시킨다
+            absence_hold = (not checked_absence and _looked_up_this_turn(task)
+                            and not _opened_page_this_turn(task) and not _turn_auth_blocked(task))
+            hold = followup_hold or absence_hold
+            # 규정 근거로 쓰는 답은 화면에 바로 흘리지 않고 모았다가 근거와 대조해 고친 뒤 보낸다
+            review = rt.used_knowledge
             held: List[str] = []
             try:
                 async for event_type, data in llm_client.stream_chat_with_tools(
@@ -832,14 +934,14 @@ class AgentRuntime:
                     elif event_type == "content_chunk" and data:
                         streamed_content = True
                         visible = menu_guard.feed(sanitizer.feed(data))
-                        if visible and hold:
+                        if visible and (hold or review):
                             held.append(visible)
                         elif visible:
                             yield AgentStreamEvent(event_type="TOKEN", content=visible)
                     elif event_type == "done":
                         response = data
                 tail = menu_guard.feed(sanitizer.flush()) + menu_guard.flush()
-                if tail and hold:
+                if tail and (hold or review):
                     held.append(tail)
                 elif tail:
                     yield AgentStreamEvent(event_type="TOKEN", content=tail)
@@ -880,8 +982,13 @@ class AgentRuntime:
                 )
                 continue
             content = _SPECIAL_TOKEN_RE.sub("", content).strip() if _SPECIAL_TOKEN_RE.search(content) else content
+            if absence_hold and not tool_calls and _ABSENCE_RE.search(content) and not re.search(r"로그인|연동", content):
+                logger.warning(f"[AGENT_TASK] absence claim without opening a page in task={task.task_id}; asking to check")
+                checked_absence = True
+                retry_note = _ABSENCE_NOTE
+                continue
             if hold:
-                if not tool_calls and _UNCHECKED_NO_RE.search(content):
+                if followup_hold and not tool_calls and _UNCHECKED_NO_RE.search(content):
                     # 모델에게 다시 찾으라고 해도(도구 강제 포함) 앞 결과로 답하는 일이 있어, 서버가 이번 질문으로 직접 찾는다
                     args = _followup_search_args(task)
                     logger.warning(f"[AGENT_TASK] 'not found' answer without a tool call this turn in task={task.task_id}; "
@@ -890,8 +997,23 @@ class AgentRuntime:
                     tool_calls = self._assign_call_ids({"tool_calls": [
                         {"type": "function", "function": {"name": SEARCH_NOTICES, "arguments": args}}]})
                     content, held = "", []
-                if held:
+                if held and not review:
                     yield AgentStreamEvent(event_type="TOKEN", content="".join(held))
+            if review and tool_calls and held:
+                # 도구를 더 부르기 전에 쓴 말(예고 문장)은 검토 대상이 아니므로 그대로 보낸다
+                yield AgentStreamEvent(event_type="TOKEN", content="".join(held))
+            if review and not tool_calls and content.strip():
+                status_id = f"review_{uuid4().hex[:8]}"
+                yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="답변을 학칙 근거와 대조하는 중...",
+                                       status_category="INU_AI_KNOWLEDGE", status_state="running")
+                content = await review_regulation_answer(
+                    question=_review_question(task), draft=content, evidence=_turn_evidence(task),
+                    today=today_kst().isoformat(),
+                )
+                content = _EVIDENCE_ID_RE.sub("", _SPECIAL_TOKEN_RE.sub("", content)).strip()
+                streamed_content = False  # 모아 둔 초안 대신 고친 답을 보낸다
+                yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="답변 검토 완료",
+                                       status_category="INU_AI_KNOWLEDGE", status_state="completed")
             if not tool_calls and content:
                 # 화면에 보낸 것과 같게 저장한다(확인 안 된 메뉴 경로는 '관련 메뉴'로)
                 evidence = _norm_menu(_turn_evidence(task))
@@ -1045,7 +1167,7 @@ class AgentRuntime:
                 logger.info(f"[AGENT] request_confirmation tool '{bound_name}' → '{match.name}'")
                 bound_name = match.name
             if bound_name not in BROWSER_TOOL_NAMES and _needs_missing_device(rt, tool_registry.get_tool(bound_name)):
-                outcome.content = _NO_DEVICE_RESULT
+                outcome.content = _no_device_result()
                 return
             if bound_name in BROWSER_TOOL_NAMES and _has_intent_credit(task):
                 # 사용자가 이번 요청에서 이미 이 사이트의 신청을 승인했다 → 같은 카드를 다시 띄우지 않고 진행.
@@ -1085,14 +1207,50 @@ class AgentRuntime:
                                    status_category="CAMPUS_BROWSE", status_state="completed")
             return
 
-        tool = tool_registry.get_tool(name) if name not in HIDDEN_LEGACY_TOOLS else None
+        if name == SEARCH_KNOWLEDGE and knowledge_search_enabled():
+            status_id = f"knowledge_{tc['id'][-8:] if tc.get('id') else uuid4().hex[:8]}"
+            yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="학칙·학사 자료를 찾는 중...",
+                                   status_category="INU_AI_KNOWLEDGE", status_state="running")
+            logger.info(f"[AGENT] search_knowledge args={json.dumps(args, ensure_ascii=False)[:300]}")
+            try:
+                raw = await search_knowledge(args)
+                outcome.content = _truncate(raw, KNOWLEDGE_RESULT_CHARS)
+                if '"results"' in raw and '"count": 0' not in raw:
+                    rt.used_knowledge = True
+                    if _TIMING_RE.search(task.latest_user_message()) and not _called_this_turn(task, SEARCH_NOTICES):
+                        outcome.content += ("\n[이번 학기 일정]: 학생이 기간·시기를 묻습니다. 규정의 일반 시기만 말하지 말고 "
+                                            "search_notices로 이번 학기 신청 기간 공지를 찾아 날짜를 함께 쓰세요.")
+            except Exception as e:
+                logger.exception("[AGENT] search_knowledge failed")
+                outcome.content = json.dumps(
+                    {"error": f"학칙·규정 검색 실패 ({type(e).__name__})",
+                     "note": "search_notices나 browser_open으로 원문을 확인하세요"},
+                    ensure_ascii=False)
+            yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="학칙·학사 자료 확인 완료",
+                                   status_category="INU_AI_KNOWLEDGE", status_state="completed")
+            return
+
+        if name == SEARCH_KNOWLEDGE:
+            # 키가 없어 꺼진 도구: 이름이 비슷한 다른 검색 도구로 바꿔 실행하지 않는다
+            outcome.content = json.dumps({
+                "error": "search_knowledge는 지금 쓸 수 없습니다.",
+                "note": "학칙·규정은 search_notices로 공지를 찾거나 browser_open으로 원문을 여세요.",
+            }, ensure_ascii=False)
+            return
+
+        tool = tool_registry.get_tool(name) if name not in _hidden_legacy_tools() else None
+        if tool is not None and tool.name != name and tool.name not in rt.offered_tools:
+            # 레지스트리는 이름을 느슨하게 맞춘다('…search…' → 아무 검색 도구). 정확한 이름이 아니고
+            # 이번에 준 목록에도 없는 도구로 바뀌었으면 실행하지 않는다(정확한 이름의 작업 도구는 그대로 허용).
+            logger.warning(f"[AGENT] tool '{name}' resolved to unoffered '{tool.name}'; rejecting")
+            tool = None
         if tool is None:
             outcome.content = json.dumps({"error": f"'{name}' 도구가 없습니다. 제공된 도구 목록에서 고르세요."}, ensure_ascii=False)
             return
 
         # 단말기가 없으면 실행될 수 없는 작업 → 승인 카드를 띄우지 않고 모델에게 안내하게 한다
         if is_mutation_tool(tool) and _needs_missing_device(rt, tool):
-            outcome.content = _NO_DEVICE_RESULT
+            outcome.content = _no_device_result()
             return
 
         # 변경 작업을 승인 없이 바로 호출하면 런타임이 승인 요청으로 바꾼다 (안전장치)
@@ -1310,6 +1468,9 @@ class AgentRuntime:
                 text = json.dumps(raw_last, ensure_ascii=False, default=str)
             except Exception:
                 text = str(raw_last)
+        if text and knowledge_search_enabled() and not rt.used_knowledge and _LINK_NEEDED_RE.search(text):
+            # 포털 계정이 연동되지 않아 본인 기록을 못 봤다 → 규정으로 답할 수 있는 부분은 먼저 답하게 한다
+            text += "\n[규정 먼저]: " + _NO_DEVICE_RULES_NOTE
         outcome.content = _truncate(_mask(text)) if text else json.dumps({"status": "success", "data": None}, ensure_ascii=False)
 
     # ------------------------------------------------------------------ #
@@ -1616,10 +1777,12 @@ class AgentRuntime:
                 "action_lms_get_courses",
             ],
         }
+        hidden = _hidden_legacy_tools()
         for keywords, aliases in intent_tool_map.items():
             if any(kw in q_lower for kw in keywords):
                 for alias in aliases:
-                    add(tool_registry.get_tool(alias))
+                    if alias not in hidden:
+                        add(tool_registry.get_tool(alias))
 
         for name in task.pinned_tools:
             add(tool_registry.get_tool(name))
@@ -1643,7 +1806,7 @@ class AgentRuntime:
             logger.warning(f"[AGENT_TASK] tool retrieval failed: {e}")
         for name in ALWAYS_AVAILABLE_TOOLS:
             add(tool_registry.get_tool(name))
-        selected = [t for t in selected if t.name not in HIDDEN_LEGACY_TOOLS]
+        selected = [t for t in selected if t.name not in hidden]
         return selected[:MAX_DOMAIN_TOOLS]
 
     @staticmethod

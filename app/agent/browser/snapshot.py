@@ -447,7 +447,10 @@ def parse_html(html: str, url: str) -> Dict[str, Any]:
     # 메뉴·꼬리말은 본문에서 빼지만, 꼬리말의 주소·전화(기관 위치)는 자주 묻는 정보라 따로 남긴다
     snap["footer"] = _footer_contact("".join(parser.text_parts))
     lower_url = url.lower()
-    snap["login_wall"] = any(m in lower_url for m in LOGIN_URL_MARKERS) or (
+    url_wall = any(m in lower_url for m in LOGIN_URL_MARKERS)
+    snap["login_wall"] = url_wall or (
         snap["has_password"] and ("로그인" in snap["title"] or "로그인" in snap["text"][:1500]) and len(snap["text"]) < 1500
     )
+    # 주소가 아니라 '비밀번호 칸·짧은 본문'으로만 추정한 판정이다. 머리에 로그인 칸이 있는 공개 페이지도 여기에 걸린다.
+    snap["login_wall_guess"] = snap["login_wall"] and not url_wall
     return snap
