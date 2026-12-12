@@ -7,7 +7,7 @@
 """
 
 import logging
-from typing import List
+from typing import AsyncIterator, List
 
 from app.llm.client import llm_client
 
@@ -81,3 +81,12 @@ async def review_regulation_answer(question: str, draft: str, evidence: str, tod
         logger.warning(f"[AGENT] regulation answer review looked truncated ({len(revised)} < {len(draft)}); keeping draft")
         return draft
     return revised
+
+
+async def stream_review_tokens(question: str, draft: str, evidence: str, today: str) -> AsyncIterator[str]:
+    """고친 답을 토큰 단위로 흘린다. 실패하면 예외가 그대로 올라간다(부르는 쪽이 초안으로 되돌린다).
+    검토가 끝날 때까지 기다리지 않고 화면에 바로 보내려고 쓴다."""
+    async for token in llm_client.stream_chat(
+        messages=build_review_messages(question, draft, evidence, today), temperature=0.0
+    ):
+        yield token
