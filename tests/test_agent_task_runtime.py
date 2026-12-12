@@ -925,3 +925,25 @@ def test_menu_path_after_link_keeps_link_intact():
     line = "*   **경로:** [포털](https://portal.inu.ac.kr) → 개인정보 → 비밀번호 변경"
     out = runtime_module._check_menu_line(line, runtime_module._norm_menu("다른 근거"))
     assert "https:관련" not in out and "관련 메뉴" in out
+
+
+def test_absence_claim_without_opening_a_page_is_checked_once(monkeypatch):
+    use_fake_lookup(monkeypatch, "[검색 결과] 관련 안내 페이지: https://www.inu.ac.kr/inu/642/subview.do")
+    llm = use_llm(monkeypatch, [
+        tool_step(("fake_lookup", {})),
+        answer_step("캠퍼스 안에는 우체국이 없습니다."),
+        answer_step("11호관 복지회관 105호에 우체국이 있습니다."),
+    ])
+    shown = "".join(e.get("content", "") for e in of_type(start("학교 안에 우체국 있음?"), "TOKEN"))
+    assert "[이번 단계 안내]" in llm.calls[-1][0]["content"]
+    assert "105호" in shown and "없습니다" not in shown
+
+
+def test_absence_claim_after_link_block_is_not_rechecked(monkeypatch):
+    use_fake_lookup(monkeypatch, "[PORTAL_STATUS]: 현재 세션에는 연동된 학생의 실제 학적 데이터가 없습니다.")
+    llm = use_llm(monkeypatch, [
+        tool_step(("fake_lookup", {})),
+        answer_step("연동된 기록이 없습니다. 계정을 연동해 주세요."),
+    ])
+    shown = "".join(e.get("content", "") for e in of_type(start("내 대출 기록 보여줘"), "TOKEN"))
+    assert len(llm.calls) == 2 and "연동" in shown

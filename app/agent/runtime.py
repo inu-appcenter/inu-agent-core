@@ -456,6 +456,35 @@ class _MenuPathGuard:
         return _check_menu_line(line, self._evidence) if line else ""
 
 
+# "캠퍼스에 ○○은 없다"처럼 있고 없음을 단정하는 답. 안내 페이지를 열어 보지 않고 이렇게 끝내지 않게 한 번 확인시킨다(S17).
+_ABSENCE_RE = re.compile(r"없습니다|없어요|없는 것으로|운영되지 않|운영하지 않|존재하지 않")
+_PAGE_TOOLS = ("browser_open", "read_site_guide", SEARCH_NOTICES, SEARCH_KNOWLEDGE)
+_ABSENCE_NOTE = ("방금 쓴 답은 '없다'고 단정하지만 이번 질문에서 안내 페이지를 하나도 열어 보지 않았습니다. "
+                 "lookup_campus_sites나 read_site_guide가 알려 준 관련 안내 페이지를 browser_open으로 열거나 "
+                 "search_knowledge로 찾아 확인한 뒤 답하세요. 확인해도 없으면 그때 없다고 하세요.")
+
+
+def _turn_auth_blocked(task: AgentTask) -> bool:
+    """이번 턴에 연동·단말기가 없어 막힌 결과가 있으면, '기록이 없다'는 답은 확인할 페이지가 없는 정상 답이다."""
+    ev = _turn_evidence(task)
+    return bool(re.search(r"NO_DEVICE|auth_required|LOGIN_REQUIRED|로그인이 필요", ev)) or bool(_LINK_NEEDED_RE.search(ev))
+
+
+def _looked_up_this_turn(task: AgentTask) -> bool:
+    """이번 턴에 계획 갱신 말고 무언가를 찾아본 도구가 있었는지."""
+    for m in reversed(task.messages):
+        if m.get("role") == "user":
+            return False
+        for tc in m.get("tool_calls") or []:
+            if (tc.get("function") or {}).get("name") != "update_plan":
+                return True
+    return False
+
+
+def _opened_page_this_turn(task: AgentTask) -> bool:
+    return any(_called_this_turn(task, name) for name in _PAGE_TOOLS)
+
+
 _TIMING_RE = re.compile(r"언제|기간|마감|며칠|까지 ?신청|신청 ?해야|신청하")
 
 
@@ -824,6 +853,7 @@ class AgentRuntime:
         retry_note = ""
         retried_broken_call = False
         retried_unchecked_no = False
+        checked_absence = False
         repeat_counts: Dict[str, int] = {}
         consecutive_browser_steps = 0
         playbook_hint_text = ""
@@ -888,6 +918,10 @@ class AgentRuntime:
             menu_guard = _MenuPathGuard(_turn_evidence(task))
             # 이어지는 질문의 첫 답은 잠시 붙잡는다: 도구 없이 "없다/찾지 못했다"로 답하면 버리고 다시 찾게 한다(S26)
             hold = (not retried_unchecked_no and _user_turn(task) > 1 and not _turn_evidence(task).strip())
+            # 페이지를 하나도 열지 않은 답은 붙잡아 두었다가 '없다'로 끝나면 확인시킨다
+            absence_hold = (not checked_absence and _looked_up_this_turn(task)
+                            and not _opened_page_this_turn(task) and not _turn_auth_blocked(task))
+            hold = hold or absence_hold
             # 규정 근거로 쓰는 답은 화면에 바로 흘리지 않고 모았다가 근거와 대조해 고친 뒤 보낸다
             review = rt.used_knowledge
             held: List[str] = []
@@ -948,6 +982,11 @@ class AgentRuntime:
                 )
                 continue
             content = _SPECIAL_TOKEN_RE.sub("", content).strip() if _SPECIAL_TOKEN_RE.search(content) else content
+            if absence_hold and not tool_calls and _ABSENCE_RE.search(content) and not re.search(r"로그인|연동", content):
+                logger.warning(f"[AGENT_TASK] absence claim without opening a page in task={task.task_id}; asking to check")
+                checked_absence = True
+                retry_note = _ABSENCE_NOTE
+                continue
             if hold:
                 if not tool_calls and _UNCHECKED_NO_RE.search(content):
                     # 모델에게 다시 찾으라고 해도(도구 강제 포함) 앞 결과로 답하는 일이 있어, 서버가 이번 질문으로 직접 찾는다
