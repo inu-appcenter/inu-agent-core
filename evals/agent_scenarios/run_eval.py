@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -101,7 +102,8 @@ def run_scenario(base: str, sc: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str
     task_id: Optional[str] = None
     status: Optional[str] = None
     error: Optional[str] = None
-    with httpx.Client() as client:
+    # 평가 요청은 에이전트 기억(경로 기억·플레이북)을 바꾸지 않게 출처를 표시한다
+    with httpx.Client(headers={"X-Agent-Source": os.getenv("AGENT_EVAL_SOURCE", "eval")}) as client:
         try:
             for i, message in enumerate([sc["message"], *(sc.get("followups") or [])]):
                 log.append({"type": "student_says", "text": message})
