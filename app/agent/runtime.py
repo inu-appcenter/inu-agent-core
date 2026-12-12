@@ -1560,7 +1560,8 @@ class AgentRuntime:
                 selected.append(t)
 
         # 핵심 의도 키워드 기반 필수 도구 우선 주입 (임베딩 검색 컷 탈락 방지)
-        q_lower = query.lower()
+        # "2025년 2학기는?"처럼 짧은 후속 질문은 앞 사용자 발화의 의도를 이어받는다.
+        q_lower = f"{self._previous_user_message(task)} {query}".lower()
         intent_tool_map = {
             ("졸업", "졸업요건", "졸업학점", "졸업가능", "졸업 가능", "이수현황", "이수학점", "전공학점", "교양학점", "조기졸업"): [
                 "action_portal_get_academic_record",
@@ -1601,7 +1602,10 @@ class AgentRuntime:
             ("학식", "식당", "메뉴", "점심", "저녁", "조식", "중식", "석식"): ["api_cafeteria"],
             ("등록금", "고지서", "납부"): ["action_portal_get_tuition"],
             ("장학금", "장학"): ["action_portal_get_scholarship"],
-            ("시간표", "수업시간표"): ["action_portal_get_student_timetable"],
+            ("시간표", "수업시간표", "수강", "들은 과목", "듣는 과목", "들었던 과목", "학기 과목", "강의 목록"): [
+                "action_portal_get_student_timetable",
+                "action_portal_get_semester_grades",
+            ],
             ("성적", "평점", "gpa", "취득학점"): [
                 "action_portal_get_grade_report",
                 "action_portal_get_semester_grades",
@@ -1641,6 +1645,18 @@ class AgentRuntime:
             add(tool_registry.get_tool(name))
         selected = [t for t in selected if t.name not in HIDDEN_LEGACY_TOOLS]
         return selected[:MAX_DOMAIN_TOOLS]
+
+    @staticmethod
+    def _previous_user_message(task: AgentTask) -> str:
+        """마지막 사용자 발화 바로 앞의 사용자 발화 (없으면 빈 문자열)."""
+        seen_latest = False
+        for msg in reversed(task.messages):
+            if msg.get("role") != "user" or not isinstance(msg.get("content"), str):
+                continue
+            if seen_latest:
+                return msg["content"]
+            seen_latest = True
+        return ""
 
     @staticmethod
     def _retrieval_history(task: AgentTask) -> List[Dict[str, str]]:

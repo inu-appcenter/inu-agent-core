@@ -661,3 +661,71 @@ def test_system_prompt_contains_proactive_lookup_and_exact_sum_rules():
     assert "조회해 드릴까요?" in prompt
     assert "computedTotals" in prompt
     assert "M003440" in prompt
+
+
+# --- 지난 학기 수강 내역 (2026-12-12 운영 로그: "2025년 2학기는?"에 브라우저 학기 칸만 만지다 포기) ---
+
+@pytest.mark.asyncio
+async def test_select_tools_offers_timetable_for_course_query_and_short_semester_followup(monkeypatch):
+    from app.agent.runtime import RunContext
+    from app.agent.state import AgentTask
+    from app.orchestrator.retriever import tool_retriever
+
+    if not tool_registry.get_tool("action_portal_get_student_timetable"):
+        tool_registry.register_client_action_rules()
+    if not tool_retriever.is_indexed:
+        await tool_retriever.index_tools(tool_registry.list_tools())
+
+    monkeypatch.setattr(runtime_module.AgentRuntime, "_select_tools", _ORIG_SELECT_TOOLS)
+    rt_instance = runtime_module.AgentRuntime()
+    ctx = RunContext(client="INTIP", client_context=EXT_CTX, exec_context={}, has_action_runner=True, is_app=True)
+
+    first = AgentTask(task_id="test_course_first", messages=[{"role": "user", "content": "이번 학기 수강 강좌 보여줘"}])
+    assert "action_portal_get_student_timetable" in [t.name for t in await rt_instance._select_tools(first, ctx)]
+
+    followup = AgentTask(
+        task_id="test_course_followup",
+        messages=[
+            {"role": "user", "content": "이번 학기 수강 강좌 보여줘"},
+            {"role": "assistant", "content": "2026학년도 2학기 수강 신청 내역이 없습니다."},
+            {"role": "user", "content": "2025년 2학기는?"},
+        ],
+    )
+    assert "action_portal_get_student_timetable" in [t.name for t in await rt_instance._select_tools(followup, ctx)]
+
+
+def test_timetable_schema_explains_term_args_and_hides_internal_keys():
+    tool_registry.register_client_action_rules()
+    schema = tool_registry.get_tool("action_portal_get_student_timetable").get_schema()["function"]
+    props = schema["parameters"]["properties"]
+    assert "20=2학기" in props["tmGbn"]["description"]
+    assert "2025" in props["yy"]["description"]
+    for hidden in ("menuId", "pgmId", "stuno"):
+        assert hidden not in props
+    assert "지난 학기" in schema["description"]
+
+
+async def test_timetable_call_normalizes_term_and_keeps_fixed_menu():
+    tool_registry.register_client_action_rules()
+    tool = tool_registry.get_tool("action_portal_get_student_timetable")
+    inst = await tool.execute({"yy": "2025년", "tmGbn": "2학기", "menuId": "M999999", "stuno": "20209999"}, {})
+    params = inst.request.params
+    assert params["yy"] == "2025"
+    assert params["tmGbn"] == "20"
+    assert params["menuId"] == "M002043"
+    assert "stuno" not in params
+
+
+async def test_syllabus_term_value_is_left_as_is():
+    tool_registry.register_client_action_rules()
+    tool = tool_registry.get_tool("action_portal_download_syllabus")
+    inst = await tool.execute({"subjectCode": "ABC123", "yy": "2025", "tmGbn": "2"}, {})
+    assert inst.request.params["tmGbn"] == "2"
+
+
+def test_system_prompt_routes_past_semester_courses_to_structured_tool():
+    from app.agent.prompts import build_agent_system_prompt
+
+    prompt = build_agent_system_prompt(client="INTIP", has_action_runner=True)
+    assert "yy=2025, tmGbn=20" in prompt
+    assert "같은 조작을 되풀이하지 말고" in prompt
