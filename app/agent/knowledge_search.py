@@ -10,6 +10,7 @@ AI 서버의 생성 없는 검색 API(`POST /inuchat/retrieve`)를 불러 학칙
 """
 import json
 import logging
+import re
 from datetime import date
 from typing import Any, Dict, List, Optional
 
@@ -69,7 +70,11 @@ def _sources(args: Dict[str, Any]) -> List[str]:
     raw = args.get("sources")
     if isinstance(raw, str):
         raw = [raw]
-    return [s for s in (str(x).strip().lower() for x in raw or []) if s in SOURCES]
+    picked = [s for s in (str(x).strip().lower() for x in raw or []) if s in SOURCES]
+    # 학칙만 고르면 학교 안내 페이지(장학 지급기준표, 졸업요건 등 규정을 정리한 운영 기준)를 놓친다. 함께 찾는다.
+    if "law" in picked and "static" not in picked:
+        picked.append("static")
+    return picked
 
 
 def _parse_date(value: str) -> Optional[date]:
@@ -98,6 +103,22 @@ def _header(item: Dict[str, Any], dated: str) -> str:
     return f"[{item.get('id') or '?'}] " + " · ".join(parts)
 
 
+_ARTICLE_RE = re.compile(r"제\d+조(?:의\d+)?(?:\([^)]*\))?")
+
+
+def _citation(item: Dict[str, Any]) -> str:
+    """답에 그대로 옮겨 쓸 출처 한 줄. 규정은 '규정 이름 제○조(제목) URL', 나머지는 '제목 URL'."""
+    title = str(item.get("title") or "").strip()
+    url = str(item.get("url") or "").strip()
+    regulation = str(item.get("regulation") or "").strip()
+    article = _ARTICLE_RE.search(title)
+    if regulation and article:
+        name = f"{regulation} {article.group(0)}"
+    else:
+        name = title or regulation or str(item.get("file_name") or "").strip()
+    return " ".join(x for x in (name, url) if x)
+
+
 def format_results(payload: Dict[str, Any], today: Optional[date] = None) -> Dict[str, Any]:
     today = today or today_kst()
     evidence = []
@@ -124,10 +145,13 @@ def format_results(payload: Dict[str, Any], today: Optional[date] = None) -> Dic
             row["expired"] = True
         if item.get("url"):
             row["url"] = item["url"]
+        row["cite"] = _citation(item)
         row["text"] = annotate_dates(str(item.get("text") or ""), today, posted)
         evidence.append(row)
 
     result: Dict[str, Any] = {"count": len(evidence), "results": evidence}
+    if evidence:
+        result["cite_note"] = "답에 쓴 근거마다 cite 값을 그대로 출처로 옮겨 쓴다. 조문 번호·규정 이름을 바꾸거나 합치지 않는다."
     if any(r.get("expired") for r in evidence):
         result["expired_note"] = "expired: true인 근거는 지난 학기 기준이다. 쓰면 '지난 학기 기준'이라고 밝히고 이번 학기 공지(search_notices)로 확인한다."
     if not evidence:
@@ -172,7 +196,7 @@ class KnowledgeSearcher:
         }
 
     async def search(self, args: Dict[str, Any]) -> str:
-        queries = _queries(args or {})
+        queries = [expand_query(q) for q in _queries(args or {})]
         if not queries:
             return json.dumps({"error": "queries에 찾을 질문을 1~3개 넣으세요."}, ensure_ascii=False)
         body: Dict[str, Any] = {"queries": queries, "limit": _limit(args), "include_expired": False}
@@ -199,6 +223,28 @@ class KnowledgeSearcher:
         except ValueError:
             return json.dumps({"error": "학칙·규정 검색 응답을 읽지 못했습니다.", "note": FAIL_NOTE}, ensure_ascii=False)
         return json.dumps({"queries": queries, **format_results(payload)}, ensure_ascii=False)
+
+
+# 학생 말과 규정·안내 페이지 용어가 다른 경우. 질의 수는 서버가 3개로 막으므로 같은 질의 끝에 붙인다.
+QUERY_SYNONYMS = (
+    ("성적장학", "학업 우수 장학금 직전학기 이수학점 평점평균"),
+    ("성적 장학", "학업 우수 장학금 직전학기 이수학점 평점평균"),
+    ("학고", "학사경고"),
+    ("복전", "복수전공"),
+    ("부전", "부전공"),
+    ("휴학 연장", "휴학연기"),
+    ("휴학연장", "휴학연기"),
+    ("조졸", "조기졸업"),
+    ("3년만에 졸업", "조기졸업"),
+    ("결석", "출석 수업시간 3분의 1"),
+    ("최대 학점", "기준취득학점"),
+    ("몇 학점까지", "기준취득학점"),
+)
+
+
+def expand_query(query: str) -> str:
+    extra = [syn for key, syn in QUERY_SYNONYMS if key in query and syn not in query]
+    return " ".join([query, *dict.fromkeys(extra)]) if extra else query
 
 
 async def search_knowledge(args: Dict[str, Any]) -> str:

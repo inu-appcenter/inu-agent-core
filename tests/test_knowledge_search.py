@@ -54,7 +54,7 @@ async def test_success_formats_evidence_with_headers_weekdays_and_urls():
     assert seen["url"] == f"{BASE}/inuchat/retrieve"
     assert seen["auth"] == f"Bearer {KEY}"
     assert seen["body"] == {"queries": ["휴학 최대 기간", "일반휴학 연한", "휴학 학칙"], "limit": 15,
-                            "include_expired": False, "sources": ["law"]}
+                            "include_expired": False, "sources": ["law", "static"]}
 
     assert out["count"] == 2
     k1, k2 = out["results"]
@@ -152,3 +152,65 @@ def test_prompt_rules_only_when_enabled(monkeypatch):
     monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", KEY)
     prompt = build_agent_system_prompt("WEB", True)
     assert "search_knowledge를 먼저" in prompt and "지난 학기 기준" in prompt
+
+
+def test_citation_keeps_regulation_name_and_article():
+    from datetime import date
+    from app.agent.knowledge_search import format_results
+
+    payload = {"results": [
+        {"id": "K1", "source": "law", "title": "인천대학교 학칙 제11장 교과이수와 졸업 제56조(취득학점수)",
+         "regulation": "인천대학교 학칙", "url": "https://www.law.go.kr/x", "text": "① 기준취득학점은 17학점부터"},
+        {"id": "K2", "source": "static", "title": "수업 수강신청 - 수강신청",
+         "url": "https://www.inu.ac.kr/inu/653/subview.do", "text": "신청학점"},
+    ]}
+    out = format_results(payload, today=date(2026, 12, 12))
+    assert out["results"][0]["cite"] == "인천대학교 학칙 제56조(취득학점수) https://www.law.go.kr/x"
+    assert out["results"][1]["cite"] == "수업 수강신청 - 수강신청 https://www.inu.ac.kr/inu/653/subview.do"
+    assert "cite" in out["cite_note"]
+
+
+def test_review_keeps_draft_when_review_fails_or_truncates(monkeypatch):
+    import asyncio
+    from app.agent import answer_review as ar
+
+    draft = "일반휴학은 1회에 한하여 1년 이내로 연기할 수 있습니다. " * 4
+
+    async def short_stream(messages, temperature=None):
+        yield "네."
+
+    async def broken_stream(messages, temperature=None):
+        raise RuntimeError("down")
+        yield ""
+
+    async def good_stream(messages, temperature=None):
+        assert "답변 초안" in messages[1]["content"] and "근거" in messages[1]["content"]
+        yield "일반휴학은 1회에 한하여 1년 이내로 연기할 수 있습니다. 출처: 인천대학교 학칙 시행세칙 제21조(휴학기간)"
+
+    for stream, expect_draft in ((short_stream, True), (broken_stream, True), (good_stream, False)):
+        monkeypatch.setattr(ar.llm_client, "stream_chat", stream)
+        out = asyncio.run(ar.review_regulation_answer("휴학 연장 돼?", draft, "근거 text", "2026-12-12"))
+        assert (out == draft) is expect_draft
+    assert asyncio.run(ar.review_regulation_answer("q", draft, "", "2026-12-12")) == draft
+
+
+def test_query_expansion_adds_regulation_terms():
+    from app.agent.knowledge_search import expand_query
+
+    assert "학업 우수" in expand_query("성적장학금 기준 학점")
+    assert expand_query("학고 3번이면 제적") .endswith("학사경고")
+    assert expand_query("휴학 최대 기간") == "휴학 최대 기간"
+
+
+def test_evidence_ids_are_stripped():
+    from app.agent.runtime import _EVIDENCE_ID_RE
+
+    text = "편입학한 자는 전과할 수 없습니다. [K2, K5]\n- 전과 안내 https://x [K1]"
+    assert _EVIDENCE_ID_RE.sub("", text) == "편입학한 자는 전과할 수 없습니다.\n- 전과 안내 https://x"
+
+
+def test_law_only_search_also_reads_guidance_pages():
+    from app.agent.knowledge_search import _sources
+
+    assert _sources({"sources": ["law"]}) == ["law", "static"]
+    assert _sources({"sources": ["notice"]}) == ["notice"]
