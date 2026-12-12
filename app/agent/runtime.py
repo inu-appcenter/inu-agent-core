@@ -42,6 +42,12 @@ from app.agent.browser.controller import (
     browser_tool_schemas,
 )
 from app.agent.dates import today_kst
+from app.agent.knowledge_search import (
+    SEARCH_KNOWLEDGE,
+    knowledge_search_enabled,
+    search_knowledge,
+    search_knowledge_schema,
+)
 from app.agent.notice_search import SEARCH_NOTICES, search_notices, search_notices_schema
 from app.agent.playbook import extract_playbook_from_task, format_playbook_hints, playbook_store
 from app.agent.prompts import build_agent_system_prompt
@@ -76,6 +82,7 @@ RUN_TIME_BUDGET_SECONDS = 150
 MAX_TOOL_RESULT_CHARS = 6000
 GRADE_RESULT_CHARS = 12000  # 성적·취득학점 종합 조회(요약+졸업요건+학기별+과목별)
 NOTICE_RESULT_CHARS = 9000  # 공지 검색은 본문 몇 개를 함께 돌려주므로 조금 더 길게 둔다
+KNOWLEDGE_RESULT_CHARS = 9000  # 학칙·규정 근거 조각 최대 15개
 BROWSER_RESULT_CHARS = 9000   # 페이지 스냅샷 (본문 + 요소 목록)
 MAX_PROMPT_MESSAGES = 60      # 프롬프트에 넣는 최근 메시지 수
 MAX_STORED_MESSAGES = 120
@@ -85,6 +92,14 @@ MAX_DOMAIN_TOOLS = 20
 ALWAYS_AVAILABLE_TOOLS = ["lookup_campus_sites", "read_site_guide"]
 # 레거시 엔진용 단발성 탐색 도구: 이 런타임에서는 browser_* 도구가 대신한다
 HIDDEN_LEGACY_TOOLS = {"campus_web_fetch", "campus_client_browse"}
+# search_knowledge가 켜지면(AI_SERVER_INTERNAL_API_KEY 설정) 생성 답변을 받던 예전 지식 도구는 숨긴다
+KNOWLEDGE_LEGACY_TOOLS = {"inuai_knowledge_search", "api_inu_ai_knowledge"}
+
+
+def _hidden_legacy_tools() -> set:
+    if knowledge_search_enabled():
+        return HIDDEN_LEGACY_TOOLS | KNOWLEDGE_LEGACY_TOOLS
+    return HIDDEN_LEGACY_TOOLS
 
 _STUDENT_ID_RE = re.compile(r"\b(?:19|20)\d{7}\b")
 
@@ -99,6 +114,8 @@ class RunContext:
     is_app: bool
     browser_caps: BrowserCapabilities = field(default_factory=BrowserCapabilities)
     started_at: float = field(default_factory=time.monotonic)
+    # 이번 단계에 모델에게 준 도구 이름. 느슨한 이름 맞추기로 바뀐 도구는 이 안에 있을 때만 실행한다.
+    offered_tools: set = field(default_factory=set)
 
 
 @dataclass
@@ -791,9 +808,12 @@ class AgentRuntime:
 
             domain_tools = await self._select_tools(task, rt)
             tool_schemas = (
-                control_tool_schemas() + [search_notices_schema()] + browser_tool_schemas()
+                control_tool_schemas() + [search_notices_schema()]
+                + ([search_knowledge_schema()] if knowledge_search_enabled() else [])
+                + browser_tool_schemas()
                 + [_with_today_weekday(t.get_schema()) for t in domain_tools]
             )
+            rt.offered_tools = {t["function"]["name"] for t in tool_schemas if t.get("function")}
             messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
             messages += self._prompt_messages(task)
 
@@ -1085,7 +1105,38 @@ class AgentRuntime:
                                    status_category="CAMPUS_BROWSE", status_state="completed")
             return
 
-        tool = tool_registry.get_tool(name) if name not in HIDDEN_LEGACY_TOOLS else None
+        if name == SEARCH_KNOWLEDGE and knowledge_search_enabled():
+            status_id = f"knowledge_{tc['id'][-8:] if tc.get('id') else uuid4().hex[:8]}"
+            yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="학칙·학사 자료를 찾는 중...",
+                                   status_category="INU_AI_KNOWLEDGE", status_state="running")
+            logger.info(f"[AGENT] search_knowledge args={json.dumps(args, ensure_ascii=False)[:300]}")
+            try:
+                raw = await search_knowledge(args)
+                outcome.content = _truncate(raw, KNOWLEDGE_RESULT_CHARS)
+            except Exception as e:
+                logger.exception("[AGENT] search_knowledge failed")
+                outcome.content = json.dumps(
+                    {"error": f"학칙·규정 검색 실패 ({type(e).__name__})",
+                     "note": "search_notices나 browser_open으로 원문을 확인하세요"},
+                    ensure_ascii=False)
+            yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="학칙·학사 자료 확인 완료",
+                                   status_category="INU_AI_KNOWLEDGE", status_state="completed")
+            return
+
+        if name == SEARCH_KNOWLEDGE:
+            # 키가 없어 꺼진 도구: 이름이 비슷한 다른 검색 도구로 바꿔 실행하지 않는다
+            outcome.content = json.dumps({
+                "error": "search_knowledge는 지금 쓸 수 없습니다.",
+                "note": "학칙·규정은 search_notices로 공지를 찾거나 browser_open으로 원문을 여세요.",
+            }, ensure_ascii=False)
+            return
+
+        tool = tool_registry.get_tool(name) if name not in _hidden_legacy_tools() else None
+        if tool is not None and tool.name != name and tool.name not in rt.offered_tools:
+            # 레지스트리는 이름을 느슨하게 맞춘다('…search…' → 아무 검색 도구). 정확한 이름이 아니고
+            # 이번에 준 목록에도 없는 도구로 바뀌었으면 실행하지 않는다(정확한 이름의 작업 도구는 그대로 허용).
+            logger.warning(f"[AGENT] tool '{name}' resolved to unoffered '{tool.name}'; rejecting")
+            tool = None
         if tool is None:
             outcome.content = json.dumps({"error": f"'{name}' 도구가 없습니다. 제공된 도구 목록에서 고르세요."}, ensure_ascii=False)
             return
@@ -1612,10 +1663,12 @@ class AgentRuntime:
                 "action_lms_get_courses",
             ],
         }
+        hidden = _hidden_legacy_tools()
         for keywords, aliases in intent_tool_map.items():
             if any(kw in q_lower for kw in keywords):
                 for alias in aliases:
-                    add(tool_registry.get_tool(alias))
+                    if alias not in hidden:
+                        add(tool_registry.get_tool(alias))
 
         for name in task.pinned_tools:
             add(tool_registry.get_tool(name))
@@ -1639,7 +1692,7 @@ class AgentRuntime:
             logger.warning(f"[AGENT_TASK] tool retrieval failed: {e}")
         for name in ALWAYS_AVAILABLE_TOOLS:
             add(tool_registry.get_tool(name))
-        selected = [t for t in selected if t.name not in HIDDEN_LEGACY_TOOLS]
+        selected = [t for t in selected if t.name not in hidden]
         return selected[:MAX_DOMAIN_TOOLS]
 
     @staticmethod

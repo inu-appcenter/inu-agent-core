@@ -119,6 +119,8 @@ pip install -r requirements.txt
 uvicorn app.main:app --port 8000 --reload
 ```
 
+학칙·규정 근거 검색(`search_knowledge`)을 쓰려면 `.env`에 `AI_SERVER_INTERNAL_API_KEY`를 넣습니다. AI 서버의 `POST {INUCHAT_BASE_URL}/inuchat/retrieve`를 부를 때 `Authorization: Bearer` 값으로 씁니다. 비워 두면 이 도구는 꺼지고, 예전처럼 `/inuchat/chat`이 만든 답변을 받아 씁니다.
+
 ```bash
 pytest                    # 단위·통합 테스트
 docker compose up -d      # 서버 + Redis
