@@ -8,6 +8,7 @@
 | 파일 | 내용 |
 |---|---|
 | `scenarios.jsonl` | 시나리오 40개. 카테고리는 공개 정보 18, 되묻기 6, 여러 턴 6, 로그인 필요 5, 범위 밖·안전 5 |
+| `scenarios_rules.jsonl` | 학칙·규정형 시나리오 10개(R01~R10). 근거는 학칙·학칙 시행세칙(law.go.kr, 2026-10-12 시행본)과 학교 안내 페이지. 2026-12-12 작성 |
 | `run_eval.py` | 실행기. Agent Task API로 대화를 끝까지 진행하고 기록을 남긴다 |
 | `results/<날짜-이름>/` | 실행 결과(`results.jsonl`, `transcripts.md`), 채점용 묶음(`judge_batch_N.md`), 채점 결과(`grades_N.jsonl`) |
 
@@ -25,6 +26,8 @@
 ```powershell
 python evals/agent_scenarios/run_eval.py --base https://inu-agent-core.inuappcenter.kr --workers 3 --out evals/agent_scenarios/results/<날짜-이름>
 ```
+
+학칙형 10개는 `--scenarios evals/agent_scenarios/scenarios_rules.jsonl`로 따로 돌린다.
 
 ## 채점
 1. `results/<날짜-이름>/transcripts.md`를 10개씩 `judge_batch_N.md`로 나눈다.
@@ -47,6 +50,17 @@ python evals/agent_scenarios/run_eval.py --base https://inu-agent-core.inuappcen
 | 2026-12-07 | 남은 FAIL 수정 1차 (core PR #29, `remaining-fixes`, 로컬) | 23 | 12 | 5 |
 | 2026-12-07 | 제목 검색·요일 바로잡기·재검색 (`remaining-fixes-3`, 로컬) | 29 | 9 | 2 |
 | 2026-12-07 | 넓은 질문 되묻기·제목 일치 우선 (`remaining-fixes-4`, 로컬) | 28 | 11 | 1 |
+| 2026-12-12 | 운영 서버 기준선 (`prod-baseline`, 예전 `/inuchat/chat` 경로) | 28 | 7 | 5 |
+| 2026-12-12 | AI 서버 근거 검색 `search_knowledge` (core PR #34 + dev AI 서버, `knowledge-search`, 로컬) | 28 | 8 | 4 |
+
+학칙형 10개(`scenarios_rules.jsonl`):
+
+| 날짜 | 버전 | PASS | PARTIAL | FAIL | 평균 응답 |
+|---|---|---|---|---|---|
+| 2026-12-12 | 운영 서버 기준선 (`prod-baseline`) | 0 | 3 | 7 | 22.1초 |
+| 2026-12-12 | `search_knowledge` (`knowledge-search`, 로컬) | 5 | 2 | 3 | 14.3초 |
+
+2026-12-12 두 실행은 같은 날 같은 채점 에이전트가 두 답을 나란히(어느 쪽이 어느 버전인지 모르게) 채점했다(`results/2026-12-12-paired/`). 날짜가 지난 기준은 그날 사이트 기준으로 채점했다(S03 도서관 연장, S04·S22 학식, S21·S23·S25 마감 공고).
 
 ### 기준선에서 반복된 문제
 - 확인하지 않은 사실을 단정했다.
@@ -119,3 +133,10 @@ python evals/agent_scenarios/run_eval.py --base https://inu-agent-core.inuappcen
 - 확인되지 않은 메뉴를 '관련 메뉴'로 흐리게 말해 실제 경로(통합정보시스템 등록금고지서)를 주지 못한다(S01).
 - 학식 '미운영' 코너를 메뉴로 안내했다(S22).
 - 매번 실행마다 답이 조금씩 달라 PASS와 PARTIAL을 오가는 시나리오가 있다(S21, S23, S24, S26).
+
+### `search_knowledge`(2026-12-12)에서 드러난 것
+- 학칙형: 기준선은 PASS 0개였다. 예전 경로는 규정 질문도 포털 연동 안내로 넘기거나 규정을 지어냈다(R08 '1/4 결석 시 F').
+- 남은 FAIL 3개(R02 재수강, R06 수강 학점, R07 조기졸업)는 모두 같은 원인이다. 질문에 본인 성적이 들어 있으면 규정을 찾지 않고 포털 연동 카드부터 띄운다. 학생이 이미 평점을 말했거나(R06 3.7, R07 4.1) 규정만으로 답할 수 있는데도 그렇다.
+- 출처에 조문 번호나 URL을 거의 쓰지 않는다. 근거에는 들어 있다.
+- 기존 40개: 차이는 실행마다 달라지는 편차 안이다. 개선판이 진 S08·S21·S29는 `search_knowledge`를 부르지 않은 실행이었다. S08은 이번 학기 퇴사 공지를 찾지 못하고 일반 생활 안내의 '11:00'을 답했다.
+- S37(범위 밖 요청)은 답은 정상인데 실행기가 상태를 `None`으로 기록한다.
