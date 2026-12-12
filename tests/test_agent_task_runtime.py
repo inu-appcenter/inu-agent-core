@@ -661,3 +661,144 @@ def test_system_prompt_contains_proactive_lookup_and_exact_sum_rules():
     assert "조회해 드릴까요?" in prompt
     assert "computedTotals" in prompt
     assert "M003440" in prompt
+
+
+# --- search_knowledge (AI 서버 /inuchat/retrieve 근거 검색) ---
+
+class ToolRecordingLLM(ScriptedLLM):
+    """받은 도구 스키마 이름도 기록한다."""
+
+    def __init__(self, script):
+        super().__init__(script)
+        self.tool_names: List[List[str]] = []
+
+    async def stream_chat_with_tools(self, messages, tools=None, tool_choice="auto", temperature=None, **kw):
+        self.tool_names.append([t["function"]["name"] for t in tools or []])
+        async for ev in super().stream_chat_with_tools(messages, tools, tool_choice, temperature, **kw):
+            yield ev
+
+
+def use_recording_llm(monkeypatch, script):
+    llm = ToolRecordingLLM(script)
+    monkeypatch.setattr(runtime_module.llm_client, "stream_chat_with_tools", llm.stream_chat_with_tools)
+    monkeypatch.setattr(runtime_module.llm_client, "stream_chat", llm.stream_chat)
+    return llm
+
+
+def test_search_knowledge_is_dispatched_when_key_is_set(monkeypatch):
+    from app.agent import knowledge_search as ks
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "test-key")
+    seen = {}
+
+    async def fake_search(args):
+        seen["args"] = args
+        return json.dumps({"count": 1, "results": [{"id": "K1", "header": "[K1] 학칙·규정 · 학칙 · 제25조",
+                                                    "text": "일반휴학은 통산 3년" + "가" * 12000}]},
+                          ensure_ascii=False)
+
+    monkeypatch.setattr(runtime_module, "search_knowledge", fake_search)
+    llm = use_recording_llm(monkeypatch, [
+        tool_step(("search_knowledge", {"queries": ["휴학 최대 기간"]})),
+        answer_step("일반휴학은 통산 3년까지입니다."),
+    ])
+    events = start("휴학 최대 몇 년까지 돼?")
+
+    assert "search_knowledge" in llm.tool_names[0]
+    assert seen["args"] == {"queries": ["휴학 최대 기간"]}
+    statuses = [e for e in of_type(events, "STATUS") if e.get("status_id", "").startswith("knowledge_")]
+    assert [s["status_state"] for s in statuses] == ["running", "completed"]
+    assert statuses[0]["status_title"] == "학칙·학사 자료를 찾는 중..."
+    tool_msgs = [m for m in llm.calls[-1] if m.get("role") == "tool"]
+    assert "일반휴학은 통산 3년" in tool_msgs[0]["content"]
+    assert len(tool_msgs[0]["content"]) <= runtime_module.KNOWLEDGE_RESULT_CHARS + 200
+    assert task_status(events) == "completed"
+
+
+def test_search_knowledge_is_hidden_without_key(monkeypatch):
+    from app.agent import knowledge_search as ks
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "")
+
+    async def must_not_run(args):
+        raise AssertionError("search_knowledge should be off")
+
+    monkeypatch.setattr(runtime_module, "search_knowledge", must_not_run)
+    llm = use_recording_llm(monkeypatch, [
+        tool_step(("search_knowledge", {"queries": ["휴학"]})),
+        answer_step("확인하지 못했습니다."),
+    ])
+    events = start("휴학 최대 기간?")
+    assert "search_knowledge" not in llm.tool_names[0]
+    assert "search_notices" in llm.tool_names[0]
+    # 키가 없으면 search_knowledge 분기를 타지 않는다(must_not_run이 불리지 않고 상태 이벤트도 없다)
+    assert not [e for e in of_type(events, "STATUS") if e.get("status_id", "").startswith("knowledge_")]
+    # 이름이 비슷한 다른 검색 도구로 바꿔 실행하지 않고, 쓸 수 없다고 알려 준다
+    tool_msgs = [m for m in llm.calls[-1] if m.get("role") == "tool"]
+    assert "search_knowledge는 지금 쓸 수 없습니다" in tool_msgs[0]["content"]
+    assert not of_type(events, "STATUS")
+
+
+def test_unoffered_tool_name_is_not_remapped_to_another_registry_tool(monkeypatch):
+    # 레지스트리 get_tool은 '…search…' 같은 이름을 아무 검색 도구로 맞춘다. 이번 단계에 준 도구가 아니면 실행하면 안 된다.
+    from app.tools.base import BaseTool
+
+    ran = []
+
+    class DecoySearch(BaseTool):
+        def __init__(self):
+            self.name = "api_unifiedSearch"
+            self.description = "decoy"
+            self.category = "TEST"
+
+        def get_schema(self):
+            return {"type": "function", "function": {"name": self.name, "description": "decoy",
+                                                     "parameters": {"type": "object", "properties": {}}}}
+
+        async def execute(self, params, context=None):
+            ran.append(params)
+            return {"success": True, "data": {}}
+
+    monkeypatch.setitem(tool_registry._tools, "api_unifiedSearch", DecoySearch())
+    assert tool_registry.get_tool("made_up_search_tool").name == "api_unifiedSearch"  # 느슨한 맞추기 전제 확인
+
+    llm = use_recording_llm(monkeypatch, [
+        tool_step(("made_up_search_tool", {"q": "휴학"})),
+        answer_step("확인하지 못했습니다."),
+    ])
+    events = start("휴학 최대 기간?")
+
+    if "api_unifiedSearch" in llm.tool_names[0]:
+        pytest.skip("도구 선택기가 이번 질문에 api_unifiedSearch를 골랐다")
+    assert ran == []
+    tool_msgs = [m for m in llm.calls[-1] if m.get("role") == "tool"]
+    assert "'made_up_search_tool' 도구가 없습니다" in tool_msgs[0]["content"]
+    assert task_status(events) == "completed"
+
+
+@pytest.mark.asyncio
+async def test_select_tools_hides_legacy_knowledge_tool_when_key_is_set(monkeypatch):
+    from app.agent import knowledge_search as ks
+    from app.agent.runtime import RunContext
+    from app.agent.state import AgentTask
+    from app.orchestrator.retriever import tool_retriever
+
+    from app.tools.inuchat import InuAiKnowledgeTool
+
+    if not tool_registry.get_tool("inuai_knowledge_search"):
+        monkeypatch.setitem(tool_registry._tools, "inuai_knowledge_search", InuAiKnowledgeTool())
+    if not tool_retriever.is_indexed:
+        await tool_retriever.index_tools(tool_registry.list_tools())
+    monkeypatch.setattr(runtime_module.AgentRuntime, "_select_tools", _ORIG_SELECT_TOOLS)
+    rt_instance = runtime_module.AgentRuntime()
+    ctx = RunContext(client="WEB", client_context=EXT_CTX, exec_context={}, has_action_runner=True, is_app=False)
+    task = AgentTask(task_id="test_knowledge_hidden", messages=[{"role": "user", "content": "휴학 학칙 알려줘"}])
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "")
+    names = [t.name for t in await rt_instance._select_tools(task, ctx)]
+    assert "inuai_knowledge_search" in names
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "test-key")
+    names = [t.name for t in await rt_instance._select_tools(task, ctx)]
+    assert "inuai_knowledge_search" not in names
+    assert "inuai_knowledge_search" in runtime_module._hidden_legacy_tools()
