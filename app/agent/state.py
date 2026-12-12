@@ -66,6 +66,8 @@ class AgentTask(BaseModel):
     browser_trace: List[Dict[str, Any]] = Field(default_factory=list)
     # 이번 턴 프롬프트에 힌트로 주입된 Playbook ID 목록
     injected_playbooks: List[str] = Field(default_factory=list)
+    # 출처 단계(source_tiers.py): {"turn", "kind", "stage": fast|canonical, "offered", "accepted_offer"}
+    source_tier: Dict[str, Any] = Field(default_factory=dict)
     # 사용자가 승인 카드를 거절한 사용자 턴 번호 → 그 턴의 계획은 완료로 표시하지 않는다
     declined_turn: Optional[int] = None
     step_count: int = 0

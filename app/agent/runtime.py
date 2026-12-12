@@ -53,6 +53,7 @@ from app.agent.knowledge_search import (
 from app.agent.notice_search import SEARCH_NOTICES, search_notices, search_notices_schema
 from app.agent.playbook import extract_playbook_from_task, format_playbook_hints, playbook_store
 from app.agent.prompts import build_agent_system_prompt
+from app.agent import source_tiers
 from app.agent.state import (
     AWAITING_STATUS_BY_KIND,
     AgentTask,
@@ -96,6 +97,17 @@ ALWAYS_AVAILABLE_TOOLS = ["lookup_campus_sites", "read_site_guide"]
 HIDDEN_LEGACY_TOOLS = {"campus_web_fetch", "campus_client_browse"}
 # search_knowledge가 켜지면(AI_SERVER_INTERNAL_API_KEY 설정) 생성 답변을 받던 예전 지식 도구는 숨긴다
 KNOWLEDGE_LEGACY_TOOLS = {"inuai_knowledge_search", "api_inu_ai_knowledge"}
+
+
+def _exact_tool(name: str) -> Optional[BaseTool]:
+    """이름이 정확히 같은 도구만(레지스트리의 느슨한 이름 맞추기를 쓰지 않는다)."""
+    t = tool_registry.get_tool(name)
+    return t if t is not None and t.name == name else None
+
+
+def _has_user_token(rt: "RunContext") -> bool:
+    ctx = rt.client_context or {}
+    return bool(ctx.get("auth") or ctx.get("accessToken") or ctx.get("authorization") or ctx.get("token"))
 
 
 def _hidden_legacy_tools() -> set:
@@ -908,6 +920,9 @@ class AgentRuntime:
                 messages[0]["content"] += "\n\n" + broad
             if playbook_hint_text:
                 messages[0]["content"] += "\n\n" + playbook_hint_text
+            source_note = self._source_prompt_note(task)
+            if source_note:
+                messages[0]["content"] += "\n\n" + source_note
             if retry_note:
                 # 대화 중간에 system 메시지를 끼우면 일부 채팅 템플릿이 거부하므로 시스템 프롬프트 끝에 붙인다
                 messages[0]["content"] += f"\n\n[이번 단계 안내] {retry_note}"
@@ -1481,6 +1496,13 @@ class AgentRuntime:
             # 포털 계정이 연동되지 않아 본인 기록을 못 봤다 → 규정으로 답할 수 있는 부분은 먼저 답하게 한다
             text += "\n[규정 먼저]: " + _NO_DEVICE_RULES_NOTE
         outcome.content = _truncate(_mask(text)) if text else json.dumps({"status": "success", "data": None}, ensure_ascii=False)
+        raw_text = ""
+        if isinstance(raw_last, (dict, list)):
+            try:
+                raw_text = json.dumps(raw_last, ensure_ascii=False, default=str)[:3000]
+            except Exception:
+                raw_text = ""
+        outcome.content += self._apply_source_tier(task, tool.name, f"{text}\n{raw_text}" if raw_text else text)
 
     # ------------------------------------------------------------------ #
     # 인터럽트: 일시정지 / 해소
@@ -1762,11 +1784,24 @@ class AgentRuntime:
         history = self._retrieval_history(task)
         selected: List[BaseTool] = []
         seen = set()
+        # 출처 단계: 앱 API로 먼저 답할 턴이면 정본(포털) 도구는 이번 스텝에 내놓지 않는다
+        src = self._source_stage(task)
+        src_tier = source_tiers.tier_by_kind(src.get("kind") or "")
+        if src_tier is not None and src.get("stage") == "fast" and (
+            not _has_user_token(rt) or not any(_exact_tool(n) for n in src_tier.fast)
+        ):
+            # 토큰이 없으면 앱 API는 401로 끝나고, 앱 도구가 등록되지 않았으면 쓸 수 없다 → 바로 정본
+            src["stage"] = "canonical"
+        held_back = set(src_tier.canonical) if src_tier and src.get("stage") == "fast" else set()
 
         def add(t: Optional[BaseTool]) -> None:
-            if t is not None and t.name not in seen and t.name not in CONTROL_TOOL_NAMES:
+            if t is not None and t.name not in seen and t.name not in CONTROL_TOOL_NAMES and t.name not in held_back:
                 seen.add(t.name)
                 selected.append(t)
+
+        if src_tier is not None:
+            for name in (src_tier.fast if src.get("stage") == "fast" else src_tier.canonical):
+                add(_exact_tool(name))
 
         # 핵심 의도 키워드 기반 필수 도구 우선 주입 (임베딩 검색 컷 탈락 방지)
         # "2025년 2학기는?"처럼 짧은 후속 질문은 앞 사용자 발화의 의도를 이어받는다.
@@ -1856,6 +1891,42 @@ class AgentRuntime:
             add(tool_registry.get_tool(name))
         selected = [t for t in selected if t.name not in hidden]
         return selected[:MAX_DOMAIN_TOOLS]
+
+    def _source_stage(self, task: AgentTask) -> Dict[str, Any]:
+        """이번 사용자 턴의 출처 단계(턴마다 한 번 정하고 task.source_tier에 둔다)."""
+        user_turn = _user_turn(task)
+        if task.source_tier.get("turn") != user_turn:
+            task.source_tier = source_tiers.decide_stage(
+                task.source_tier, task.latest_user_message(), user_turn, context=self._previous_user_message(task))
+        return task.source_tier
+
+    def _source_prompt_note(self, task: AgentTask) -> str:
+        src = self._source_stage(task)
+        tier = source_tiers.tier_by_kind(src.get("kind") or "")
+        if tier is None:
+            return ""
+        if src.get("accepted_offer"):
+            return source_tiers.accepted_offer_note(tier)
+        if src.get("stage") == "fast":
+            return f"[출처 안내]: {tier.label}부터 확인하세요. {tier.fast_hint}"
+        return ""
+
+    def _apply_source_tier(self, task: AgentTask, tool_name: str, text: str) -> str:
+        """앱 API(빠른 출처) 결과 뒤에: 정상이면 정본 확인 제안을, 비었거나 실패면 정본으로 넘어가라는 안내를 붙인다."""
+        hit = source_tiers.tier_for_tool(tool_name)
+        src = task.source_tier
+        if hit is None or hit[1] != "fast" or src.get("kind") != hit[0].kind or src.get("stage") != "fast":
+            return ""
+        tier = hit[0]
+        if source_tiers.fast_result_failed(text):
+            src["stage"] = "canonical"
+            src["offered"] = False
+            for name in tier.canonical:
+                if name not in task.pinned_tools:
+                    task.pinned_tools.append(name)
+            return "\n" + source_tiers.fast_failed_note(tier)
+        src["offered"] = True
+        return "\n" + source_tiers.fast_ok_note(tier)
 
     @staticmethod
     def _previous_user_message(task: AgentTask) -> str:
