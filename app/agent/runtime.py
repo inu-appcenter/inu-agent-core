@@ -149,6 +149,37 @@ def build_run_context(client: str, client_context: Optional[Dict[str, Any]], que
 _SAID_WEEKDAY_RE = re.compile(r"오늘\s*(?:은|이|이 |는)?\s*([월화수목금토일])요일")
 
 
+_BROWSER_TARGET_TOOLS = {"browser_click", "browser_type", "browser_select"}
+
+
+def _browser_target(task: AgentTask, tool_name: str, args: Dict[str, Any]) -> Optional[Dict[str, str]]:
+    """승인 대상이 단말기 화면의 요소면 작업 화면에서 강조할 수 있게 위치를 알려 준다."""
+    if tool_name not in _BROWSER_TARGET_TOOLS or task.browser.get("backend") != "client":
+        return None
+    ref = str((args or {}).get("ref") or "").strip().strip("[]")
+    if not ref:
+        return None
+    label = ""
+    for el in task.browser.get("elements") or []:
+        if isinstance(el, dict) and el.get("ref") == ref:
+            label = str(el.get("name") or "")[:40]
+            break
+    return {"tab_key": task.task_id, "ref": ref, "label": label}
+
+
+def _apply_browser_handback(task: AgentTask, client_context: Optional[Dict[str, Any]]) -> None:
+    """사용자가 작업 화면을 넘겨받았다가 돌려줬으면, 다음 브라우저 도구 전에 단말기 화면을 다시 읽게 표시한다."""
+    hb = (client_context or {}).get("browserHandback")
+    if not isinstance(hb, dict) or str(hb.get("taskId") or "") != task.task_id:
+        return
+    if task.browser.get("backend") != "client":
+        return
+    task.browser["refresh_pending"] = True
+    url = str(hb.get("url") or "")
+    if url.startswith("https://") and (".inu.ac.kr" in url.split("/")[2] if len(url.split("/")) > 2 else False):
+        task.browser["url"] = url
+
+
 def _weekday_premise_note(task: AgentTask) -> str:
     """학생이 '오늘 일요일'처럼 실제와 다른 요일을 말하면 바로잡으라는 안내(S04)."""
     last = next((str(m.get("content") or "") for m in reversed(task.messages) if m.get("role") == "user"), "")
@@ -632,6 +663,7 @@ class AgentRuntime:
             task.client = request.client
             task.client_context = strip_secrets(rt.client_context)
             task.status = "running"
+            _apply_browser_handback(task, rt.client_context)
             yield self._task_event(task)
 
             if not is_new and task.pending is not None:
@@ -769,6 +801,11 @@ class AgentRuntime:
             premise = _weekday_premise_note(task)
             if premise:
                 messages[0]["content"] += "\n\n" + premise
+            if task.browser.get("refresh_pending"):
+                messages[0]["content"] += (
+                    "\n\n[작업 화면] 사용자가 브라우저를 직접 조작한 뒤 돌려줬습니다. 화면이 바뀌었을 수 있으니 "
+                    "먼저 browser_read로 지금 화면을 확인하고, 사용자가 해 둔 입력을 지우지 말고 이어서 진행하세요."
+                )
             broad = _broad_question_note(task)
             if broad:
                 messages[0]["content"] += "\n\n" + broad
@@ -1097,6 +1134,7 @@ class AgentRuntime:
             title=title[:60],
             summary=summary[:300] or "이 작업을 실행할까요?",
             details=detail_items,
+            browser_target=_browser_target(task, bound_name, bound_args),
         )
         outcome.pending = PendingInterrupt(
             kind="confirmation",
