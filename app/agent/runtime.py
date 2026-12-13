@@ -34,6 +34,8 @@ from app.agent.control_tools import (
     control_tool_schemas,
     describe_arguments,
     is_mutation_tool,
+    SETTINGS_CHANGE_SUMMARY,
+    settings_change_title,
     normalize_options,
     normalize_plan,
 )
@@ -1296,17 +1298,19 @@ class AgentRuntime:
             return
 
         # 단말기가 없으면 실행될 수 없는 작업 → 승인 카드를 띄우지 않고 모델에게 안내하게 한다
-        if is_mutation_tool(tool) and _needs_missing_device(rt, tool):
+        if is_mutation_tool(tool, args) and _needs_missing_device(rt, tool):
             outcome.content = _no_device_result()
             return
 
         # 변경 작업을 승인 없이 바로 호출하면 런타임이 승인 요청으로 바꾼다 (안전장치)
-        if is_mutation_tool(tool) and call_signature(tool.name, args) not in task.approved_signatures:
+        if is_mutation_tool(tool, args) and call_signature(tool.name, args) not in task.approved_signatures:
             rule = getattr(tool, "rule", None)
+            settings_title = settings_change_title(tool, args)
             self._request_confirmation(
                 task, outcome, tc["id"], tool.name, tool.name, args,
-                title=getattr(rule, "title", None) or tool.name,
-                summary=getattr(rule, "confirmation_message", None) or "학교 시스템에 변경 사항이 저장됩니다.",
+                title=getattr(rule, "title", None) or settings_title or tool.name,
+                summary=getattr(rule, "confirmation_message", None)
+                or (SETTINGS_CHANGE_SUMMARY if settings_title else "학교 시스템에 변경 사항이 저장됩니다."),
                 details=describe_arguments(tool, args),
                 direct=True,
             )

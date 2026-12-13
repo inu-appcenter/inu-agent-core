@@ -6,7 +6,7 @@
 - update_plan: 여러 단계 작업의 할 일 목록 갱신 → UI에 체크리스트로 표시
 - request_confirmation: 학교 시스템을 바꾸는 작업을 실행 전 승인받기 → 승인 시 런타임이 그 호출을 그대로 실행
 """
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import json
 import re
 
@@ -113,11 +113,43 @@ def control_tool_schemas() -> List[Dict[str, Any]]:
     ]
 
 
-def is_mutation_tool(tool: BaseTool) -> bool:
-    """학교 시스템 상태를 바꾸는 도구인지 (승인 없이 실행 금지)."""
+def _action_of(arguments: Optional[Dict[str, Any]], default: str) -> str:
+    return str((arguments or {}).get("action") or default).upper()
+
+
+# 서버가 학생의 인팁 토큰으로 바로 실행하는 인팁 설정 변경 도구.
+# 조회(LIST·GET)는 바로 하고, 만들기·바꾸기·지우기는 승인 카드를 거친다.
+# 값: (이 인자로 부르면 변경인가, 승인 카드 제목)
+SETTINGS_CHANGE_TOOLS: Dict[str, Tuple[Callable[[Dict[str, Any]], bool], str]] = {
+    "action_manage_reminder": (lambda a: _action_of(a, "LIST") != "LIST", "인팁 맞춤 알림 변경"),
+    "api_action_manage_reminder": (lambda a: _action_of(a, "LIST") != "LIST", "인팁 맞춤 알림 변경"),
+    "action_daily_brief": (lambda a: _action_of(a, "GET") != "GET", "데일리 브리프 설정 변경"),
+    "api_action_daily_brief": (lambda a: any(k in a for k in ("enabled", "scope", "time")), "데일리 브리프 설정 변경"),
+    "action_notice_keyword": (lambda a: _action_of(a, "LIST") != "LIST", "공지 키워드 알림 변경"),
+    "api_action_notice_keyword": (lambda a: True, "공지 키워드 알림 등록"),
+    "api_action_chat_push": (lambda a: True, "채팅 푸시 알림 설정 변경"),
+    "campus_seat_sniper_and_watch": (lambda a: _action_of(a, "LIST") != "LIST", "도서관 빈자리 감시 변경"),
+    "api_action_campus_watch": (lambda a: _action_of(a, "LIST") != "LIST", "도서관 빈자리 감시 변경"),
+}
+SETTINGS_CHANGE_SUMMARY = "인팁 계정의 알림 설정이 바뀝니다."
+
+
+def settings_change_title(tool: BaseTool, arguments: Optional[Dict[str, Any]]) -> Optional[str]:
+    """인팁 설정을 바꾸는 호출이면 승인 카드 제목, 아니면 None."""
+    entry = SETTINGS_CHANGE_TOOLS.get(getattr(tool, "name", ""))
+    if entry is None:
+        return None
+    changes, title = entry
+    return title if changes(dict(arguments or {})) else None
+
+
+def is_mutation_tool(tool: BaseTool, arguments: Optional[Dict[str, Any]] = None) -> bool:
+    """학교 시스템이나 인팁 설정을 바꾸는 호출인지 (승인 없이 실행 금지)."""
     if isinstance(tool, ClientActionTool):
         rule = tool.rule
         return rule.action_type == "MUTATION" or bool(rule.requires_confirmation)
+    if settings_change_title(tool, arguments) is not None:
+        return True
     return bool(getattr(tool, "requires_confirmation", False))
 
 
@@ -130,6 +162,21 @@ ARGUMENT_LABELS = {
     "seatNo": "좌석 번호",
     "startTime": "시작 시간",
     "duration": "이용 시간",
+    "action": "작업",
+    "keyword": "키워드",
+    "title": "알림 제목",
+    "targetTime": "알림 시각",
+    "time": "수신 시각",
+    "enabled": "켜기",
+    "repeatType": "반복",
+    "targetTool": "알림 내용",
+    "targetName": "장소",
+    "domain": "감시 영역",
+    "hopeDate": "희망 날짜",
+    "targetHour": "희망 시작 시각",
+    "category": "카테고리",
+    "targetType": "공지 범위",
+    "scope": "일정 범위",
 }
 # 사용자가 확인할 필요 없는 고정 파라미터
 HIDDEN_ARGUMENTS = {"menuId", "pgmId"}
