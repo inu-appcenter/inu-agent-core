@@ -41,12 +41,13 @@ SOURCE_TIERS: List[SourceTier] = [
         label="앱 시간표",
         keywords=("시간표", "수업시간표", "수강", "들은 과목", "듣는 과목", "들었던 과목", "학기 과목", "강의 목록",
                   "수업 몇 시", "수업 있", "오늘 수업", "내일 수업", "공강"),
-        fast=("api_timetable", "api_getTimeTables", "api_getTimeTableDetail"),
+        fast=("app_semester_timetable", "api_timetable", "api_getTimeTables", "api_getTimeTableDetail"),
         canonical=("action_portal_get_student_timetable",),
         offer="학교 통합정보시스템에서 수강신청 내역을 확인해 드릴 수 있습니다. 확인할까요?",
         canonical_keywords=("수강신청 내역", "수강 신청 내역", "수강신청내역", "신청 내역"),
-        fast_hint=("특정 날짜·요일 수업은 api_timetable(targetDay), 학기 전체 과목은 api_getTimeTables(year, term=FIRST|SECOND|SUMMER|WINTER)로 "
-                   "대표 시간표(isPrimary) id를 찾은 뒤 api_getTimeTableDetail(timeTableId)로 과목을 보세요."),
+        fast_hint=("학기 전체 과목은 app_semester_timetable(year, term=FIRST|SECOND|SUMMER|WINTER) 한 번으로 보세요(비우면 최근 학기 대표 시간표). "
+                   "특정 날짜·요일 수업만 물으면 api_timetable(targetDay). app_semester_timetable이 없을 때만 "
+                   "api_getTimeTables로 대표 시간표(isPrimary) id를 찾은 뒤 api_getTimeTableDetail(timeTableId)로 과목을 보세요."),
     ),
     SourceTier(
         kind="grades",

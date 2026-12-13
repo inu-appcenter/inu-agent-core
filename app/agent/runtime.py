@@ -82,12 +82,14 @@ from app.orchestrator.card_synthesizer import CardSynthesizer
 from app.orchestrator.prompts import classify_out_of_scope, get_out_of_scope_refusal_message
 from app.orchestrator.retriever import tool_retriever
 from app.tools.base import BaseTool
+from app.tools.openapi import FULL_LIST_TOOLS
 from app.tools.registry import tool_registry
 
 MAX_STEPS_PER_RUN = 16        # 한 번의 스트림(사용자 요청/재개)에서 도는 최대 LLM 스텝 (브라우저 탐색 포함)
 MAX_STEPS_TOTAL = 60          # Task 전체 누적 상한
 RUN_TIME_BUDGET_SECONDS = 150
 MAX_TOOL_RESULT_CHARS = 6000
+FULL_LIST_RESULT_CHARS = 14000  # 시간표·성적 전체(app.tools.openapi.FULL_LIST_TOOLS)
 GRADE_RESULT_CHARS = 12000  # 성적·취득학점 종합 조회(요약+졸업요건+학기별+과목별)
 NOTICE_RESULT_CHARS = 9000  # 공지 검색은 본문 몇 개를 함께 돌려주므로 조금 더 길게 둔다
 KNOWLEDGE_RESULT_CHARS = 9000  # 학칙·규정 근거 조각 최대 15개
@@ -1520,7 +1522,8 @@ class AgentRuntime:
         if text and knowledge_search_enabled() and not rt.used_knowledge and _LINK_NEEDED_RE.search(text):
             # 포털 계정이 연동되지 않아 본인 기록을 못 봤다 → 규정으로 답할 수 있는 부분은 먼저 답하게 한다
             text += "\n[규정 먼저]: " + _NO_DEVICE_RULES_NOTE
-        outcome.content = _truncate(_mask(text)) if text else json.dumps({"status": "success", "data": None}, ensure_ascii=False)
+        limit = FULL_LIST_RESULT_CHARS if tool.name in FULL_LIST_TOOLS else MAX_TOOL_RESULT_CHARS
+        outcome.content = _truncate(_mask(text), limit) if text else json.dumps({"status": "success", "data": None}, ensure_ascii=False)
         raw_text = ""
         if isinstance(raw_last, (dict, list)):
             try:

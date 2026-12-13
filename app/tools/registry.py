@@ -228,6 +228,19 @@ class ToolRegistry:
         self.register_client_action_rules()
         # 6. Register OpenAPI Tools
         await self.sync_inu_portal_tools()
+        # 7. 앱 API를 묶은 도구(OpenAPI 도구가 있어야 만든다)
+        self.register_app_composite_tools()
+
+    def register_app_composite_tools(self) -> int:
+        """앱 시간표 목록·상세 API가 있으면 둘을 한 번에 부르는 app_semester_timetable을 등록한다."""
+        from app.tools.app_timetable import AppSemesterTimetableTool
+
+        list_tool = self._tools.get("api_getTimeTables")
+        detail_tool = self._tools.get("api_getTimeTableDetail")
+        if list_tool is None or detail_tool is None:
+            return 0
+        self.register(AppSemesterTimetableTool(list_tool, detail_tool))
+        return 1
 
 
 tool_registry = ToolRegistry()

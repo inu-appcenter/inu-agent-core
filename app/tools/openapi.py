@@ -10,6 +10,44 @@ from app.core.config import settings
 from app.core.logging import logger
 from app.tools.base import BaseTool
 
+# 학생 본인 기록이라 목록 전체가 필요한 앱 API(출처 단계 표의 빠른 출처).
+# 일반 API처럼 6개(엔진 요약에서는 15개)로 자르면 과목·성적이 빠진 채 답하게 된다.
+FULL_LIST_TOOLS = frozenset({
+    "api_getTimeTables",
+    "api_getTimeTableDetail",
+    "api_getAllGradeRecord",
+    "api_getGradeRecord",
+    "app_semester_timetable",
+})
+FULL_LIST_MAX_ITEMS = 120
+
+
+def compact_record(value: Any) -> Any:
+    """빈 값(None, "", [], {})을 지워 길이를 줄인다. 값이 있는 필드는 그대로 둔다."""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            cv = compact_record(v)
+            if cv is None or cv == "" or cv == [] or cv == {}:
+                continue
+            out[k] = cv
+        return out
+    if isinstance(value, list):
+        return [compact_record(v) for v in value]
+    return value
+
+
+def full_list_payload(data: Any) -> Any:
+    """FULL_LIST_TOOLS 결과: 자르지 않고 빈 값만 지운다(아주 길면 FULL_LIST_MAX_ITEMS에서 멈추고 알린다)."""
+    data = compact_record(data)
+    if isinstance(data, list) and len(data) > FULL_LIST_MAX_ITEMS:
+        return {
+            "total_count": len(data),
+            "records": data[:FULL_LIST_MAX_ITEMS],
+            "notice": f"기록이 많아 앞의 {FULL_LIST_MAX_ITEMS}건만 표시합니다. (전체 {len(data)}건)",
+        }
+    return data
+
 
 class OpenApiTool(BaseTool):
     """
@@ -147,6 +185,9 @@ class OpenApiTool(BaseTool):
                 # If wrapped in standard ResponseDto(data=..., message=..., status=...)
                 if isinstance(data, dict) and "data" in data:
                     data = data["data"]
+
+                if self.name in FULL_LIST_TOOLS:
+                    return full_list_payload(data)
 
                 # Extract list if inside ListResponseDto or Spring Page (e.g. {"content": [...]} or {"items": [...]})
                 list_payload = None
