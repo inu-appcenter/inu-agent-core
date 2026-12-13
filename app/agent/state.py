@@ -68,6 +68,8 @@ class AgentTask(BaseModel):
     injected_playbooks: List[str] = Field(default_factory=list)
     # 출처 단계(source_tiers.py): {"turn", "kind", "stage": fast|canonical, "offered", "accepted_offer"}
     source_tier: Dict[str, Any] = Field(default_factory=dict)
+    # 이번 턴 기록용 메타(시작 시각, 검토 전 초안 길이, 반복 방지 작동 여부, 힌트로 준 경로 ID). episodes.py 참고
+    turn_meta: Dict[str, Any] = Field(default_factory=dict)
     # 사용자가 승인 카드를 거절한 사용자 턴 번호 → 그 턴의 계획은 완료로 표시하지 않는다
     declined_turn: Optional[int] = None
     step_count: int = 0

@@ -1161,3 +1161,121 @@ def test_source_stage_rules():
     assert st.fast_result_failed('{"data":401,"msg":"인증이 실패하였습니다."}')
     assert st.fast_result_failed('{"items": [], "total_count": 0}')
     assert not st.fast_result_failed(json.dumps(APP_TIMETABLE))
+
+# --- 재귀 개선: 에피소드 기록·암묵 신호·경로 기억 주입 ---
+def _collect_background(monkeypatch):
+    jobs = []
+    monkeypatch.setattr(runtime_module.AgentRuntime, "_spawn", lambda self, coro: jobs.append(coro))
+    return jobs
+
+
+def _run_jobs(jobs):
+    import asyncio
+
+    async def go():
+        for j in jobs:
+            await j
+    asyncio.run(go())
+    jobs.clear()
+
+
+def _law_search(monkeypatch):
+    from app.agent import knowledge_search as ks
+
+    monkeypatch.setattr(ks.settings, "AI_SERVER_INTERNAL_API_KEY", "test-key")
+
+    async def fake_search(args):
+        return json.dumps({"count": 1, "results": [{"id": "K1", "source": "law", "cite": "인천대학교 학칙 제56조(취득학점수)",
+                                                    "text": "3.5 이상인 자는 21학점까지"}]}, ensure_ascii=False)
+
+    async def same(question, draft, evidence, today):
+        return draft
+
+    monkeypatch.setattr(runtime_module, "search_knowledge", fake_search)
+    patch_review(monkeypatch, same)
+
+
+def test_completed_turn_records_episode_and_candidate_route(monkeypatch):
+    import asyncio
+    from app.agent.episodes import episode_store
+    from app.agent.route_memory import route_memory
+
+    _law_search(monkeypatch)
+    jobs = _collect_background(monkeypatch)
+    use_llm(monkeypatch, [
+        tool_step(("search_knowledge", {"queries": ["평점 3.7 수강신청 학점"]})),
+        answer_step("평점 3.5 이상이면 21학점까지 신청할 수 있습니다."),
+    ])
+    events = start("평점 3.7이면 몇 학점까지 들을 수 있어?")
+    _run_jobs(jobs)
+    eps = asyncio.run(episode_store.episodes())
+    assert len(eps) == 1 and eps[0].source == "prod"
+    assert eps[0].refs == ["law:인천대학교 학칙 제56조"]
+    assert eps[0].task_id == of_type(events, "TASK")[-1]["task_id"]
+    routes = asyncio.run(route_memory.list_all())
+    assert len(routes) == 1 and routes[0].status == "candidate" and eps[0].route_id == routes[0].route_id
+
+
+def test_eval_requests_do_not_touch_route_memory(monkeypatch):
+    import asyncio
+    from app.agent.episodes import episode_store
+    from app.agent.route_memory import route_memory
+
+    _law_search(monkeypatch)
+    jobs = _collect_background(monkeypatch)
+    use_llm(monkeypatch, [
+        tool_step(("search_knowledge", {"queries": ["평점 3.7 수강신청 학점"]})),
+        answer_step("평점 3.5 이상이면 21학점까지 신청할 수 있습니다."),
+    ])
+    resp = client.post("/api/v1/agent/stream", headers={"X-Agent-Source": "eval"},
+                       json={"message": "평점 3.7이면 몇 학점까지 들을 수 있어?", "client": "WEB", "clientContext": EXT_CTX})
+    sse_events(resp)
+    _run_jobs(jobs)
+    assert [e.source for e in asyncio.run(episode_store.episodes())] == ["eval"]
+    assert asyncio.run(route_memory.list_all()) == []
+
+
+def test_correction_on_next_turn_is_a_negative_signal(monkeypatch):
+    import asyncio
+    from app.agent.episodes import episode_store
+    from app.agent.route_memory import route_memory
+
+    _law_search(monkeypatch)
+    jobs = _collect_background(monkeypatch)
+    use_llm(monkeypatch, [
+        tool_step(("search_knowledge", {"queries": ["평점 3.7 수강신청 학점"]})),
+        answer_step("평점 3.5 이상이면 21학점까지 신청할 수 있습니다."),
+        answer_step("다시 확인해 보겠습니다."),
+    ])
+    events = start("평점 3.7이면 몇 학점까지 들을 수 있어?")
+    _run_jobs(jobs)
+    route = asyncio.run(route_memory.list_all())[0]
+    asyncio.run(route_memory.apply_signal(route.route_id, "feedback_up"))
+    task_id = of_type(events, "TASK")[-1]["task_id"]
+    start("아니 그게 아니라 계절학기 학점 말이야", task_id=task_id)
+    _run_jobs(jobs)
+    sigs = asyncio.run(episode_store.signals())
+    assert [(s.kind, s.turn) for s in sigs] == [("correction", 1)]
+    assert asyncio.run(route_memory.get(route.route_id)).fail_count == 1
+
+
+def test_confirmed_route_is_injected_only_with_flag(monkeypatch):
+    import asyncio
+    from app.agent.route_memory import route_memory
+
+    q = "평점 3.7이면 몇 학점까지 들을 수 있어?"
+    rec = asyncio.run(route_memory.observe(q, ["law:인천대학교 학칙 제56조"], ["search_knowledge"], "t0"))
+    asyncio.run(route_memory.apply_signal(rec.route_id, "judge_pass"))
+    jobs = _collect_background(monkeypatch)
+
+    monkeypatch.setattr(runtime_module.settings, "ROUTE_MEMORY_V2", False)
+    llm = use_llm(monkeypatch, [answer_step("답")])
+    start(q)
+    assert "확인된 답의 출처" not in llm.calls[0][0]["content"]
+
+    monkeypatch.setattr(runtime_module.settings, "ROUTE_MEMORY_V2", True)
+    llm = use_llm(monkeypatch, [answer_step("답")])
+    start(q)
+    system = llm.calls[0][0]["content"]
+    assert "확인된 답의 출처" in system and "인천대학교 학칙 제56조" in system
+    _run_jobs(jobs)
