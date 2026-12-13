@@ -19,6 +19,7 @@ from app.tools.registry import tool_registry
 _ORIG_SELECT_TOOLS = runtime_module.AgentRuntime._select_tools
 
 client = TestClient(app)
+REAL_SELECT_TOOLS = runtime_module.AgentRuntime._select_tools  # 픽스처가 바꾸기 전 원래 도구 선택
 
 EXT_CTX = {"hasExtension": True}
 
@@ -1076,6 +1077,90 @@ def test_short_draft_note_follows_setting(monkeypatch, short):
     content = [m for m in llm.calls[-1] if m.get("role") == "tool"][0]["content"]
     assert ("[초안 작성]" in content) is short
 
+
+# --- 출처 단계 표: 시간표·성적은 앱 API 먼저, 포털은 제안 ---
+class NamedLookup(FakeLookup):
+    def __init__(self, name, result):
+        super().__init__(result)
+        self.name = name
+
+
+TOKEN_CTX = {"hasExtension": True, "accessToken": "test-token"}
+APP_TIMETABLE = {"data": [{"id": 7, "year": 2026, "term": "SECOND", "timeTableName": "2학기", "isPrimary": True}]}
+PORTAL = "action_portal_get_student_timetable"
+
+
+def use_source_tools(monkeypatch, app_result):
+    async def nothing(**_):
+        return []
+    monkeypatch.setattr(runtime_module.AgentRuntime, "_select_tools", REAL_SELECT_TOOLS)
+    monkeypatch.setattr(runtime_module.tool_retriever, "retrieve", nothing)
+    monkeypatch.setattr(runtime_module.tool_retriever, "is_indexed", True)
+    monkeypatch.setitem(tool_registry._tools, "api_getTimeTables", NamedLookup("api_getTimeTables", app_result))
+    monkeypatch.setitem(tool_registry._tools, PORTAL, NamedLookup(PORTAL, {"courses": ["운영체제", "컴퓨터구조"]}))
+
+
+def test_timetable_uses_app_api_first_and_offers_portal(monkeypatch):
+    use_source_tools(monkeypatch, APP_TIMETABLE)
+    llm = use_recording_llm(monkeypatch, [
+        tool_step(("api_getTimeTables", {"year": 2026, "term": "SECOND"})),
+        answer_step("앱 시간표 기준 이번 학기 과목입니다. 학교 통합정보시스템에서 수강신청 내역을 확인해 드릴 수 있습니다. 확인할까요?"),
+    ])
+    events = start("이번 학기 시간표 알려줘", ctx=TOKEN_CTX)
+    assert "api_getTimeTables" in llm.tool_names[0] and PORTAL not in llm.tool_names[0]
+    tool_msg = [m for m in llm.calls[-1] if m.get("role") == "tool"][-1]["content"]
+    assert "확인할까요?" in tool_msg and "앱 시간표" in tool_msg
+    task_id = of_type(events, "TASK")[-1]["task_id"]
+
+    # 학생이 제안을 받으면 다음 턴에 정본(포털)을 조회하고 다른 점을 짚게 한다
+    llm = use_recording_llm(monkeypatch, [tool_step((PORTAL, {})), answer_step("통합정보시스템과 앱 시간표가 같습니다.")])
+    start("응", task_id=task_id, ctx=TOKEN_CTX)
+    assert PORTAL in llm.tool_names[0]
+    assert "다른 과목" in llm.calls[0][0]["content"]
+
+
+def test_explicit_portal_keyword_goes_straight_to_portal(monkeypatch):
+    use_source_tools(monkeypatch, APP_TIMETABLE)
+    llm = use_recording_llm(monkeypatch, [tool_step((PORTAL, {})), answer_step("수강신청 내역입니다.")])
+    start("통합정보시스템 수강신청 내역 보여줘", ctx=TOKEN_CTX)
+    assert PORTAL in llm.tool_names[0] and "api_getTimeTables" not in llm.tool_names[0]
+
+
+@pytest.mark.parametrize("app_result", [
+    {"error": "API request failed with status 401", "status_code": 401},
+    {"data": []},
+])
+def test_app_failure_or_empty_falls_back_to_portal(monkeypatch, app_result):
+    use_source_tools(monkeypatch, app_result)
+    llm = use_recording_llm(monkeypatch, [
+        tool_step(("api_getTimeTables", {})),
+        tool_step((PORTAL, {})),
+        answer_step("이번 학기 수강 과목은 운영체제, 컴퓨터구조입니다."),
+    ])
+    start("이번 학기 시간표 알려줘", ctx=TOKEN_CTX)
+    tool_msg = [m for m in llm.calls[1] if m.get("role") == "tool"][-1]["content"]
+    assert "학교 통합정보시스템 도구" in tool_msg
+    assert PORTAL in llm.tool_names[1]
+
+
+def test_without_token_timetable_goes_to_portal(monkeypatch):
+    use_source_tools(monkeypatch, APP_TIMETABLE)
+    llm = use_recording_llm(monkeypatch, [tool_step((PORTAL, {})), answer_step("수강 과목입니다.")])
+    start("이번 학기 시간표 알려줘", ctx={"hasExtension": True})
+    assert PORTAL in llm.tool_names[0] and "api_getTimeTables" not in llm.tool_names[0]
+
+
+def test_source_stage_rules():
+    from app.agent import source_tiers as st
+
+    assert st.decide_stage({}, "2025년 2학기는?", 2, context="시간표 알려줘")["kind"] == "timetable"
+    assert st.decide_stage({}, "내 성적 알려줘", 1)["stage"] == "fast"
+    assert st.decide_stage({}, "포털에서 성적 확인해줘", 1)["stage"] == "canonical"
+    assert st.decide_stage({"kind": "grades", "offered": True, "turn": 1}, "응 확인해줘", 2)["accepted_offer"]
+    assert not st.decide_stage({"kind": "grades", "offered": True, "turn": 1}, "학식 뭐야", 2).get("kind")
+    assert st.fast_result_failed('{"data":401,"msg":"인증이 실패하였습니다."}')
+    assert st.fast_result_failed('{"items": [], "total_count": 0}')
+    assert not st.fast_result_failed(json.dumps(APP_TIMETABLE))
 
 # --- 재귀 개선: 에피소드 기록·암묵 신호·경로 기억 주입 ---
 def _collect_background(monkeypatch):
