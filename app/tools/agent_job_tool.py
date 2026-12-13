@@ -27,6 +27,18 @@ SCHEDULE_INTENT_RE = re.compile(
 )
 
 
+async def _seed_seen(saved: Any, recipe: Any, keys: Any) -> None:
+    """등록 시점에 승인 카드에서 본 항목을 기준선으로 남긴다(new_items 작업만)."""
+    rid = saved.get("id") if isinstance(saved, dict) else None
+    if rid is None or recipe.condition.type != "new_items":
+        return
+    from app.agent.jobs.store import job_state_store
+    try:
+        await job_state_store.seed_baseline(str(rid), [str(k) for k in (keys or []) if k])
+    except Exception as e:
+        logger.warning(f"ScheduleAgentJobTool seed failed: {e}")
+
+
 class ScheduleAgentJobTool(BaseTool):
     requires_confirmation = True
 
@@ -101,6 +113,8 @@ class ScheduleAgentJobTool(BaseTool):
                 if res.status_code >= 400:
                     return {"error": f"예약 작업 저장 실패 (Status: {res.status_code})"}
                 data = res.json()
+                saved = data.get("data", data) if isinstance(data, dict) else data
+                await _seed_seen(saved, recipe, arguments.get("seen_keys"))
                 return {"ok": True, "saved": data.get("data", data) if isinstance(data, dict) else data,
                         "note": "예약 작업을 저장했습니다. 일정과 알림 조건을 짧게 알려 주세요."}
         except Exception as e:

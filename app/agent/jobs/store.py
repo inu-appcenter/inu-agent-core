@@ -22,6 +22,7 @@ from app.core.logging import logger
 SEEN_PREFIX = "inu_agent:job_seen:"
 FAIL_PREFIX = "inu_agent:job_fail:"
 LAST_PREFIX = "inu_agent:job_last:"
+BASE_PREFIX = "inu_agent:job_base:"
 RUNS_STREAM = "inu_agent:job_runs"
 SEEN_LIMIT = 500
 SEEN_TTL_SECONDS = 90 * 24 * 3600
@@ -103,6 +104,31 @@ class JobStateStore:
         data["seen"][reminder_id] = seen
         self._save(data)
         return fresh
+
+    # ---------------------------------------------------------------- 기준선
+    async def has_baseline(self, reminder_id: str) -> bool:
+        """이미 본 항목의 기준선이 있는지(등록 때 승인 카드 결과로 만들거나, 첫 실행에서 만든다)."""
+        r = await self._get_redis()
+        if r is not None:
+            try:
+                return bool(await r.exists(BASE_PREFIX + reminder_id))
+            except Exception as e:
+                logger.warning(f"[JobStore] Redis baseline check failed: {e}")
+        return reminder_id in self._load().get("base", {})
+
+    async def seed_baseline(self, reminder_id: str, keys: Iterable[str]) -> None:
+        """keys를 이미 본 것으로 기록하고 기준선을 표시한다(알림은 보내지 않는다)."""
+        await self.filter_new(reminder_id, keys)
+        r = await self._get_redis()
+        if r is not None:
+            try:
+                await r.set(BASE_PREFIX + reminder_id, str(time.time()), ex=SEEN_TTL_SECONDS)
+                return
+            except Exception as e:
+                logger.warning(f"[JobStore] Redis baseline set failed: {e}")
+        data = self._load()
+        data.setdefault("base", {})[reminder_id] = time.time()
+        self._save(data)
 
     # ---------------------------------------------------------------- 실패 횟수
     async def record_failure(self, reminder_id: str) -> int:

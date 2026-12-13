@@ -123,6 +123,10 @@ def _item_key(item: Dict[str, Any], key: str) -> str:
     return json.dumps(item, sort_keys=True, ensure_ascii=False)[:300]
 
 
+def item_keys(items: List[Dict[str, Any]], key: str) -> List[str]:
+    return [_item_key(it, key) for it in items]
+
+
 def _item_view(item: Dict[str, Any], key: str) -> Dict[str, str]:
     title = str(item.get("title") or item.get("name") or item.get("subject") or "").strip()
     return {"title": title[:80], "url": str(item.get("url") or item.get("link") or ""), "key": _item_key(item, key)}
@@ -188,6 +192,10 @@ async def evaluate(recipe: Recipe, reminder_id: str, raws: List[str], items: Lis
     cond = recipe.condition
     views = [_item_view(it, cond.key) for it in items]
     if cond.type == "new_items":
+        if not await store.has_baseline(reminder_id):
+            # 처음 실행(등록 때 기준선이 없던 작업): 지금 있는 글은 기준선으로만 남기고 알리지 않는다
+            await store.seed_baseline(reminder_id, [v["key"] for v in views])
+            return JobRunResult(notify=False, status="empty", detail="기준선 저장(첫 실행)")
         fresh = set(await store.filter_new(reminder_id, [v["key"] for v in views]))
         shown = [v for v in views if v["key"] in fresh]
         if not shown:

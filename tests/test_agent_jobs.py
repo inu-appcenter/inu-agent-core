@@ -103,6 +103,7 @@ async def test_new_items_dedupe(store):
         return notices("a", "b")
 
     req = JobRunRequest(reminderId=7, recipe=notice_recipe())
+    await store.seed_baseline("7", [])
     first = await run_job(req, executor=ex, store=store, enforce_gap=False)
     second = await run_job(req, executor=ex, store=store, enforce_gap=False)
     assert first.notify and first.status == "ok" and "글 a" in first.body
@@ -121,7 +122,7 @@ async def test_min_gap(store):
         return notices("a")
 
     req = JobRunRequest(reminderId=8, recipe=notice_recipe())
-    assert (await run_job(req, executor=ex, store=store)).status == "ok"
+    assert (await run_job(req, executor=ex, store=store)).status != "skipped"
     assert (await run_job(req, executor=ex, store=store)).status == "skipped"
 
 
@@ -170,6 +171,7 @@ async def test_broken_recipe_recompiled(store):
         return Recipe.model_validate({**recipe.model_dump(),
                                       "steps": [{"tool": "api_getDepartmentNotices", "args": {}}]})
 
+    await store.seed_baseline("11", [])
     res = await run_job(JobRunRequest(reminderId=11, recipe=notice_recipe()), executor=ex,
                         recompiler=recompiler, store=store, enforce_gap=False)
     assert res.status == "recompiled" and res.notify
@@ -289,3 +291,52 @@ def test_jobs_api_lists_only_agent_recipes(monkeypatch):
 def test_jobs_api_requires_token():
     from app.main import app
     assert TestClient(app).get("/api/v1/agent/jobs").status_code == 401
+
+
+# --------------------------------------------------------------------------- 첫 실행 기준선
+@pytest.mark.asyncio
+async def test_first_run_without_baseline_is_silent(store):
+    async def ex(name, args):
+        return notices("old1", "old2")
+
+    req = JobRunRequest(reminderId=20, recipe=notice_recipe())
+    first = await run_job(req, executor=ex, store=store, enforce_gap=False)
+    assert not first.notify and first.status == "empty"
+
+    async def ex2(name, args):
+        return notices("old1", "old2", "new1")
+
+    second = await run_job(req, executor=ex2, store=store, enforce_gap=False)
+    assert second.notify and "글 new1" in second.body and "old1" not in second.body
+
+
+@pytest.mark.asyncio
+async def test_registration_seeds_preview_items(store, monkeypatch):
+    from app.agent.jobs import store as store_mod
+    from app.tools import agent_job_tool
+
+    monkeypatch.setattr(store_mod, "job_state_store", store)
+    recipe = validate_recipe(notice_recipe())
+    await agent_job_tool._seed_seen({"id": 21}, recipe, ["https://inu.ac.kr/a"])
+
+    async def ex(name, args):
+        return notices("a", "b")
+
+    res = await run_job(JobRunRequest(reminderId=21, recipe=notice_recipe()), executor=ex, store=store, enforce_gap=False)
+    assert res.notify and "글 b" in res.body and "글 a" not in res.body
+
+
+def test_confirmation_carries_seen_keys():
+    from app.agent.runtime import AgentRuntime, CallOutcome
+    from app.agent.state import AgentTask
+    from app.tools.agent_job_tool import ScheduleAgentJobTool
+
+    task = AgentTask(task_id="t3", client="WEB")
+    task.messages = [
+        {"role": "user", "content": "매일 8시에 장학 공지 새 글 있으면 알려줘"},
+        {"role": "assistant", "tool_calls": [{"id": "a", "function": {"name": "search_notices", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "a", "name": "search_notices", "content": notices("1", "2")},
+    ]
+    out = CallOutcome()
+    AgentRuntime()._request_job_confirmation(task, out, "c1", ScheduleAgentJobTool(), {"goal": "x", "targetTime": "08:00"})
+    assert out.pending.payload["bound_args"]["seen_keys"] == ["https://inu.ac.kr/1", "https://inu.ac.kr/2"]

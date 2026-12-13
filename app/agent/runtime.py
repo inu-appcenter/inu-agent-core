@@ -721,6 +721,20 @@ def _browser_status(status_id: str, name: str, args: Dict[str, Any], current_url
     )
 
 
+def _job_seen_keys(turn: List[Dict[str, Any]], key: str) -> List[str]:
+    from app.agent.jobs.runner import extract_items, item_keys
+    for m in reversed(turn):
+        if m.get("role") != "tool" or m.get("name") in CONTROL_TOOL_NAMES:
+            continue
+        try:
+            items = extract_items(json.loads(str(m.get("content") or "")))
+        except Exception:
+            items = None
+        if items is not None:
+            return item_keys(items, key)[:200]
+    return []
+
+
 def _job_preview(turn: List[Dict[str, Any]]) -> str:
     """승인 카드용: 이번 턴 마지막 조회 결과의 항목 제목 몇 개."""
     from app.agent.jobs.runner import extract_items
@@ -1368,6 +1382,8 @@ class AgentRuntime:
             return
         bound = {k: v for k, v in args.items() if k != "recipe"}
         bound["recipe"] = recipe.model_dump()
+        # 승인 카드에 보인 항목은 등록 직후 '이미 본 것'으로 기록한다(첫 실행에 옛 글을 알리지 않도록)
+        bound["seen_keys"] = _job_seen_keys(turn, recipe.condition.key)
         repeat = "평일" if str(args.get("repeatType") or "").upper() == "WEEKDAYS" else "매일"
         preview = _job_preview(turn)
         details = [
