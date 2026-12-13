@@ -88,7 +88,7 @@ async def test_run_rejects_unsafe_recipe(store):
     bad["steps"][0]["tool"] = "action_lib_reserve_seat"
     called = []
 
-    async def ex(name, args):
+    async def ex(name, args, route=None):
         called.append(name)
         return "{}"
 
@@ -99,7 +99,7 @@ async def test_run_rejects_unsafe_recipe(store):
 # --------------------------------------------------------------------------- 중복 제거
 @pytest.mark.asyncio
 async def test_new_items_dedupe(store):
-    async def ex(name, args):
+    async def ex(name, args, route=None):
         return notices("a", "b")
 
     req = JobRunRequest(reminderId=7, recipe=notice_recipe())
@@ -109,7 +109,7 @@ async def test_new_items_dedupe(store):
     assert first.notify and first.status == "ok" and "글 a" in first.body
     assert not second.notify and second.status == "empty"
 
-    async def ex2(name, args):
+    async def ex2(name, args, route=None):
         return notices("a", "b", "c")
 
     third = await run_job(req, executor=ex2, store=store, enforce_gap=False)
@@ -118,7 +118,7 @@ async def test_new_items_dedupe(store):
 
 @pytest.mark.asyncio
 async def test_min_gap(store):
-    async def ex(name, args):
+    async def ex(name, args, route=None):
         return notices("a")
 
     req = JobRunRequest(reminderId=8, recipe=notice_recipe())
@@ -129,7 +129,7 @@ async def test_min_gap(store):
 # --------------------------------------------------------------------------- 실패·다시 만들기
 @pytest.mark.asyncio
 async def test_three_failures_then_failed(store):
-    async def ex(name, args):
+    async def ex(name, args, route=None):
         return '{"error": "게시판 접속 실패"}'
 
     async def no_recompile(recipe, executor):
@@ -143,10 +143,10 @@ async def test_three_failures_then_failed(store):
 
 @pytest.mark.asyncio
 async def test_success_resets_failures(store):
-    async def bad(name, args):
+    async def bad(name, args, route=None):
         return '{"error": "x"}'
 
-    async def good(name, args):
+    async def good(name, args, route=None):
         return notices("z")
 
     async def none(recipe, executor):
@@ -162,14 +162,15 @@ async def test_success_resets_failures(store):
 
 @pytest.mark.asyncio
 async def test_broken_recipe_recompiled(store):
-    async def ex(name, args):
+    async def ex(name, args, route=None):
         if name == "search_notices":
             return json.dumps({"message": "모양이 바뀜"})  # 항목 목록 없음
         return notices("n1")
 
     async def recompiler(recipe, executor):
         return Recipe.model_validate({**recipe.model_dump(),
-                                      "steps": [{"tool": "api_getDepartmentNotices", "args": {}}]})
+                                      "steps": [{"tool": "api_getDepartmentNotices", "args": {},
+                                                 "route": ["GET", "/api/notices/department"]}]})
 
     await store.seed_baseline("11", [])
     res = await run_job(JobRunRequest(reminderId=11, recipe=notice_recipe()), executor=ex,
@@ -181,7 +182,7 @@ async def test_broken_recipe_recompiled(store):
 
 @pytest.mark.asyncio
 async def test_llm_check_and_nonempty(store):
-    async def ex(name, args):
+    async def ex(name, args, route=None):
         return json.dumps({"results": []})
 
     async def judge_yes(q, ev):
@@ -296,14 +297,14 @@ def test_jobs_api_requires_token():
 # --------------------------------------------------------------------------- 첫 실행 기준선
 @pytest.mark.asyncio
 async def test_first_run_without_baseline_is_silent(store):
-    async def ex(name, args):
+    async def ex(name, args, route=None):
         return notices("old1", "old2")
 
     req = JobRunRequest(reminderId=20, recipe=notice_recipe())
     first = await run_job(req, executor=ex, store=store, enforce_gap=False)
     assert not first.notify and first.status == "empty"
 
-    async def ex2(name, args):
+    async def ex2(name, args, route=None):
         return notices("old1", "old2", "new1")
 
     second = await run_job(req, executor=ex2, store=store, enforce_gap=False)
@@ -319,7 +320,7 @@ async def test_registration_seeds_preview_items(store, monkeypatch):
     recipe = validate_recipe(notice_recipe())
     await agent_job_tool._seed_seen({"id": 21}, recipe, ["https://inu.ac.kr/a"])
 
-    async def ex(name, args):
+    async def ex(name, args, route=None):
         return notices("a", "b")
 
     res = await run_job(JobRunRequest(reminderId=21, recipe=notice_recipe()), executor=ex, store=store, enforce_gap=False)
@@ -345,7 +346,7 @@ def test_confirmation_carries_seen_keys():
 # --------------------------------------------------------------------------- 수동 실행 간격·시간 초과
 @pytest.mark.asyncio
 async def test_manual_run_has_short_gap(store):
-    async def ex(name, args):
+    async def ex(name, args, route=None):
         return notices("a")
 
     req = JobRunRequest(reminderId=30, recipe=notice_recipe(), manual=True)
@@ -373,3 +374,58 @@ def test_internal_timeout_counts_as_failure(monkeypatch, store):
     statuses = [client.post("/internal/agent/jobs/run", json=body, headers={"X-Internal-Secret": "s3cret"}).json()["status"]
                 for _ in range(3)]
     assert statuses == ["error", "error", "failed"]
+
+
+# --------------------------------------------------------------------------- 허용 목록이 실제 도구와 맞는지
+@pytest.mark.asyncio
+async def test_named_safe_tools_exist(monkeypatch):
+    from app.agent.jobs.recipe import JOB_SAFE_NAMED_TOOLS
+    from app.tools.registry import ToolRegistry
+
+    reg = ToolRegistry()
+
+    async def no_network():
+        return 0
+
+    monkeypatch.setattr(reg, "sync_inu_portal_tools", no_network)
+    await reg.initialize_all_tools()
+    handled_by_executor = {"search_notices", "search_knowledge"}
+    missing = [n for n in JOB_SAFE_NAMED_TOOLS - handled_by_executor
+               if reg.get_tool(n) is None or reg.get_tool(n).name != n]
+    assert missing == []
+
+
+class _FakeApiTool:
+    def __init__(self, name, method, path):
+        self.name, self.method, self.path = name, method, path
+        self.category = "API"
+
+    async def execute(self, args, ctx):
+        return notices("c1")
+
+
+@pytest.mark.asyncio
+async def test_route_allowlist_survives_rename(monkeypatch):
+    from app.agent.jobs.runner import default_executor
+    from app.tools.registry import tool_registry
+
+    monkeypatch.setitem(tool_registry._tools, "api_getAllPost_9", _FakeApiTool("api_getAllPost_9", "GET", "/api/councilNotices"))
+    monkeypatch.setitem(tool_registry._tools, "api_deletePost", _FakeApiTool("api_deletePost", "DELETE", "/api/councilNotices"))
+    # 저장된 레시피의 옛 이름(api_getAllPost_3)이 없어도 같은 경로의 도구로 실행한다
+    step = {"tool": "api_getAllPost_3", "args": {}, "route": ["GET", "/api/councilNotices"]}
+    recipe = validate_recipe({**notice_recipe(), "steps": [step]})
+    raw = await default_executor(recipe.steps[0].tool, {}, recipe.steps[0].route)
+    assert "c1" in raw
+    # 새로 만드는 레시피는 레지스트리 도구의 경로로 판정하고 경로를 함께 저장한다
+    turn = [
+        {"role": "assistant", "tool_calls": [{"id": "a", "function": {"name": "api_getAllPost_9", "arguments": "{}"}},
+                                             {"id": "b", "function": {"name": "api_deletePost", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "a", "name": "api_getAllPost_9", "content": notices("x")},
+        {"role": "tool", "tool_call_id": "b", "name": "api_deletePost", "content": "{}"},
+    ]
+    steps = successful_calls(turn)
+    assert [(s.tool, s.route) for s in steps] == [("api_getAllPost_9", ["GET", "/api/councilNotices"])]
+    with pytest.raises(RecipeError):
+        validate_recipe({**notice_recipe(), "steps": [{"tool": "api_deletePost", "args": {}}]})
+    with pytest.raises(RecipeError):
+        validate_recipe({**notice_recipe(), "steps": [{"tool": "x", "args": {}, "route": ["DELETE", "/api/councilNotices"]}]})

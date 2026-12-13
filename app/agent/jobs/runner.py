@@ -2,7 +2,7 @@
 예약 작업 실행 엔진: 레시피의 도구 호출을 정해진 대로 다시 하고, 조건을 판정해 알림 내용을 만든다.
 
 - 모델 없이 도구만 부른다. 모델은 llm_check 판정, 레시피가 깨졌을 때 다시 만들기에만 쓴다.
-- 레시피가 깨지면(도구 오류, 결과 모양 변경) JOB_SAFE_TOOLS만 주고 에이전트를 한 번 돌려 새 레시피를 만든다.
+- 레시피가 깨지면(도구 오류, 결과 모양 변경) 허용된 공개 도구만 주고 에이전트를 한 번 돌려 새 레시피를 만든다.
 - 연속 3번 실패하면 status=failed: 인팁 서버가 작업을 끄고 학생에게 알린다.
 - 혼자 도는 실행이므로 변경 작업·승인·되묻기는 없다.
 """
@@ -16,7 +16,11 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from pydantic import BaseModel, Field
 
 from app.agent.jobs.recipe import (
-    JOB_SAFE_TOOLS,
+    JOB_SAFE_NAMED_TOOLS,
+    JOB_SAFE_ROUTES,
+    is_job_safe,
+    resolve_tool,
+    tool_route,
     MAX_STEPS,
     Recipe,
     RecipeError,
@@ -34,7 +38,7 @@ MANUAL_RUN_GAP_SECONDS = 60    # "지금 실행해 보기"는 작업마다 60초
 RECOMPILE_MAX_TURNS = 4
 RECOMPILED_NOTE = "확인 방법을 바꿨어요."
 
-Executor = Callable[[str, Dict[str, Any]], Awaitable[str]]
+Executor = Callable[..., Awaitable[str]]  # (도구 이름, 인자, route=[메서드, 경로] 또는 None)
 Recompiler = Callable[[Recipe, Executor], Awaitable[Optional[Recipe]]]
 Judge = Callable[[str, str], Awaitable[bool]]
 
@@ -63,8 +67,8 @@ class StepFailed(Exception):
 
 
 # --------------------------------------------------------------------------- 도구 실행
-async def default_executor(name: str, args: Dict[str, Any]) -> str:
-    if name not in JOB_SAFE_TOOLS:
+async def default_executor(name: str, args: Dict[str, Any], route: Optional[List[str]] = None) -> str:
+    if not is_job_safe(name, route):
         raise StepFailed(f"허용되지 않은 도구: {name}")
     if name == "search_notices":
         from app.agent.notice_search import search_notices
@@ -77,9 +81,12 @@ async def default_executor(name: str, args: Dict[str, Any]) -> str:
     from app.tools.registry import tool_registry
     if not tool_registry.list_tools():
         await tool_registry.initialize_all_tools()
-    tool = tool_registry.get_tool(name)
-    if tool is None or tool.name != name:
+    tool = resolve_tool(name, route)
+    if tool is None:
         raise StepFailed(f"도구를 찾지 못했습니다: {name}")
+    r = tool_route(tool)
+    if name not in JOB_SAFE_NAMED_TOOLS and (r is None or r not in JOB_SAFE_ROUTES):
+        raise StepFailed(f"허용되지 않은 도구: {tool.name}")
     raw = await tool.execute(dict(args), {})  # 학생 토큰 없이(공개 정보만)
     return raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, default=str)
 
@@ -140,7 +147,7 @@ async def run_steps(recipe: Recipe, executor: Executor, today: Optional[date] = 
     for step in recipe.steps:
         args = fill_placeholders(step.args, today)
         try:
-            raw = await executor(step.tool, args)
+            raw = await executor(step.tool, args, step.route)
         except StepFailed:
             raise
         except Exception as e:
@@ -225,9 +232,10 @@ def _tool_schemas() -> List[Dict[str, Any]]:
     schemas = [search_notices_schema()]
     if knowledge_search_enabled():
         schemas.append(search_knowledge_schema())
-    for name in sorted(JOB_SAFE_TOOLS - {"search_notices", "search_knowledge"}):
-        t = tool_registry.get_tool(name)
-        if t is not None and t.name == name:
+    for t in tool_registry.list_tools():
+        if t.name in ("search_notices", "search_knowledge"):
+            continue
+        if t.name in JOB_SAFE_NAMED_TOOLS or tool_route(t) in JOB_SAFE_ROUTES:
             schemas.append(t.get_schema())
     return schemas
 
@@ -262,7 +270,7 @@ async def default_recompiler(recipe: Recipe, executor: Executor) -> Optional[Rec
                 ok = not _error_of(raw)
             except Exception as e:
                 raw, ok = json.dumps({"error": str(e)}, ensure_ascii=False), False
-            if ok and name in JOB_SAFE_TOOLS:
+            if ok and is_job_safe(name):
                 steps.append(generalize_step(name, args))
             messages.append({"role": "tool", "tool_call_id": tc.get("id"), "name": name, "content": raw[:4000]})
     if not steps:

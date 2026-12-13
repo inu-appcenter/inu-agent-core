@@ -2,7 +2,7 @@
 예약 작업 레시피: "매일 8시에 장학 공지 새 글 있으면 알려줘"를 서버가 혼자 다시 할 수 있게 정돈한 도구 호출 목록.
 
 - 대화 중 성공한 도구 호출(이번 턴)에서 만든다. 날짜 인자는 {{today}} 같은 자리표시로 바꾼다.
-- 공개 정보 조회 도구(JOB_SAFE_TOOLS)만 쓸 수 있다. 목록 밖 도구가 있으면 저장하지 않는다.
+- 공개 정보 조회 도구(JOB_SAFE_NAMED_TOOLS, JOB_SAFE_ROUTES)만 쓸 수 있다. 목록 밖 도구가 있으면 저장하지 않는다.
 - 인팁 서버 AgentReminder(targetTool="AGENT_RECIPE")의 toolParamsJson에 그대로 저장된다.
 """
 from __future__ import annotations
@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import date, timedelta
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Sequence
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -23,20 +23,67 @@ MAX_JOBS_PER_MEMBER = 5
 MAX_RUNS_PER_DAY = 24
 
 # 혼자 도는 실행에서 부를 수 있는 공개 조회 도구(학생 토큰·변경 작업 없음)
-JOB_SAFE_TOOLS = frozenset({
+# 에이전트 내장 도구: 이름으로 허용한다(tests/test_agent_jobs.py가 레지스트리·실행기에 있는지 확인한다)
+JOB_SAFE_NAMED_TOOLS = frozenset({
     "search_notices",            # 공지 검색
     "search_knowledge",          # 학칙·학사 자료 검색
     "lookup_campus_sites",       # 학교 사이트 목록
     "read_site_guide",           # 사이트 안내
     "campus_web_fetch",          # 학교 페이지 읽기(서버에서 가져옴)
     "library_reading_rooms_status",
-    "api_getCafeteriaMenu", "api_getMenu", "api_cafeterias_getMenu",   # 학식
-    "api_getBusArrivals",                                              # 버스
-    "api_getWeather",
-    "api_getScheduleByMonth",                                          # 학사일정
-    "api_getDepartmentNotices", "api_getDepartmentNoticeDetail",
-    "api_getCouncilNotices", "api_getCouncilNoticeDetail", "api_getNoticeDetail",
 })
+# 인팁 앱 API 도구(OpenApiTool): 이름은 명세에서 자동으로 지어져 바뀔 수 있으므로 메서드+경로로 허용한다
+JOB_SAFE_ROUTES = frozenset({
+    ("GET", "/api/cafeterias"),                    # 학식
+    ("GET", "/api/buses/arrivals"),                # 버스
+    ("GET", "/api/weathers"),
+    ("GET", "/api/schedules"),                     # 학사일정
+    ("GET", "/api/notices"),                       # 학교 공지 목록
+    ("GET", "/api/notices/{id}"),
+    ("GET", "/api/notices/school-department"),     # 학교 학과 공지
+    ("GET", "/api/notices/department"),
+    ("GET", "/api/notices/department/{id}"),
+    ("GET", "/api/councilNotices"),                # 총학생회 공지
+    ("GET", "/api/councilNotices/{councilNoticeId}"),
+})
+
+
+def tool_route(tool: Any) -> Optional[tuple]:
+    method, path = getattr(tool, "method", None), getattr(tool, "path", None)
+    if isinstance(method, str) and isinstance(path, str):
+        return method.upper(), path
+    return None
+
+
+def _registry_tool(name: str) -> Any:
+    from app.tools.registry import tool_registry
+    t = tool_registry.get_tool(name)
+    return t if t is not None and t.name == name else None
+
+
+def is_job_safe(name: str, route: Optional[Sequence[str]] = None) -> bool:
+    """이름 도구는 목록으로, 앱 API 도구는 (레시피에 저장된 경로 또는 레지스트리 도구의) 메서드+경로로 판정한다."""
+    if name in JOB_SAFE_NAMED_TOOLS:
+        return True
+    if route and tuple(route) in JOB_SAFE_ROUTES:
+        return True
+    r = tool_route(_registry_tool(name))
+    return r is not None and r in JOB_SAFE_ROUTES
+
+
+def resolve_tool(name: str, route: Optional[Sequence[str]] = None) -> Any:
+    """실행할 레지스트리 도구. 이름이 바뀌었으면 같은 메서드+경로의 도구를 찾는다."""
+    t = _registry_tool(name)
+    if t is not None and (tool_route(t) is None or tool_route(t) in JOB_SAFE_ROUTES or name in JOB_SAFE_NAMED_TOOLS):
+        if not route or tool_route(t) in (None, tuple(route)):
+            return t
+    if route and tuple(route) in JOB_SAFE_ROUTES:
+        from app.tools.registry import tool_registry
+        for cand in tool_registry.list_tools():
+            if tool_route(cand) == tuple(route):
+                return cand
+    return t
+
 
 # 레시피에 남기는 search_notices 인자(경로 기억의 notice:boards|keywords 일반화와 같은 기준)
 _NOTICE_KEEP = ("keywords", "boards", "read_top", "max_results")
@@ -46,6 +93,7 @@ _PLACEHOLDER_RE = re.compile(r"\{\{(today|yesterday|this_week|tomorrow)(?::(comp
 class RecipeStep(BaseModel):
     tool: str
     args: Dict[str, Any] = Field(default_factory=dict)
+    route: Optional[List[str]] = None  # 앱 API 도구의 [메서드, 경로]: 이름이 바뀌어도 같은 API를 찾는다
 
 
 class RecipeCondition(BaseModel):
@@ -81,7 +129,7 @@ class RecipeError(ValueError):
 
 
 def unsafe_tools(recipe: Recipe) -> List[str]:
-    return [s.tool for s in recipe.steps if s.tool not in JOB_SAFE_TOOLS]
+    return [s.tool for s in recipe.steps if not is_job_safe(s.tool, s.route)]
 
 
 def validate_recipe(raw: Any) -> Recipe:
@@ -149,7 +197,8 @@ def fill_placeholders(value: Any, today: Optional[date] = None) -> Any:
 def generalize_step(tool: str, args: Dict[str, Any], today: Optional[date] = None) -> RecipeStep:
     if tool == "search_notices":
         args = {k: args[k] for k in _NOTICE_KEEP if k in args}
-    return RecipeStep(tool=tool, args=generalize_value(dict(args), today))
+    r = tool_route(_registry_tool(tool))
+    return RecipeStep(tool=tool, args=generalize_value(dict(args), today), route=list(r) if r else None)
 
 
 # --------------------------------------------------------------------------- 대화에서 만들기
@@ -175,7 +224,7 @@ def successful_calls(messages: List[Dict[str, Any]]) -> List[RecipeStep]:
     seen = set()
     for cid in order:
         name, args = calls[cid]
-        if name not in JOB_SAFE_TOOLS:
+        if not is_job_safe(name):
             continue
         step = generalize_step(name, args)
         sig = json.dumps(step.model_dump(), sort_keys=True, ensure_ascii=False)
