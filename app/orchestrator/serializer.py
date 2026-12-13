@@ -10,6 +10,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 from app.core.logging import logger
+from app.tools.openapi import FULL_LIST_TOOLS
 
 
 class GenericMcpDataSerializer:
@@ -150,8 +151,11 @@ class GenericMcpDataSerializer:
         cleaned = cls.clean_data(payload)
 
         # 5. Slicing check for lists to protect LLM context window
+        # (학생 본인 시간표·성적처럼 전체가 필요한 도구는 자르지 않는다: app.tools.openapi.FULL_LIST_TOOLS)
         meta_info = {}
-        if isinstance(cleaned, list):
+        if tool_name in FULL_LIST_TOOLS:
+            pass
+        elif isinstance(cleaned, list):
             total_count = len(cleaned)
             if total_count > cls.MAX_LIST_ITEMS:
                 cleaned = cleaned[:cls.MAX_LIST_ITEMS]
