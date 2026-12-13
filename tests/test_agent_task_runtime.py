@@ -1279,3 +1279,31 @@ def test_confirmed_route_is_injected_only_with_flag(monkeypatch):
     system = llm.calls[0][0]["content"]
     assert "확인된 답의 출처" in system and "인천대학교 학칙 제56조" in system
     _run_jobs(jobs)
+
+
+def test_portal_preference_skips_app_api(monkeypatch):
+    use_source_tools(monkeypatch, APP_TIMETABLE)
+    llm = use_recording_llm(monkeypatch, [tool_step((PORTAL, {})), answer_step("수강 과목입니다.")])
+    ctx = dict(TOKEN_CTX, preferences={"sourcePreference": "portal"})
+    start("이번 학기 시간표 알려줘", ctx=ctx)
+    assert PORTAL in llm.tool_names[0] and "api_getTimeTables" not in llm.tool_names[0]
+
+
+def test_expired_app_token_is_told_to_the_student(monkeypatch):
+    use_source_tools(monkeypatch, {"error": "API request failed with status 401", "status_code": 401})
+    llm = use_recording_llm(monkeypatch, [
+        tool_step(("api_getTimeTables", {})),
+        tool_step((PORTAL, {})),
+        answer_step("인팁 로그인이 만료돼 학교 통합정보시스템 기록으로 확인했어요."),
+    ])
+    start("이번 학기 시간표 알려줘", ctx=TOKEN_CTX)
+    tool_msg = [m for m in llm.calls[1] if m.get("role") == "tool"][-1]["content"]
+    assert "인팁 로그인이 만료" in tool_msg
+
+
+def test_token_found_under_any_context_name():
+    from app.agent.runtime import RunContext, _has_user_token
+
+    for key in ("auth", "authorization", "accessToken", "access_token", "token", "jwt"):
+        rt = RunContext(client="WEB", client_context={key: "Bearer abc"}, exec_context={}, has_action_runner=False, is_app=False)
+        assert _has_user_token(rt), key

@@ -59,6 +59,7 @@ from app.agent.playbook import _FAIL_ANSWER_RE
 from app.agent.route_memory import format_route_hints, route_memory, submit_signal
 from app.agent.prompts import build_agent_system_prompt
 from app.agent import source_tiers
+from app.core.auth_token import extract_token
 from app.agent.state import (
     AWAITING_STATUS_BY_KIND,
     AgentTask,
@@ -113,8 +114,7 @@ def _exact_tool(name: str) -> Optional[BaseTool]:
 
 
 def _has_user_token(rt: "RunContext") -> bool:
-    ctx = rt.client_context or {}
-    return bool(ctx.get("auth") or ctx.get("accessToken") or ctx.get("authorization") or ctx.get("token"))
+    return bool(extract_token(rt.client_context))
 
 
 def _hidden_legacy_tools() -> set:
@@ -150,11 +150,7 @@ class CallOutcome:
 
 
 def _extract_token(ctx: Dict[str, Any]) -> str:
-    raw = (
-        ctx.get("auth") or ctx.get("authorization") or ctx.get("accessToken")
-        or ctx.get("access_token") or ctx.get("token") or ctx.get("jwt") or ""
-    )
-    return str(raw).replace("Bearer ", "").strip() if raw else ""
+    return extract_token(ctx)
 
 
 def build_run_context(client: str, client_context: Optional[Dict[str, Any]], query: str) -> RunContext:
@@ -1877,9 +1873,12 @@ class AgentRuntime:
         src = self._source_stage(task)
         src_tier = source_tiers.tier_by_kind(src.get("kind") or "")
         if src_tier is not None and src.get("stage") == "fast" and (
-            not _has_user_token(rt) or not any(_exact_tool(n) for n in src_tier.fast)
+            not _has_user_token(rt)
+            or not any(_exact_tool(n) for n in src_tier.fast)
+            or source_tiers.prefers_canonical(rt.client_context)
         ):
-            # 토큰이 없으면 앱 API는 401로 끝나고, 앱 도구가 등록되지 않았으면 쓸 수 없다 → 바로 정본
+            # 토큰이 없으면 앱 API는 401로 끝나고, 앱 도구가 등록되지 않았으면 쓸 수 없다 → 바로 정본.
+            # 학생이 설정에서 '항상 학교 포털 기록으로 확인'을 켰어도 바로 정본
             src["stage"] = "canonical"
         held_back = set(src_tier.canonical) if src_tier and src.get("stage") == "fast" else set()
 
@@ -2013,7 +2012,7 @@ class AgentRuntime:
             for name in tier.canonical:
                 if name not in task.pinned_tools:
                     task.pinned_tools.append(name)
-            return "\n" + source_tiers.fast_failed_note(tier)
+            return "\n" + source_tiers.fast_failed_note(tier, expired=source_tiers.auth_expired(text))
         src["offered"] = True
         return "\n" + source_tiers.fast_ok_note(tier)
 

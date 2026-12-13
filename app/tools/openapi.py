@@ -6,6 +6,7 @@ from typing import Dict, Any, List, Optional
 import re
 import httpx
 
+from app.core.auth_token import extract_token
 from app.core.config import settings
 from app.core.logging import logger
 from app.tools.base import BaseTool
@@ -115,15 +116,7 @@ class OpenApiTool(BaseTool):
             "Accept": "application/json",
             "User-Agent": "inu-agent-core/0.1.0",
         }
-        raw_token = (
-            context.get("auth")
-            or context.get("authorization")
-            or context.get("accessToken")
-            or context.get("access_token")
-            or context.get("token")
-            or ""
-        )
-        clean_token = str(raw_token).replace("Bearer ", "").strip() if raw_token else ""
+        clean_token = extract_token(context)
         if clean_token:
             headers["Auth"] = clean_token
             headers["Authorization"] = f"Bearer {clean_token}"

@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Literal, Optional
 import time
 from uuid import uuid4
 
+from app.core.auth_token import TOKEN_KEYS
 from pydantic import BaseModel, Field
 
 from app.llm.schemas import PlanItemPayload
@@ -28,7 +29,7 @@ AWAITING_STATUS_BY_KIND: Dict[str, TaskStatus] = {
 }
 
 # client_context에서 서버 저장소에 절대 남기지 않을 키 (요청마다 헤더로 다시 받음)
-SECRET_CONTEXT_KEYS = {"auth", "authorization", "accessToken", "access_token", "token", "jwt"}
+SECRET_CONTEXT_KEYS = set(TOKEN_KEYS)
 
 
 def new_task_id() -> str:
