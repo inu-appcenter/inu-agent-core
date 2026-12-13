@@ -41,6 +41,8 @@ async def _seed_seen(saved: Any, recipe: Any, keys: Any) -> None:
 
 class ScheduleAgentJobTool(BaseTool):
     requires_confirmation = True
+    # 런타임이 승인 카드를 만들 때 채우는 인자(스키마에는 없다: 모델이 레시피를 직접 쓰지 못하게)
+    server_injected_args = ("recipe", "seen_keys")
 
     def __init__(self):
         self.name = SCHEDULE_AGENT_JOB

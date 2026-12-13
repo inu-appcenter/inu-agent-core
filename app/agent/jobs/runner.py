@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import date
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -129,6 +130,32 @@ def _item_key(item: Dict[str, Any], key: str) -> str:
         if v:
             return str(v)
     return json.dumps(item, sort_keys=True, ensure_ascii=False)[:300]
+
+
+_TRUNC_TAIL = "\n…(이하 생략)"
+_TITLE_URL_RE = re.compile(r'"title"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"url"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def _unescape(v: str) -> str:
+    try:
+        return json.loads(f'"{v}"')
+    except Exception:
+        return v
+
+
+def parse_tool_items(content: str) -> Optional[List[Dict[str, Any]]]:
+    """대화에 남은 도구 결과에서 항목 목록을 찾는다. 길이 제한으로 잘린 JSON이면 title·url 쌍을 직접 읽는다."""
+    text = str(content or "")
+    if text.endswith(_TRUNC_TAIL):
+        text = text[: -len(_TRUNC_TAIL)]
+    try:
+        return extract_items(json.loads(text))
+    except Exception:
+        pass
+    pairs = _TITLE_URL_RE.findall(text)
+    if not pairs:
+        return None
+    return [{"title": _unescape(t), "url": _unescape(u)} for t, u in pairs]
 
 
 def item_keys(items: List[Dict[str, Any]], key: str) -> List[str]:

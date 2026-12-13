@@ -429,3 +429,63 @@ async def test_route_allowlist_survives_rename(monkeypatch):
         validate_recipe({**notice_recipe(), "steps": [{"tool": "api_deletePost", "args": {}}]})
     with pytest.raises(RecipeError):
         validate_recipe({**notice_recipe(), "steps": [{"tool": "x", "args": {}, "route": ["DELETE", "/api/councilNotices"]}]})
+
+
+# --------------------------------------------------------------------------- 승인 → 엔진 → 도구 실제 경로
+@pytest.mark.asyncio
+async def test_approved_job_reaches_tool_with_recipe(monkeypatch):
+    from app.agent.runtime import AgentRuntime, CallOutcome, _truncate, build_run_context
+    from app.agent.state import AgentTask
+    from app.tools import agent_job_tool
+    from app.tools.registry import tool_registry
+
+    received = {}
+
+    async def fake_execute(self, arguments, context):
+        received.update(arguments)
+        return {"ok": True}
+
+    monkeypatch.setattr(agent_job_tool.ScheduleAgentJobTool, "execute", fake_execute)
+    tool = agent_job_tool.ScheduleAgentJobTool()
+    monkeypatch.setitem(tool_registry._tools, tool.name, tool)
+
+    # 실제 런타임처럼 도구 결과는 잘려서 대화에 남는다
+    many = json.dumps({"results": [{"title": f"장학 {i}", "url": f"https://inu.ac.kr/{i}", "body": "가" * 800}
+                                   for i in range(15)]}, ensure_ascii=False)
+    task = AgentTask(task_id="t_e2e", client="WEB")
+    task.messages = [
+        {"role": "user", "content": "매일 8시에 장학 공지 새 글 있으면 알려줘"},
+        {"role": "assistant", "tool_calls": [{"id": "a", "function": {
+            "name": "search_notices", "arguments": json.dumps({"keywords": ["장학"]})}}]},
+        {"role": "tool", "tool_call_id": "a", "name": "search_notices", "content": _truncate(many, 9000)},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
+            "name": "schedule_agent_job", "arguments": json.dumps({"goal": "장학 새 글", "targetTime": "08:00"})}}]},
+    ]
+    runtime = AgentRuntime()
+    out = CallOutcome()
+    runtime._request_job_confirmation(task, out, "c1", tool,
+                                      {"goal": "장학 새 글", "targetTime": "08:00", "recipe": {"evil": 1}})
+    payload = out.pending.payload
+    assert any(d["label"] == "지금 결과" for d in payload["confirmation"]["details"])
+    assert payload["bound_args"]["seen_keys"][:2] == ["https://inu.ac.kr/0", "https://inu.ac.kr/1"]
+    task.pending = out.pending
+
+    rt = build_run_context("WEB", {"accessToken": "tok"}, "승인")
+    async for _ in runtime._apply_confirmation(task, rt, True):
+        pass
+
+    assert received.get("recipe", {}).get("steps", [{}])[0].get("tool") == "search_notices"
+    assert received["recipe"]["goal"] == "장학 새 글"
+    assert received.get("seen_keys", [])[:1] == ["https://inu.ac.kr/0"]
+
+
+def test_parse_tool_items_truncated():
+    from app.agent.jobs.runner import parse_tool_items
+    from app.agent.runtime import _truncate
+
+    raw = json.dumps({"results": [{"title": f"글 \"{i}\"", "url": f"https://x/{i}", "body": "나" * 900} for i in range(12)]},
+                     ensure_ascii=False)
+    items = parse_tool_items(_truncate(raw, 6000))
+    assert items and items[0] == {"title": '글 "0"', "url": "https://x/0"}
+    assert parse_tool_items(notices("a")) == [{"title": "글 a", "url": "https://inu.ac.kr/a"}]
+    assert parse_tool_items("그냥 글") is None
