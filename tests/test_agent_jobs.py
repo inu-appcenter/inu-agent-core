@@ -260,3 +260,32 @@ def test_job_confirmation_needs_lookup_first():
     out = CallOutcome()
     AgentRuntime()._request_job_confirmation(task, out, "c1", ScheduleAgentJobTool(), {"goal": "x", "targetTime": "08:00"})
     assert out.pending is None and "error" in json.loads(out.content)
+
+
+# --------------------------------------------------------------------------- 작업 탭 API
+def test_jobs_api_lists_only_agent_recipes(monkeypatch):
+    from app.api.v1 import jobs as jobs_api
+    from app.main import app
+
+    calls = []
+
+    async def fake_call(method, path, token, **kw):
+        calls.append((method, path, token))
+        return [
+            {"id": 1, "title": "학식", "targetTool": "CAFETERIA", "toolParamsJson": "{}", "enabled": True},
+            {"id": 2, "title": "장학", "targetTool": "AGENT_RECIPE", "enabled": True, "lastStatus": "SENT",
+             "toolParamsJson": json.dumps(notice_recipe(), ensure_ascii=False), "targetTime": "08:00"},
+        ]
+
+    monkeypatch.setattr(jobs_api, "_call", fake_call)
+    res = TestClient(app).get("/api/v1/agent/jobs", headers={"Authorization": "Bearer tok"})
+    assert res.status_code == 200
+    jobs = res.json()["jobs"]
+    assert [j["id"] for j in jobs] == [2]
+    assert jobs[0]["goal"] == "장학 공지 중 새 글이 있으면 알려줘" and jobs[0]["lastStatus"] == "SENT"
+    assert calls[0][2] == "tok"
+
+
+def test_jobs_api_requires_token():
+    from app.main import app
+    assert TestClient(app).get("/api/v1/agent/jobs").status_code == 401
