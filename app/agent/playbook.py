@@ -31,6 +31,12 @@ MERGE_SIMILARITY = 0.88
 MENU_MERGE_SIMILARITY = 0.72
 
 _STUDENT_ID_RE = re.compile(r"\b(?:19|20)\d{7}\b")
+# 공지·게시글 하나를 가리키는 주소. 학기가 바뀌면 낡아서(예: 2022년 학점교류 공지가 계속 쓰임) 경로로 저장하지 않는다.
+_VOLATILE_PATH_RE = re.compile(r"artclView|/bulletins/|boardView|/view\.do\b|/bbs/[^/]+/\d+/\d+", re.I)
+
+
+def is_volatile_path(url_path: str) -> bool:
+    return bool(_VOLATILE_PATH_RE.search(str(url_path or "")))
 _FAIL_ANSWER_RE = re.compile(
     r"찾지\s*못했|확인하지\s*못했|로그인이\s*필요|대신\s*처리할\s*수\s*없|오류가\s*발생",
 )
@@ -138,6 +144,8 @@ def extract_playbook_from_task(task: Any) -> Optional[NavigationPlaybook]:
         if op not in ("open", "click", "type", "select", "back"):
             continue
         url = str(item.get("url") or "")
+        if is_volatile_path(url):
+            continue
         if url and not first_url:
             first_url = url
         if url:
@@ -254,6 +262,10 @@ class PlaybookStore:
             logger.warning(f"[PlaybookStore] Failed to write local file: {e}")
 
     async def list_all(self) -> List[NavigationPlaybook]:
+        """저장된 경로. 게시글 하나를 가리키는 예전 기록은 빼고 돌려준다(쓰지도 갱신하지도 않는다)."""
+        return [pb for pb in await self._list_raw() if not any(is_volatile_path(s.url_path) for s in pb.steps)]
+
+    async def _list_raw(self) -> List[NavigationPlaybook]:
         r = await self._get_redis()
         if r is not None:
             try:
@@ -286,6 +298,14 @@ class PlaybookStore:
             )
             items.pop(victim.playbook_id, None)
         self._save_local(items)
+
+    async def purge_volatile(self) -> int:
+        """게시글 하나를 가리키는 예전 기록을 저장소에서 지운다. 지운 개수."""
+        n = 0
+        for pb in await self._list_raw():
+            if any(is_volatile_path(s.url_path) for s in pb.steps) and await self.delete(pb.playbook_id):
+                n += 1
+        return n
 
     async def delete(self, playbook_id: str) -> bool:
         r = await self._get_redis()

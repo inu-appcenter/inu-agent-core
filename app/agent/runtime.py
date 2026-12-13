@@ -16,6 +16,8 @@ Agent Task Runtime: 서버가 소유하는 멀티턴 에이전트 루프
 """
 from typing import Any, AsyncGenerator, Dict, List, Optional
 from dataclasses import dataclass, field
+import asyncio
+import difflib
 import json
 import re
 import time
@@ -51,7 +53,10 @@ from app.agent.knowledge_search import (
     search_knowledge_schema,
 )
 from app.agent.notice_search import SEARCH_NOTICES, search_notices, search_notices_schema
-from app.agent.playbook import extract_playbook_from_task, format_playbook_hints, playbook_store
+from app.agent.episodes import Signal, build_episode, episode_store, implicit_signal_kind
+from app.agent.playbook import _mask_intent, extract_playbook_from_task, format_playbook_hints, playbook_store
+from app.agent.playbook import _FAIL_ANSWER_RE
+from app.agent.route_memory import format_route_hints, route_memory, submit_signal
 from app.agent.prompts import build_agent_system_prompt
 from app.agent.state import (
     AWAITING_STATUS_BY_KIND,
@@ -465,6 +470,12 @@ _ABSENCE_NOTE = ("방금 쓴 답은 '없다'고 단정하지만 이번 질문에
                  "search_knowledge로 찾아 확인한 뒤 답하세요. 확인해도 없으면 그때 없다고 하세요.")
 
 
+def task_source(task: AgentTask) -> str:
+    """요청 출처: prod(실사용) / eval(평가 실행) / test. 평가·테스트 기록은 기억을 바꾸지 않는다."""
+    src = str((task.client_context or {}).get("source") or "prod").lower()
+    return src if src in ("eval", "test") else "prod"
+
+
 def _turn_auth_blocked(task: AgentTask) -> bool:
     """이번 턴에 연동·단말기가 없어 막힌 결과가 있으면, '기록이 없다'는 답은 확인할 페이지가 없는 정상 답이다."""
     ev = _turn_evidence(task)
@@ -763,10 +774,13 @@ class AgentRuntime:
                 # 대기 중이던 인터럽트를 버튼 대신 채팅 메시지로 해소
                 self._resolve_pending_with_message(task, request.message)
             else:
+                if not is_new:
+                    await self._implicit_signal(task, request.message)
                 task.messages.append({"role": "user", "content": request.message})
                 task.turn_count += 1
                 task.browser_trace.clear()
                 task.injected_playbooks.clear()
+                task.turn_meta = {"started": time.time()}
 
             async for ev in self._run_loop(task, rt):
                 yield ev
@@ -858,7 +872,16 @@ class AgentRuntime:
         repeat_counts: Dict[str, int] = {}
         consecutive_browser_steps = 0
         playbook_hint_text = ""
-        if not task.injected_playbooks:
+        if settings.ROUTE_MEMORY_V2:
+            if not task.turn_meta.get("injected_routes"):
+                try:
+                    routes = await route_memory.search(self._retrieval_query(task))
+                    if routes:
+                        playbook_hint_text = format_route_hints(routes)
+                        task.turn_meta["injected_routes"] = [r.route_id for r in routes]
+                except Exception as e:
+                    logger.warning(f"[AGENT_TASK] route memory search failed: {e}")
+        elif not task.injected_playbooks:
             try:
                 hits = await playbook_store.search(self._retrieval_query(task))
                 if hits:
@@ -1010,6 +1033,7 @@ class AgentRuntime:
                 # 고친 답은 다 쓰일 때까지 기다리지 않고 줄 단위로 바로 보낸다(학생이 첫 글자를 보는 시간을 줄인다).
                 # 다만 초안의 MIN_KEEP_RATIO만큼 쓰이기 전에는 붙잡아 둔다: 검토가 중간에 끊기거나 지나치게 짧으면 초안을 대신 보낸다.
                 draft, shown_lines = content, []
+                task.turn_meta["draft_len"] = len(draft)
                 async for line in self._stream_review(task, draft, shown_lines):
                     yield AgentStreamEvent(event_type="TOKEN", content=line)
                 if shown_lines:
@@ -1084,7 +1108,8 @@ class AgentRuntime:
                         f"[AGENT_TASK] loop guard triggered task={task.task_id} sig={call_sig[:120]} "
                         f"repeats={repeat_counts[call_sig]} browser_steps={consecutive_browser_steps}"
                     )
-                    if task.injected_playbooks:
+                    task.turn_meta["loop_guard"] = True
+                    if task.injected_playbooks and task_source(task) == "prod" and not settings.ROUTE_MEMORY_V2:
                         try:
                             await playbook_store.record_failure(task.injected_playbooks)
                         except Exception as e:
@@ -1737,17 +1762,78 @@ class AgentRuntime:
     async def _complete(self, task: AgentTask) -> AsyncGenerator[AgentStreamEvent, None]:
         task.status = "completed"
         task.pending = None
-        try:
-            pb = extract_playbook_from_task(task)
-            if pb is not None:
-                await playbook_store.record_success(pb)
-        except Exception as e:
-            logger.warning(f"[AGENT_TASK] playbook save failed: {e}")
+        if not settings.ROUTE_MEMORY_V2:
+            try:
+                pb = extract_playbook_from_task(task) if task_source(task) == "prod" else None
+                if pb is not None:
+                    await playbook_store.record_success(pb)
+            except Exception as e:
+                logger.warning(f"[AGENT_TASK] playbook save failed: {e}")
+        # 에피소드 기록·경로 관찰은 답을 늦추지 않게 뒤에서 한다(임베딩 호출이 있다)
+        self._spawn(self._record_turn(task.model_copy(deep=True)))
         if len(task.messages) > MAX_STORED_MESSAGES:
             task.messages = self._trim_to_user_boundary(task.messages[-MAX_STORED_MESSAGES:])
         await agent_task_store.save(task)
         yield self._task_event(task)
         yield AgentStreamEvent(event_type="DONE")
+
+    # ------------------------------------------------------------------ #
+    # 경험 기록과 신호 (episodes.py, route_memory.py)
+    # ------------------------------------------------------------------ #
+    _background: set = set()
+
+    def _spawn(self, coro) -> None:
+        t = asyncio.create_task(coro)
+        self._background.add(t)
+        t.add_done_callback(self._background.discard)
+
+    async def _record_turn(self, task: AgentTask) -> None:
+        """끝난 턴을 에피소드로 남기고, 운영 요청이면 경로 기억에 '관찰'로 더한다(후보일 뿐 힌트가 되지는 않는다)."""
+        try:
+            src = task_source(task)
+            meta = task.turn_meta or {}
+            started = float(meta.get("started") or 0)
+            ep = build_episode(
+                task, src,
+                latency_ms=int((time.time() - started) * 1000) if started else 0,
+                draft_len=int(meta.get("draft_len") or 0),
+                loop_guard=bool(meta.get("loop_guard")),
+                injected_routes=list(meta.get("injected_routes") or []),
+            )
+            usable = (
+                src == "prod" and ep.refs and not ep.auth_blocked and not ep.loop_guard
+                and task.declined_turn != ep.turn
+                and not _FAIL_ANSWER_RE.search(next(
+                    (str(m.get("content") or "") for m in reversed(task.messages) if m.get("role") == "assistant"), ""))
+            )
+            if usable:
+                pb = extract_playbook_from_task(task)
+                rec = await route_memory.observe(task.latest_user_message(), ep.refs, ep.tools, task.task_id,
+                                                 pb.steps if pb else None)
+                if rec is not None:
+                    ep.route_id = rec.route_id
+            await episode_store.add_episode(ep)
+            if ep.loop_guard:
+                for rid in ep.injected_routes or [None]:
+                    await submit_signal("loop_guard", task.task_id, ep.turn, src, route_id=rid or ep.route_id or "")
+        except Exception as e:
+            logger.warning(f"[AGENT_TASK] episode record failed: {e}")
+
+    async def _implicit_signal(self, task: AgentTask, new_message: str) -> None:
+        """새 사용자 발화가 앞 답을 바로잡거나 같은 질문을 다시 묻는 것이면 앞 턴에 부정 신호를 남긴다."""
+        try:
+            prev = task.latest_user_message()
+            kind = implicit_signal_kind(new_message)
+            if kind is None and prev and len(new_message.strip()) >= 8:
+                ratio = difflib.SequenceMatcher(None, _mask_intent(prev), _mask_intent(new_message)).ratio()
+                if ratio >= 0.85:
+                    kind = "rephrase"
+            if kind is None:
+                return
+            turn = sum(1 for m in task.messages if m.get("role") == "user")
+            self._spawn(submit_signal(kind, task.task_id, turn, task_source(task), note=_mask_intent(new_message)))
+        except Exception as e:
+            logger.warning(f"[AGENT_TASK] implicit signal failed: {e}")
 
     # ------------------------------------------------------------------ #
     # 보조
