@@ -340,3 +340,36 @@ def test_confirmation_carries_seen_keys():
     out = CallOutcome()
     AgentRuntime()._request_job_confirmation(task, out, "c1", ScheduleAgentJobTool(), {"goal": "x", "targetTime": "08:00"})
     assert out.pending.payload["bound_args"]["seen_keys"] == ["https://inu.ac.kr/1", "https://inu.ac.kr/2"]
+
+
+# --------------------------------------------------------------------------- 수동 실행 간격·시간 초과
+@pytest.mark.asyncio
+async def test_manual_run_has_short_gap(store):
+    async def ex(name, args):
+        return notices("a")
+
+    req = JobRunRequest(reminderId=30, recipe=notice_recipe(), manual=True)
+    assert (await run_job(req, executor=ex, store=store)).status != "skipped"
+    assert (await run_job(req, executor=ex, store=store)).status == "skipped"
+    # 수동 실행은 정기 실행의 1시간 간격과 따로 센다
+    sched = JobRunRequest(reminderId=30, recipe=notice_recipe())
+    assert (await run_job(sched, executor=ex, store=store)).status != "skipped"
+
+
+def test_internal_timeout_counts_as_failure(monkeypatch, store):
+    import asyncio
+    from app.api.internal import jobs as jobs_api
+    from app.main import app
+
+    async def slow(req):
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(jobs_api, "run_job", slow)
+    monkeypatch.setattr(jobs_api, "RUN_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(jobs_api, "job_state_store", store)
+    monkeypatch.setattr(settings, "INU_INTERNAL_S2S_SECRET", "s3cret")
+    client = TestClient(app)
+    body = {"reminderId": 31, "recipe": notice_recipe()}
+    statuses = [client.post("/internal/agent/jobs/run", json=body, headers={"X-Internal-Secret": "s3cret"}).json()["status"]
+                for _ in range(3)]
+    assert statuses == ["error", "error", "failed"]

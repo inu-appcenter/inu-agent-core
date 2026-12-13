@@ -30,6 +30,7 @@ from app.core.logging import logger
 
 MAX_FAILURES = 3
 MIN_RUN_GAP_SECONDS = 50 * 60  # 1시간 간격(인팁 스케줄러 오차를 감안해 조금 짧게)
+MANUAL_RUN_GAP_SECONDS = 60    # "지금 실행해 보기"는 작업마다 60초에 1번
 RECOMPILE_MAX_TURNS = 4
 RECOMPILED_NOTE = "확인 방법을 바꿨어요."
 
@@ -294,7 +295,10 @@ async def run_job(
         await _log(store, rid, result, started)
         return result
 
-    if enforce_gap and not req.manual and not await store.claim_run(rid, MIN_RUN_GAP_SECONDS):
+    if enforce_gap and (
+        not await store.claim_run(f"{rid}:manual", MANUAL_RUN_GAP_SECONDS) if req.manual
+        else not await store.claim_run(rid, MIN_RUN_GAP_SECONDS)
+    ):
         result = JobRunResult(status="skipped", detail="1시간 안에 이미 실행함")
         await _log(store, rid, result, started)
         return result

@@ -9,7 +9,8 @@ import hmac
 
 from fastapi import APIRouter, Header, HTTPException
 
-from app.agent.jobs.runner import JobRunRequest, JobRunResult, run_job
+from app.agent.jobs.runner import MAX_FAILURES, JobRunRequest, JobRunResult, run_job
+from app.agent.jobs.store import job_state_store
 from app.core.config import settings
 from app.core.logging import logger
 
@@ -30,5 +31,8 @@ async def run(req: JobRunRequest, x_internal_secret: str = Header(default="", al
     try:
         return await asyncio.wait_for(run_job(req), timeout=RUN_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
-        logger.warning(f"[JOB] reminder={req.reminderId} timed out")
-        return JobRunResult(status="error", detail=f"{RUN_TIMEOUT_SECONDS}초 안에 끝나지 않음")
+        # 시간 초과도 실패로 센다(다시 만들기가 매번 오래 걸리는 작업이 끝없이 돌지 않도록)
+        fails = await job_state_store.record_failure(str(req.reminderId))
+        logger.warning(f"[JOB] reminder={req.reminderId} timed out (연속 실패 {fails}회)")
+        return JobRunResult(status="failed" if fails >= MAX_FAILURES else "error",
+                            detail=f"{RUN_TIMEOUT_SECONDS}초 안에 끝나지 않음 (연속 실패 {fails}회)")
