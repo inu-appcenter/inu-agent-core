@@ -219,6 +219,8 @@ class ToolRegistry:
         self.register(DailyBriefTool())
         self.register(NoticeKeywordTool())
         self.register(MySettingsTool())
+        from app.tools.agent_job_tool import ScheduleAgentJobTool
+        self.register(ScheduleAgentJobTool())
         # 4-1. Register INU Site Directory & Agentic Browse Tools
         self.register(CampusSiteDirectoryTool())
         self.register(CampusWebFetchTool())

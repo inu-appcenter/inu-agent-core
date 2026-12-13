@@ -87,6 +87,8 @@ from app.orchestrator.retriever import tool_retriever
 from app.tools.base import BaseTool
 from app.tools.openapi import FULL_LIST_TOOLS
 from app.tools.registry import tool_registry
+from app.tools.agent_job_tool import SCHEDULE_AGENT_JOB, SCHEDULE_INTENT_RE
+from app.agent.jobs.recipe import RecipeError, build_recipe, describe_condition, describe_steps, successful_calls
 
 MAX_STEPS_PER_RUN = 16        # 한 번의 스트림(사용자 요청/재개)에서 도는 최대 LLM 스텝 (브라우저 탐색 포함)
 MAX_STEPS_TOTAL = 60          # Task 전체 누적 상한
@@ -719,6 +721,40 @@ def _browser_status(status_id: str, name: str, args: Dict[str, Any], current_url
     )
 
 
+def _job_seen_keys(turn: List[Dict[str, Any]], key: str) -> List[str]:
+    from app.agent.jobs.runner import extract_items, item_keys
+    for m in reversed(turn):
+        if m.get("role") != "tool" or m.get("name") in CONTROL_TOOL_NAMES:
+            continue
+        try:
+            items = extract_items(json.loads(str(m.get("content") or "")))
+        except Exception:
+            items = None
+        if items is not None:
+            return item_keys(items, key)[:200]
+    return []
+
+
+def _job_preview(turn: List[Dict[str, Any]]) -> str:
+    """승인 카드용: 이번 턴 마지막 조회 결과의 항목 제목 몇 개."""
+    from app.agent.jobs.runner import extract_items
+    for m in reversed(turn):
+        if m.get("role") != "tool" or m.get("name") in CONTROL_TOOL_NAMES:
+            continue
+        try:
+            items = extract_items(json.loads(str(m.get("content") or "")))
+        except Exception:
+            items = None
+        if items is None:
+            continue
+        titles = [str(it.get("title") or "").strip() for it in items if it.get("title")][:3]
+        if not titles:
+            return "지금은 해당 항목이 없어요"
+        more = f" 외 {len(items) - len(titles)}건" if len(items) > len(titles) else ""
+        return " / ".join(t[:40] for t in titles) + more
+    return ""
+
+
 def _truncate(text: str, limit: int = MAX_TOOL_RESULT_CHARS) -> str:
     return text if len(text) <= limit else text[:limit] + "\n…(이하 생략)"
 
@@ -1297,6 +1333,10 @@ class AgentRuntime:
             outcome.content = json.dumps({"error": f"'{name}' 도구가 없습니다. 제공된 도구 목록에서 고르세요."}, ensure_ascii=False)
             return
 
+        if tool.name == SCHEDULE_AGENT_JOB and call_signature(tool.name, args) not in task.approved_signatures:
+            self._request_job_confirmation(task, outcome, tc["id"], tool, args)
+            return
+
         # 단말기가 없으면 실행될 수 없는 작업 → 승인 카드를 띄우지 않고 모델에게 안내하게 한다
         if is_mutation_tool(tool, args) and _needs_missing_device(rt, tool):
             outcome.content = _no_device_result()
@@ -1318,6 +1358,48 @@ class AgentRuntime:
 
         async for ev in self._execute_domain_tool(task, rt, tool, args, tc["id"], outcome):
             yield ev
+
+    def _request_job_confirmation(
+        self, task: AgentTask, outcome: CallOutcome, tool_call_id: str, tool: BaseTool, args: Dict[str, Any],
+    ) -> None:
+        """예약 작업: 이번 턴에 성공한 공개 조회로 레시피를 만들고 승인 카드(일정·확인할 것·조건·미리보기)를 띄운다."""
+        from app.agent.episodes import turn_messages
+
+        turn = turn_messages(task)
+        steps = successful_calls(turn)
+        if not steps:
+            outcome.content = json.dumps({
+                "error": "예약할 확인 방법이 없습니다.",
+                "note": "먼저 search_notices 같은 공개 조회 도구로 지금 한 번 확인해 결과를 보여 준 뒤 다시 부르세요. "
+                        "포털·개인 기록 확인은 아직 예약할 수 없다고 안내하세요.",
+            }, ensure_ascii=False)
+            return
+        try:
+            recipe = build_recipe(str(args.get("goal") or task.latest_user_message() or ""), steps,
+                                  str(args.get("condition") or "new_items"), str(args.get("conditionQuestion") or ""))
+        except RecipeError as e:
+            outcome.content = json.dumps({"error": f"예약 작업을 만들 수 없습니다: {e}"}, ensure_ascii=False)
+            return
+        bound = {k: v for k, v in args.items() if k != "recipe"}
+        bound["recipe"] = recipe.model_dump()
+        # 승인 카드에 보인 항목은 등록 직후 '이미 본 것'으로 기록한다(첫 실행에 옛 글을 알리지 않도록)
+        bound["seen_keys"] = _job_seen_keys(turn, recipe.condition.key)
+        repeat = "평일" if str(args.get("repeatType") or "").upper() == "WEEKDAYS" else "매일"
+        preview = _job_preview(turn)
+        details = [
+            {"label": "일정", "value": f"{repeat} {args.get('targetTime') or ''}".strip()},
+            {"label": "확인할 것", "value": describe_steps(recipe)},
+            {"label": "알림 조건", "value": describe_condition(recipe.condition)},
+        ]
+        if preview:
+            details.append({"label": "지금 결과", "value": preview})
+        self._request_confirmation(
+            task, outcome, tool_call_id, tool.name, tool.name, bound,
+            title="예약 작업 만들기",
+            summary=f"{recipe.goal} — 정해진 시각마다 서버가 확인하고 조건이 맞을 때만 알려 드려요.",
+            details=details,
+            direct=True,
+        )
 
     def _request_confirmation(
         self,
@@ -1981,6 +2063,8 @@ class AgentRuntime:
             logger.warning(f"[AGENT_TASK] tool retrieval failed: {e}")
         for name in ALWAYS_AVAILABLE_TOOLS:
             add(tool_registry.get_tool(name))
+        if SCHEDULE_INTENT_RE.search(task.latest_user_message() or ""):
+            add(_exact_tool(SCHEDULE_AGENT_JOB))
         selected = [t for t in selected if t.name not in hidden]
         return selected[:MAX_DOMAIN_TOOLS]
 

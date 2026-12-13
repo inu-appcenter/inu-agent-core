@@ -1,0 +1,122 @@
+"""
+예약 작업 만들기 도구(schedule_agent_job).
+
+학생이 "매일 8시에 장학 공지 새 글 있으면 알려줘"처럼 말하면 에이전트가 먼저 지금 한 번 확인하고, 이 도구를 부른다.
+런타임이 이번 턴에 성공한 도구 호출로 레시피를 만들어 인자(recipe)에 넣고 승인 카드를 띄운다.
+승인되면 인팁 서버에 AgentReminder(targetTool="AGENT_RECIPE", toolParamsJson=레시피)로 저장한다.
+"""
+import json
+import re
+from typing import Any, Dict
+
+import httpx
+
+from app.agent.jobs.recipe import MAX_JOBS_PER_MEMBER, TARGET_TOOL, RecipeError, validate_recipe
+from app.core.config import settings
+from app.core.logging import logger
+from app.tools.base import BaseTool
+from app.tools.notification_tools import _extract_clean_token
+
+SCHEDULE_AGENT_JOB = "schedule_agent_job"
+JOB_ROUTE = "/mypage/notification/daily-brief?tab=agent"
+_TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+# 예약 의도: 이런 말이 있으면 이 도구를 함께 내놓는다
+SCHEDULE_INTENT_RE = re.compile(
+    r"(매일|매주|평일|주말마다|아침마다|저녁마다|날마다|\d+\s*시(에|마다)|정기적으로|주기적으로).{0,40}(알려|확인|체크|챙겨|보내)"
+    r"|(새\s*(글|공지)|올라오면|생기면|있으면).{0,15}알려"
+)
+
+
+async def _seed_seen(saved: Any, recipe: Any, keys: Any) -> None:
+    """등록 시점에 승인 카드에서 본 항목을 기준선으로 남긴다(new_items 작업만)."""
+    rid = saved.get("id") if isinstance(saved, dict) else None
+    if rid is None or recipe.condition.type != "new_items":
+        return
+    from app.agent.jobs.store import job_state_store
+    try:
+        await job_state_store.seed_baseline(str(rid), [str(k) for k in (keys or []) if k])
+    except Exception as e:
+        logger.warning(f"ScheduleAgentJobTool seed failed: {e}")
+
+
+class ScheduleAgentJobTool(BaseTool):
+    requires_confirmation = True
+
+    def __init__(self):
+        self.name = SCHEDULE_AGENT_JOB
+        self.category = "REMINDER"
+        self.description = (
+            "정해진 시각마다 서버가 대신 확인하고 조건이 맞을 때만 푸시로 알리는 '예약 작업'을 만듭니다. "
+            "학생이 '매일 8시에 ~ 확인해서 있으면 알려줘', '새 공지 올라오면 알려줘'처럼 말하면 쓰세요. "
+            "반드시 먼저 공개 조회 도구(search_notices 등)로 지금 한 번 확인해 결과를 보여 준 뒤 부르세요. "
+            "서버가 이번에 성공한 조회를 그대로 다시 실행하므로 확인 방법은 따로 적지 않습니다. "
+            "학식·버스처럼 고정 정보를 매번 보내는 알림은 action_manage_reminder를 쓰세요. "
+            "포털 성적·개인 기록 확인은 아직 예약할 수 없습니다."
+        )
+        self.parameters_schema = {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "작업 목표 한 문장. 예: '장학 공지 중 새 글이 있으면 알려줘'"},
+                "targetTime": {"type": "string", "description": "실행 시각 HH:mm (예: '08:00')"},
+                "repeatType": {"type": "string", "enum": ["EVERYDAY", "WEEKDAYS"], "description": "반복(기본 EVERYDAY)"},
+                "condition": {
+                    "type": "string", "enum": ["new_items", "nonempty", "always", "llm_check"],
+                    "description": "알릴 조건. new_items: 처음 보는 글만(기본), nonempty: 결과가 있으면, always: 매번, llm_check: conditionQuestion이 '예'일 때",
+                },
+                "conditionQuestion": {"type": "string", "description": "llm_check일 때 판정 질문"},
+            },
+            "required": ["goal", "targetTime"],
+        }
+
+    def get_schema(self) -> Dict[str, Any]:
+        return {"type": "function", "function": {
+            "name": self.name, "description": self.description, "parameters": self.parameters_schema}}
+
+    async def execute(self, arguments: Dict[str, Any], context: Dict[str, Any]) -> Any:
+        try:
+            recipe = validate_recipe(arguments.get("recipe"))
+        except RecipeError as e:
+            return {"error": f"예약 작업을 만들 수 없습니다: {e}"}
+        target_time = str(arguments.get("targetTime") or "").strip()
+        m = _TIME_RE.match(target_time)
+        if not m:
+            return {"error": "실행 시각(targetTime)을 HH:mm으로 주세요."}
+        target_time = f"{int(m.group(1)):02d}:{m.group(2)}"
+        repeat = str(arguments.get("repeatType") or "EVERYDAY").upper()
+        if repeat not in ("EVERYDAY", "WEEKDAYS"):
+            repeat = "EVERYDAY"
+
+        token = _extract_clean_token(context)
+        if not token:
+            return {"error": "예약 작업은 INTIP 계정 로그인이 필요합니다. (Status: 401)", "auth_required": True}
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "User-Agent": "inu-agent-core/0.1.0", "Auth": token, "Authorization": f"Bearer {token}"}
+        base = settings.INU_PORTAL_SERVER_URL.rstrip("/")
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                listed = await client.get(f"{base}/api/agent/reminders", headers=headers)
+                if listed.status_code < 400:
+                    rows = listed.json()
+                    rows = rows.get("data", rows) if isinstance(rows, dict) else rows
+                    mine = [r for r in rows or [] if isinstance(r, dict) and r.get("targetTool") == TARGET_TOOL]
+                    if len(mine) >= MAX_JOBS_PER_MEMBER:
+                        return {"error": f"예약 작업은 최대 {MAX_JOBS_PER_MEMBER}개까지 만들 수 있어요. 안 쓰는 작업을 먼저 지워 주세요."}
+                payload = {
+                    "title": recipe.goal[:40],
+                    "targetTime": target_time,
+                    "repeatType": repeat,
+                    "targetTool": TARGET_TOOL,
+                    "toolParamsJson": json.dumps(recipe.model_dump(), ensure_ascii=False),
+                    "route": JOB_ROUTE,
+                }
+                res = await client.post(f"{base}/api/agent/reminders", json=payload, headers=headers)
+                if res.status_code >= 400:
+                    return {"error": f"예약 작업 저장 실패 (Status: {res.status_code})"}
+                data = res.json()
+                saved = data.get("data", data) if isinstance(data, dict) else data
+                await _seed_seen(saved, recipe, arguments.get("seen_keys"))
+                return {"ok": True, "saved": data.get("data", data) if isinstance(data, dict) else data,
+                        "note": "예약 작업을 저장했습니다. 일정과 알림 조건을 짧게 알려 주세요."}
+        except Exception as e:
+            logger.warning(f"ScheduleAgentJobTool failed: {e}")
+            return {"error": f"예약 작업 저장 실패 ({type(e).__name__})"}
