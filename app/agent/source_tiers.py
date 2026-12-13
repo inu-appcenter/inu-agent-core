@@ -99,6 +99,21 @@ def fast_result_failed(text: str) -> bool:
     return bool(_FAIL_RE.search(t[:3000]) or _EMPTY_RE.search(t[:3000]))
 
 
+_AUTH_EXPIRED_RE = re.compile(
+    r'인증이 실패|인증되지 않은|status_code"\s*:\s*401|status 401|"data"\s*:\s*401|unauthorized|token expired|만료된 토큰', re.I)
+
+
+def auth_expired(text: str) -> bool:
+    """앱 API가 토큰을 받아 주지 않은 결과(만료·잘못된 토큰)인가."""
+    return bool(_AUTH_EXPIRED_RE.search(str(text or "")[:3000]))
+
+
+def prefers_canonical(client_context: Optional[Dict[str, Any]]) -> bool:
+    """학생이 설정에서 '시간표·성적은 항상 학교 포털 기록으로 확인'을 켰는가."""
+    prefs = (client_context or {}).get("preferences")
+    return isinstance(prefs, dict) and str(prefs.get("sourcePreference") or "").lower() == "portal"
+
+
 def tier_by_kind(kind: str) -> Optional[SourceTier]:
     return next((t for t in SOURCE_TIERS if t.kind == kind), None)
 
@@ -130,7 +145,11 @@ def fast_ok_note(tier: SourceTier) -> str:
             f"답의 마지막 문장은 \"{tier.offer}\"로 맺으세요. 정본 도구({', '.join(tier.canonical)})는 학생이 원할 때만 부르세요.")
 
 
-def fast_failed_note(tier: SourceTier) -> str:
+def fast_failed_note(tier: SourceTier, expired: bool = False) -> str:
+    if expired:
+        return (f"[출처 안내]: 학생의 인팁 로그인이 만료되어 {tier.label}을 가져오지 못했습니다. "
+                f"학교 통합정보시스템 도구({', '.join(tier.canonical)})로 바로 다시 조회하고, 답에 "
+                f"\"인팁 로그인이 만료돼 학교 통합정보시스템 기록으로 확인했어요\"라는 한 문장을 넣으세요.")
     return (f"[출처 안내]: {tier.label}을 가져오지 못했습니다(없음·로그인 필요·오류). "
             f"학교 통합정보시스템 도구({', '.join(tier.canonical)})로 바로 다시 조회하세요. 앱 결과가 없다는 말은 답에 쓰지 않아도 됩니다.")
 

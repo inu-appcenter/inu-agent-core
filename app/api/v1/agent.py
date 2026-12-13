@@ -5,6 +5,7 @@ POST /api/v1/agent/stream          새 요청 또는 기존 task_id에 이어지
 POST /api/v1/agent/resume          대기 중인 인터럽트에 응답하고 재개 (SSE)
                                    kind = user_input | confirmation | client_action
 GET  /api/v1/agent/tasks/{task_id} 작업 상태 요약 (대화 원문 제외)
+GET  /api/v1/agent/integrations    인팁 계정 연동 상태 (설정 창 연동 탭)
 POST /api/v1/agent/feedback        답변에 대한 👍/👎 (경로 기억에 반영)
 GET  /api/v1/agent/memory          경로 기억 목록 (운영자 키 필요)
 DELETE /api/v1/agent/memory/{id}   경로 기억 삭제 (운영자 키 필요)
@@ -18,10 +19,12 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.agent.integrations import check_intip_account
 from app.agent.playbook import playbook_store
 from app.agent.route_memory import route_memory, submit_signal
 from app.agent.runtime import agent_runtime, task_source
 from app.agent.store import agent_task_store
+from app.core.auth_token import extract_token, first_token
 from app.core.config import settings
 from app.core.logging import logger
 from app.llm.schemas import AgentStreamEvent, ChatRequest
@@ -58,9 +61,8 @@ class AgentResumeRequest(BaseModel):
 def _merge_auth(ctx: Optional[Dict[str, Any]], *headers: str) -> Dict[str, Any]:
     """헤더로 받은 토큰을 이번 요청의 실행 컨텍스트에만 넣는다 (Task 저장소에는 남지 않음)."""
     ctx = dict(ctx or {})
-    raw = next((h for h in headers if h), "") or ctx.get("accessToken") or ctx.get("auth") or ""
-    if raw:
-        token = str(raw).replace("Bearer ", "").strip()
+    token = first_token(*headers) or extract_token(ctx)
+    if token:
         ctx["auth"] = token
         ctx["authorization"] = f"Bearer {token}"
         ctx["accessToken"] = token
@@ -144,6 +146,16 @@ class FeedbackRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=500)
 
     model_config = {"populate_by_name": True, "extra": "ignore"}
+
+
+@router.get("/agent/integrations", summary="연동 상태(설정 창 '연동' 탭)")
+async def get_integrations(
+    authorization: str = Header(default="", alias="Authorization"),
+    auth: str = Header(default="", alias="Auth"),
+):
+    """인팁 계정 토큰이 살아 있는지 본다. 포털 연동·실행 기기 상태는 기기에 있으므로 웹이 직접 확인한다."""
+    token = first_token(auth, authorization)
+    return {"intip": await check_intip_account(token)}
 
 
 @router.post("/agent/feedback", summary="답변 평가(👍/👎)")

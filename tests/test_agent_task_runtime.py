@@ -1279,3 +1279,94 @@ def test_confirmed_route_is_injected_only_with_flag(monkeypatch):
     system = llm.calls[0][0]["content"]
     assert "확인된 답의 출처" in system and "인천대학교 학칙 제56조" in system
     _run_jobs(jobs)
+
+
+def test_portal_preference_skips_app_api(monkeypatch):
+    use_source_tools(monkeypatch, APP_TIMETABLE)
+    llm = use_recording_llm(monkeypatch, [tool_step((PORTAL, {})), answer_step("수강 과목입니다.")])
+    ctx = dict(TOKEN_CTX, preferences={"sourcePreference": "portal"})
+    start("이번 학기 시간표 알려줘", ctx=ctx)
+    assert PORTAL in llm.tool_names[0] and "api_getTimeTables" not in llm.tool_names[0]
+
+
+def test_expired_app_token_is_told_to_the_student(monkeypatch):
+    use_source_tools(monkeypatch, {"error": "API request failed with status 401", "status_code": 401})
+    llm = use_recording_llm(monkeypatch, [
+        tool_step(("api_getTimeTables", {})),
+        tool_step((PORTAL, {})),
+        answer_step("인팁 로그인이 만료돼 학교 통합정보시스템 기록으로 확인했어요."),
+    ])
+    start("이번 학기 시간표 알려줘", ctx=TOKEN_CTX)
+    tool_msg = [m for m in llm.calls[1] if m.get("role") == "tool"][-1]["content"]
+    assert "인팁 로그인이 만료" in tool_msg
+
+
+def test_token_found_under_any_context_name():
+    from app.agent.runtime import RunContext, _has_user_token
+
+    for key in ("auth", "authorization", "accessToken", "access_token", "token", "jwt"):
+        rt = RunContext(client="WEB", client_context={key: "Bearer abc"}, exec_context={}, has_action_runner=False, is_app=False)
+        assert _has_user_token(rt), key
+
+
+# --- 인팁 설정 변경(알림·키워드·브리프·감시)은 승인 카드를 거친다 ---
+class RecordingSettingsTool(FakeLookup):
+    def __init__(self, name):
+        super().__init__({"status": "ok"})
+        self.name = name
+        self.calls = []
+
+    async def execute(self, arguments, context):
+        self.calls.append(arguments)
+        return self.result
+
+
+def test_settings_change_waits_for_approval_then_runs(monkeypatch):
+    tool = RecordingSettingsTool("action_notice_keyword")
+    monkeypatch.setitem(tool_registry._tools, tool.name, tool)
+    use_llm(monkeypatch, [
+        tool_step(("action_notice_keyword", {"action": "ADD", "keyword": "장학금"})),
+        answer_step("'장학금' 키워드 알림을 등록했어요."),
+    ])
+    events = start("장학금 공지 올라오면 알려줘")
+    confirm = of_type(events, "CONFIRM_REQUIRED")[0]["confirmation"]
+    assert confirm["title"] == "공지 키워드 알림 변경"
+    assert {"label": "키워드", "value": "장학금"} in confirm["details"]
+    assert tool.calls == [], "승인 전에는 인팁 설정을 바꾸면 안 된다"
+
+    task_id = of_type(events, "TASK")[0]["task_id"]
+    events = resume(task_id, "confirmation", approved=True)
+    assert tool.calls == [{"action": "ADD", "keyword": "장학금"}]
+    assert task_status(events) == "completed"
+
+
+def test_settings_listing_runs_without_approval(monkeypatch):
+    tool = RecordingSettingsTool("action_notice_keyword")
+    monkeypatch.setitem(tool_registry._tools, tool.name, tool)
+    use_llm(monkeypatch, [
+        tool_step(("action_notice_keyword", {"action": "LIST"})),
+        answer_step("등록된 키워드는 장학금이에요."),
+    ])
+    events = start("내 공지 키워드 뭐 있어?")
+    assert not of_type(events, "CONFIRM_REQUIRED")
+    assert tool.calls == [{"action": "LIST"}]
+
+
+def test_settings_change_policy():
+    from app.agent.control_tools import is_mutation_tool
+
+    def named(n):
+        return RecordingSettingsTool(n)
+
+    assert is_mutation_tool(named("action_manage_reminder"), {"action": "DELETE", "reminderId": 3})
+    assert not is_mutation_tool(named("action_manage_reminder"), {"action": "LIST"})
+    assert not is_mutation_tool(named("action_manage_reminder"), {})
+    assert is_mutation_tool(named("action_daily_brief"), {"action": "UPDATE", "time": "08:30"})
+    assert not is_mutation_tool(named("action_daily_brief"), {"action": "GET"})
+    assert is_mutation_tool(named("api_action_daily_brief"), {"enabled": False})
+    assert not is_mutation_tool(named("api_action_daily_brief"), {})
+    assert is_mutation_tool(named("api_action_chat_push"), {"enabled": True})
+    assert is_mutation_tool(named("api_action_notice_keyword"), {"keyword": "등록금"})
+    assert is_mutation_tool(named("campus_seat_sniper_and_watch"), {"action": "WATCH"})
+    assert not is_mutation_tool(named("api_action_campus_watch"), {"action": "LIST"})
+    assert not is_mutation_tool(named("action_my_settings"), {})
