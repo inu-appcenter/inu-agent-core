@@ -722,14 +722,11 @@ def _browser_status(status_id: str, name: str, args: Dict[str, Any], current_url
 
 
 def _job_seen_keys(turn: List[Dict[str, Any]], key: str) -> List[str]:
-    from app.agent.jobs.runner import extract_items, item_keys
+    from app.agent.jobs.runner import item_keys, parse_tool_items
     for m in reversed(turn):
         if m.get("role") != "tool" or m.get("name") in CONTROL_TOOL_NAMES:
             continue
-        try:
-            items = extract_items(json.loads(str(m.get("content") or "")))
-        except Exception:
-            items = None
+        items = parse_tool_items(str(m.get("content") or ""))
         if items is not None:
             return item_keys(items, key)[:200]
     return []
@@ -737,14 +734,11 @@ def _job_seen_keys(turn: List[Dict[str, Any]], key: str) -> List[str]:
 
 def _job_preview(turn: List[Dict[str, Any]]) -> str:
     """승인 카드용: 이번 턴 마지막 조회 결과의 항목 제목 몇 개."""
-    from app.agent.jobs.runner import extract_items
+    from app.agent.jobs.runner import parse_tool_items
     for m in reversed(turn):
         if m.get("role") != "tool" or m.get("name") in CONTROL_TOOL_NAMES:
             continue
-        try:
-            items = extract_items(json.loads(str(m.get("content") or "")))
-        except Exception:
-            items = None
+        items = parse_tool_items(str(m.get("content") or ""))
         if items is None:
             continue
         titles = [str(it.get("title") or "").strip() for it in items if it.get("title")][:3]

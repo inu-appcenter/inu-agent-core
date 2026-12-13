@@ -1976,7 +1976,11 @@ class AgentOrchestrator:
                 or (tool.get_schema().get("function", {}).get("parameters") if hasattr(tool, "get_schema") else {})
                 or {}
             )
+            # 런타임이 승인 단계에서 넣은 서버 전용 인자(예: 예약 작업 레시피)는 스키마에 없어도 지우지 않는다.
+            # 모델이 쓰지 못하게 스키마에는 노출하지 않고, 런타임이 승인 직전에 직접 채운다.
+            server_args = {k: final_args[k] for k in getattr(tool, "server_injected_args", ()) if k in final_args}
             final_args = SchemaCoercer.coerce(schema_params, final_args)
+            final_args.update(server_args)
 
             status_state = "completed"
             status_title = f"{tool_display_name} 확인 완료"
