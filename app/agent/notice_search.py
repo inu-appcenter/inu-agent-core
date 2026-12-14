@@ -62,6 +62,13 @@ _BOARD_ALIASES = {"장학": "장학금", "근로": "장학금", "일반/행사/�
 
 _PINNED_TITLES = [("장학", "국가장학금"), ("근로", "국가근로장학금")]
 
+_JOB_ROUTING_KEYWORDS = (
+    "채용", "추천채용", "취업", "진로", "현장실습", "일학습병행", "기업탐방", "이력서", "면접",
+)
+_STARINU_ROUTING_KEYWORDS = (
+    "비교과", "스타인유", "starinu", "유니포인트", "마일리지", "6c", "핵심역량",
+)
+
 _TOPIC_BOARDS = [
     ("계절학기", ["학사", "학점교류"]),
     ("학점교류", ["학점교류"]),
@@ -612,6 +619,19 @@ class NoticeSearcher:
                            else [annotate_dates(it["title"], today, it["posted"]) for it in closed_items[:8]])
         if not shown and not closed_items and not pages:
             result["hint"] = "맞는 글이 없다. 키워드를 바꾸거나(동의어·짧은 단어) 다른 게시판·학과 사이트를 넣어 다시 찾는다. 결과가 없다는 것만으로 '없다'고 단정하지 않는다."
+        joined_kw = " ".join(words).lower()
+        has_job_site = any("job.inu.ac.kr" in str(b).lower() for b in (boards or []))
+        if any(k in joined_kw for k in _JOB_ROUTING_KEYWORDS) and not has_job_site:
+            result["routing_hint"] = (
+                "채용공고·추천채용·진로취업프로그램·취업상담의 실제 목록은 취업경력개발원"
+                "(https://job.inu.ac.kr/job/11789/subview.do, /job/11778/subview.do)에 있습니다. "
+                "학교 일반 공지 검색 결과만으로 '없다'고 답하지 말고 read_site_guide('job') 후 browser_open으로 직접 확인하세요."
+            )
+        elif any(k in joined_kw for k in _STARINU_ROUTING_KEYWORDS) and len(shown) < 2:
+            result["routing_hint"] = (
+                "비교과 모집·유니포인트·6C 역량 상세 정보는 read_site_guide('starinu') 및 "
+                "search_knowledge 또는 STARinU(https://starinu.inu.ac.kr)에서 확인하세요."
+            )
         return json.dumps(result, ensure_ascii=False)
 
 
@@ -624,8 +644,9 @@ def search_notices_schema() -> Dict[str, Any]:
         "name": SEARCH_NOTICES,
         "description": (
             "인천대 공지 게시판(학교 홈페이지 공지, 생활원, 단과대·학과·기관 사이트)의 최근 글 200개씩을 한 번에 훑어 키워드로 찾습니다. "
-            "화면 게시판은 1쪽만 볼 수 있지만 이 도구는 여러 게시판을 동시에 깊게 찾고, 마감 지난 글을 따로 빼며, 상위 글은 본문까지 읽어 옵니다. "
-            "모집·장학·근로·신청 기간·행사처럼 공지를 찾는 질문에 먼저 쓰세요. 날짜에는 실제 요일과 '며칠 후/지남'이 붙어 나옵니다."
+            "일반 공지·학사일정·장학·근로·생활원·도서관 공지를 찾을 때 쓰세요. "
+            "(채용공고·추천채용·진로취업프로그램은 취업경력개발원 job.inu.ac.kr에 있으므로 read_site_guide('job') 후 browser_open으로 확인하세요.) "
+            "날짜에는 실제 요일과 '며칠 후/지남'이 붙어 나옵니다."
         ),
         "parameters": {"type": "object", "properties": {
             "keywords": {"type": "array", "items": {"type": "string"},
