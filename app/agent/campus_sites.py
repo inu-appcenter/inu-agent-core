@@ -159,6 +159,16 @@ STATIC_PAGES: List[Tuple[Tuple[str, ...], str, str]] = [
      "캠퍼스 찾아오시는 길 및 주소 안내", "https://www.inu.ac.kr/inu/8007/subview.do"),
     (("미추홀캠퍼스", "제물포캠퍼스", "사범대 셔틀"),
      "미추홀·제물포 캠퍼스 오시는 길", "https://www.inu.ac.kr/inu/1475/subview.do"),
+    (("채용", "채용공고", "추천채용", "공고", "마감", "지원"),
+     "취업경력개발원 채용공고 목록", "https://job.inu.ac.kr/job/11789/subview.do"),
+    (("취업", "특강", "면접", "기업탐방", "STAR프로그램", "진로", "아카데미"),
+     "취업경력개발원 STAR프로그램 신청 목록", "https://job.inu.ac.kr/job/11783/subview.do"),
+    (("현장실습", "일학습병행", "인턴"),
+     "취업경력개발원 현장실습/일학습병행 안내", "https://job.inu.ac.kr/job/11779/subview.do"),
+    (("취업박람회", "채용박람회", "박람회"),
+     "취업경력개발원 취업박람회 안내", "https://job.inu.ac.kr/job/11792/subview.do"),
+    (("자동발급기", "증명서", "증명발급", "재학증명서", "성적증명서", "졸업증명서"),
+     "증명발급 및 무인자동발급기 위치 안내", "https://www.inu.ac.kr/inu/638/subview.do"),
 ]
 # 학사일정 페이지는 월별로만 내용이 나온다(이번 달부터 몇 달치를 POST year/month로 가져온다)
 CALENDAR_URL = "https://www.inu.ac.kr/inu/651/subview.do"

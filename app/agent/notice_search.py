@@ -503,8 +503,12 @@ class NoticeSearcher:
         # 셔틀 시간표·편의시설·학사일정처럼 공지가 아니라 고정 페이지에 답이 있는 주제는 그 페이지도 가져온다
         raw_kw = args.get("keywords") or []
         joined = " ".join(_keywords(args)) + " " + (raw_kw if isinstance(raw_kw, str) else " ".join(map(str, raw_kw)))
-        page_jobs = [self._static_page(title, url, today) for triggers, title, url in STATIC_PAGES
-                     if any(t in joined for t in triggers)]
+        matched_pages = [
+            self._static_page(title, url, today)
+            for triggers, title, url in STATIC_PAGES
+            if any(t in joined for t in triggers)
+        ]
+        page_jobs = matched_pages[:3]
         if any(w in joined for w in CALENDAR_WORDS):
             page_jobs.append(self._calendar(today))
 
