@@ -31,6 +31,16 @@ def cafeteria_calendar_header(args: Dict[str, Any], today: Optional[date] = None
     )
 
 
+def _is_empty_or_weekend_cafeteria(args: Dict[str, Any], content: str) -> bool:
+    raw_day = (args or {}).get("day")
+    if isinstance(raw_day, int) and raw_day in (6, 7):
+        return True
+    stripped = (content or "").strip()
+    if not stripped or stripped in ("[]", "{}"):
+        return True
+    return '"menus": []' in stripped or '"menus":[]' in stripped or "등록된 메뉴가 없" in stripped
+
+
 def enrich_tool_observation(
     tool_name: str,
     args: Dict[str, Any],
@@ -41,7 +51,13 @@ def enrich_tool_observation(
     name_lower = (tool_name or "").lower()
     if "cafeteria" in name_lower:
         header = cafeteria_calendar_header(args, today)
-        return f"{header}\n{content}" if content else header
+        enriched = f"{header}\n{content}" if content else header
+        if _is_empty_or_weekend_cafeteria(args, content):
+            enriched += (
+                "\n[운영시간 확인] 메뉴 미등록은 휴무가 아닐 수 있으니 주말·운영시간·위치 질문은 "
+                "read_site_guide('cafeteria')와 생협 운영시간 페이지(inucoop.com)를 함께 확인하세요."
+            )
+        return enriched
     if tool_name == "search_knowledge" and '"count": 0' not in (content or ""):
         return (
             f"{content}\n[규정 대조] 적용 학번·학과·시행 학기(개정 전후)가 다르면 조건별로 구분해 답하고, "
