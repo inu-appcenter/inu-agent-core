@@ -1980,6 +1980,11 @@ class AgentRuntime:
                     events.append(AgentStreamEvent(event_type="CARD", card=card))
             elif code == "USER_CANCELLED":
                 result["hint"] = "사용자가 단말기에서 실행을 취소했습니다. 실행되지 않았습니다."
+            else:
+                result["hint"] = (
+                    "이 조회가 실패했더라도 이미 성공한 다른 조회 결과가 있다면 먼저 정리해 답하고, "
+                    "실패한 항목만 따로 안내하세요."
+                )
             self._close_pending(task, json.dumps(result, ensure_ascii=False))
             return events
 
@@ -2092,6 +2097,11 @@ class AgentRuntime:
             text = "확인한 정보로 답변을 만들지 못했습니다. 질문을 조금 바꿔서 다시 말씀해 주세요."
             yield AgentStreamEvent(event_type="TOKEN", content=text)
         task.messages.append({"role": "assistant", "content": text})
+        if task.plan and any(p.status == "in_progress" for p in task.plan):
+            for p in task.plan:
+                if p.status == "in_progress":
+                    p.status = "pending"
+            yield AgentStreamEvent(event_type="PLAN", task_id=task.task_id, plan=task.plan)
         async for ev in self._complete(task):
             yield ev
 
