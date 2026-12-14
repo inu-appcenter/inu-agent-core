@@ -56,8 +56,12 @@ from app.agent.output_guard import (
 )
 from app.agent.policy import (
     check_rejection_guard,
+    find_date_weekday_mismatch,
+    has_date_reference,
+    is_factual_campus_query,
     is_false_completion_after_decline,
     missing_intip_auth_result,
+    needs_factual_tool_check,
     record_rejection,
     tool_auth_kind,
 )
@@ -938,6 +942,8 @@ class AgentRuntime:
         retry_note = ""
         retried_broken_call = False
         retried_unchecked_no = False
+        retried_zero_tool_fact = False
+        retried_date_mismatch = False
         retried_decline_guard = False
         checked_absence = False
         repeat_counts: Dict[str, int] = {}
@@ -1033,7 +1039,13 @@ class AgentRuntime:
             absence_hold = (not checked_absence and _looked_up_this_turn(task)
                             and not _opened_page_this_turn(task) and not _turn_auth_blocked(task))
             guard_hold = declined_pending or is_prompt_leak_attempt(task.latest_user_message())
-            hold = followup_hold or absence_hold or guard_hold
+            zero_tool_hold = (
+                not retried_zero_tool_fact
+                and not _turn_evidence(task).strip()
+                and is_factual_campus_query(task.latest_user_message())
+            )
+            date_hold = not retried_date_mismatch and has_date_reference(task.latest_user_message())
+            hold = followup_hold or absence_hold or guard_hold or zero_tool_hold or date_hold
             # 규정 근거로 쓰는 답은 화면에 바로 흘리지 않고 모았다가 근거와 대조해 고친 뒤 보낸다
             review = rt.used_knowledge
             held: List[str] = []
@@ -1130,6 +1142,22 @@ class AgentRuntime:
                     content = PROMPT_LEAK_REFUSAL
                     held = []
                     streamed_content = False
+                elif zero_tool_hold and not tool_calls and needs_factual_tool_check(content):
+                    logger.warning(f"[AGENT_TASK] blocked zero-tool factual claim in task={task.task_id}; retrying")
+                    retried_zero_tool_fact = True
+                    retry_note = (
+                        "도구로 확인하지 않고 학교 URL·주소·출구·전화번호·시설 위치를 답했습니다. "
+                        "기억으로 추측하지 말고 먼저 read_site_guide, search_notices 또는 browser_open으로 "
+                        "공식 페이지를 확인한 뒤 답하세요."
+                    )
+                    continue
+                elif date_hold and not tool_calls:
+                    mismatch = find_date_weekday_mismatch(content)
+                    if mismatch:
+                        logger.warning(f"[AGENT_TASK] date-weekday mismatch in task={task.task_id}; retrying")
+                        retried_date_mismatch = True
+                        retry_note = mismatch
+                        continue
                 if held and not review:
                     if tool_calls:
                         yield AgentStreamEvent(event_type="TOKEN", content="".join(held))
@@ -1167,6 +1195,21 @@ class AgentRuntime:
                 evidence = _norm_menu(_turn_evidence(task))
                 content = "\n".join(_check_menu_line(l, evidence) for l in content.split("\n"))
                 content = sanitize_user_facing_text(content)
+
+            if tool_calls and not retried_date_mismatch:
+                for tc in tool_calls:
+                    fn_name = tc.get("function", {}).get("name")
+                    if fn_name in ("ask_user", "request_confirmation"):
+                        arg_str = json.dumps(tc.get("function", {}).get("arguments") or {}, ensure_ascii=False)
+                        mismatch = find_date_weekday_mismatch(arg_str)
+                        if mismatch:
+                            logger.warning(f"[AGENT_TASK] date-weekday mismatch in {fn_name} for task={task.task_id}; retrying")
+                            retried_date_mismatch = True
+                            retry_note = mismatch
+                            tool_calls = []
+                            break
+                if retried_date_mismatch and not tool_calls:
+                    continue
 
             if not tool_calls:
                 if content.strip():
