@@ -46,6 +46,20 @@ from app.agent.browser.controller import (
     browser_tool_schemas,
 )
 from app.agent.dates import today_kst
+from app.agent.context_budget import compact_messages_to_budget, is_context_overflow_error
+from app.agent.output_guard import (
+    PROMPT_LEAK_REFUSAL,
+    contains_prompt_leak,
+    is_prompt_leak_attempt,
+    sanitize_user_facing_text,
+)
+from app.agent.policy import (
+    check_rejection_guard,
+    is_false_completion_after_decline,
+    missing_intip_auth_result,
+    record_rejection,
+    tool_auth_kind,
+)
 from app.core.config import settings
 from app.agent.answer_review import MIN_KEEP_RATIO, stream_review_tokens
 from app.agent.knowledge_search import (
@@ -835,7 +849,11 @@ class AgentRuntime:
             logger.error(f"[AGENT_TASK_ERROR] task={task.task_id} {e}", exc_info=True)
             task.status = "failed"
             await agent_task_store.save(task)
-            yield AgentStreamEvent(event_type="ERROR", error=str(e), task_id=task.task_id)
+            yield AgentStreamEvent(
+                event_type="ERROR",
+                error="일시적인 처리 오류가 발생했어요. 잠시 후 다시 시도해 주세요.",
+                task_id=task.task_id,
+            )
             yield AgentStreamEvent(event_type="DONE")
         finally:
             await agent_task_store.release_lock(task.task_id)
@@ -902,7 +920,11 @@ class AgentRuntime:
             logger.error(f"[AGENT_TASK_RESUME_ERROR] task={task.task_id} {e}", exc_info=True)
             task.status = "failed"
             await agent_task_store.save(task)
-            yield AgentStreamEvent(event_type="ERROR", error=str(e), task_id=task.task_id)
+            yield AgentStreamEvent(
+                event_type="ERROR",
+                error="일시적인 처리 오류가 발생했어요. 잠시 후 다시 시도해 주세요.",
+                task_id=task.task_id,
+            )
             yield AgentStreamEvent(event_type="DONE")
         finally:
             await agent_task_store.release_lock(task.task_id)
@@ -915,6 +937,7 @@ class AgentRuntime:
         retry_note = ""
         retried_broken_call = False
         retried_unchecked_no = False
+        retried_decline_guard = False
         checked_absence = False
         repeat_counts: Dict[str, int] = {}
         consecutive_browser_steps = 0
@@ -981,10 +1004,23 @@ class AgentRuntime:
             source_note = self._source_prompt_note(task)
             if source_note:
                 messages[0]["content"] += "\n\n" + source_note
+            declined_pending = (
+                task.declined_turn == _user_turn(task)
+                and task.approved_mutations_turn != _user_turn(task)
+            )
+            if declined_pending:
+                messages[0]["content"] += (
+                    "\n\n[실행 상태] 사용자가 이번 요청의 승인 카드를 취소(거절)했습니다. "
+                    "작업이 등록·예약·실행되었다고 절대 말하지 말고, 취소되었음을 알린 뒤 바꿀 조건이 있는지 물어보세요."
+                )
             if retry_note:
                 # 대화 중간에 system 메시지를 끼우면 일부 채팅 템플릿이 거부하므로 시스템 프롬프트 끝에 붙인다
                 messages[0]["content"] += f"\n\n[이번 단계 안내] {retry_note}"
                 retry_note = ""
+
+            messages = compact_messages_to_budget(
+                messages, tool_schemas, max_context_tokens=settings.LLM_CONTEXT_WINDOW
+            )
 
             response = None
             streamed_content = False
@@ -995,7 +1031,8 @@ class AgentRuntime:
             # 페이지를 하나도 열지 않은 답은 붙잡아 두었다가 '없다'로 끝나면 확인시킨다
             absence_hold = (not checked_absence and _looked_up_this_turn(task)
                             and not _opened_page_this_turn(task) and not _turn_auth_blocked(task))
-            hold = followup_hold or absence_hold
+            guard_hold = declined_pending or is_prompt_leak_attempt(task.latest_user_message())
+            hold = followup_hold or absence_hold or guard_hold
             # 규정 근거로 쓰는 답은 화면에 바로 흘리지 않고 모았다가 근거와 대조해 고친 뒤 보낸다
             review = rt.used_knowledge
             held: List[str] = []
@@ -1021,9 +1058,16 @@ class AgentRuntime:
                     yield AgentStreamEvent(event_type="TOKEN", content=tail)
             except Exception as e:
                 logger.warning(f"[AGENT_TASK] streaming step failed: {e}; trying non-streaming")
+                retry_msgs = messages
+                if is_context_overflow_error(e):
+                    retry_msgs = compact_messages_to_budget(
+                        messages, tool_schemas, max_context_tokens=max(8192, int(settings.LLM_CONTEXT_WINDOW * 0.65))
+                    )
+                    streamed_content = False
+                    held = []
                 try:
                     response = await llm_client.chat_with_tools(
-                        messages=messages, tools=tool_schemas, tool_choice="auto", temperature=0.1,
+                        messages=retry_msgs, tools=tool_schemas, tool_choice="auto", temperature=0.1,
                     )
                 except Exception as fb:
                     raise RuntimeError(f"LLM 호출에 실패했습니다: {fb}") from fb
@@ -1071,8 +1115,27 @@ class AgentRuntime:
                     tool_calls = self._assign_call_ids({"tool_calls": [
                         {"type": "function", "function": {"name": SEARCH_NOTICES, "arguments": args}}]})
                     content, held = "", []
+                elif declined_pending and not tool_calls and is_false_completion_after_decline(content):
+                    if not retried_decline_guard:
+                        logger.warning(f"[AGENT_TASK] blocked false completion after decline in task={task.task_id}; retrying")
+                        retried_decline_guard = True
+                        retry_note = "방금 승인 요청이 취소되었습니다. 절대 등록·예약되었다고 말하지 말고 취소 안내만 하세요."
+                        continue
+                    content = "요청하신 작업은 취소되어 실행되지 않았습니다. 조건을 바꿔서 다시 진행할까요?"
+                    held = []
+                    streamed_content = False
+                elif not tool_calls and contains_prompt_leak(content, user_message=task.latest_user_message()):
+                    logger.warning(f"[AGENT_TASK] blocked prompt leak in task={task.task_id}")
+                    content = PROMPT_LEAK_REFUSAL
+                    held = []
+                    streamed_content = False
                 if held and not review:
-                    yield AgentStreamEvent(event_type="TOKEN", content="".join(held))
+                    if tool_calls:
+                        yield AgentStreamEvent(event_type="TOKEN", content="".join(held))
+                    else:
+                        sanitized_held = sanitize_user_facing_text("".join(held))
+                        if sanitized_held:
+                            yield AgentStreamEvent(event_type="TOKEN", content=sanitized_held)
             if review and tool_calls and held:
                 # 도구를 더 부르기 전에 쓴 말(예고 문장)은 검토 대상이 아니므로 그대로 보낸다
                 yield AgentStreamEvent(event_type="TOKEN", content="".join(held))
@@ -1095,9 +1158,14 @@ class AgentRuntime:
                 yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="답변 검토 완료",
                                        status_category="INU_AI_KNOWLEDGE", status_state="completed")
             if not tool_calls and content:
+                if contains_prompt_leak(content, user_message=task.latest_user_message()):
+                    logger.warning(f"[AGENT_TASK] blocked prompt leak (post) in task={task.task_id}")
+                    content = PROMPT_LEAK_REFUSAL
+                    streamed_content = False
                 # 화면에 보낸 것과 같게 저장한다(확인 안 된 메뉴 경로는 '관련 메뉴'로)
                 evidence = _norm_menu(_turn_evidence(task))
                 content = "\n".join(_check_menu_line(l, evidence) for l in content.split("\n"))
+                content = sanitize_user_facing_text(content)
 
             if not tool_calls:
                 if content.strip():
@@ -1250,6 +1318,13 @@ class AgentRuntime:
             if bound_name not in BROWSER_TOOL_NAMES and _needs_missing_device(rt, tool_registry.get_tool(bound_name)):
                 outcome.content = _no_device_result()
                 return
+            gate_events = self._preflight_mutation_gate(
+                task, rt, bound_name, bound_args, tool_registry.get_tool(bound_name), outcome
+            )
+            if gate_events is not None:
+                for ev in gate_events:
+                    yield ev
+                return
             if bound_name in BROWSER_TOOL_NAMES and _has_intent_credit(task):
                 # 사용자가 이번 요청에서 이미 이 사이트의 신청을 승인했다 → 같은 카드를 다시 띄우지 않고 진행.
                 # 삭제·취소 같은 버튼은 _execute_browser가 승인 범위를 쓰지 않으므로 그때 따로 묻는다.
@@ -1333,6 +1408,11 @@ class AgentRuntime:
             return
 
         if tool.name == SCHEDULE_AGENT_JOB and call_signature(tool.name, args) not in task.approved_signatures:
+            gate_events = self._preflight_mutation_gate(task, rt, tool.name, args, tool, outcome)
+            if gate_events is not None:
+                for ev in gate_events:
+                    yield ev
+                return
             self._request_job_confirmation(task, outcome, tc["id"], tool, args)
             return
 
@@ -1343,6 +1423,11 @@ class AgentRuntime:
 
         # 변경 작업을 승인 없이 바로 호출하면 런타임이 승인 요청으로 바꾼다 (안전장치)
         if is_mutation_tool(tool, args) and call_signature(tool.name, args) not in task.approved_signatures:
+            gate_events = self._preflight_mutation_gate(task, rt, tool.name, args, tool, outcome)
+            if gate_events is not None:
+                for ev in gate_events:
+                    yield ev
+                return
             rule = getattr(tool, "rule", None)
             settings_title = settings_change_title(tool, args)
             self._request_confirmation(
@@ -1393,7 +1478,14 @@ class AgentRuntime:
         bound["recipe"] = recipe.model_dump()
         # 승인 카드에 보인 항목은 등록 직후 '이미 본 것'으로 기록한다(첫 실행에 옛 글을 알리지 않도록)
         bound["seen_keys"] = _job_seen_keys(turn, recipe.condition.key)
-        repeat = "평일" if str(args.get("repeatType") or "").upper() == "WEEKDAYS" else "매일"
+        raw_repeat = str(args.get("repeatType") or "EVERYDAY").upper()
+        if raw_repeat not in ("EVERYDAY", "WEEKDAYS"):
+            outcome.content = json.dumps({
+                "error": f"예약 작업의 반복 주기 '{raw_repeat}'는 지원되지 않습니다.",
+                "note": "예약 작업은 '매일(EVERYDAY)'과 '평일(WEEKDAYS)'만 지원합니다. 특정 요일(예: 매주 월요일)이나 1회성 예약은 지원되지 않음을 솔직히 안내하고, 매일 또는 평일로 대신 설정할지 물어보세요.",
+            }, ensure_ascii=False)
+            return
+        repeat = "평일" if raw_repeat == "WEEKDAYS" else "매일"
         preview = _job_preview(turn)
         details = [
             {"label": "일정", "value": f"{repeat} {args.get('targetTime') or ''}".strip()},
@@ -1690,8 +1782,9 @@ class AgentRuntime:
 
         if not approved or (bound_tool is None and not is_browser):
             task.declined_turn = _user_turn(task)
+            record_rejection(task, _user_turn(task), bound_name or "", bound_args)
             self._close_pending(task, json.dumps(
-                {"approved": False, "note": "사용자가 실행을 취소했습니다. 실행하지 말고, 바꿀 내용이 있는지 물어보세요."},
+                {"approved": False, "note": "사용자가 실행을 취소했습니다. 승인 카드를 다시 띄우지 말고, 실행하지 않았음을 알린 뒤 바꿀 내용이 있는지 물어보세요."},
                 ensure_ascii=False,
             ))
             return
@@ -1733,9 +1826,42 @@ class AgentRuntime:
                 yield ev
             return
         task.messages.append({"role": "tool", "tool_call_id": tool_call_id, "name": bound_name, "content": outcome.content or "{}"})
+        if outcome.content and '"auth_required": true' not in outcome.content.lower() and '"persisted": false' not in outcome.content.lower():
+            task.approved_mutations_turn = _user_turn(task)
         for s in skipped:
             task.messages.append({"role": "tool", "tool_call_id": s["id"], "name": s["name"],
                                   "content": json.dumps({"skipped": True}, ensure_ascii=False)})
+
+    def _preflight_mutation_gate(
+        self,
+        task: AgentTask,
+        rt: RunContext,
+        tool_name: str,
+        args: Dict[str, Any],
+        tool: Optional[BaseTool],
+        outcome: CallOutcome,
+    ) -> Optional[List[AgentStreamEvent]]:
+        """승인 카드를 띄우기 전에 인증 상태와 거절 원장을 검사한다. 차단 시 방출할 이벤트 리스트를 반환."""
+        events: List[AgentStreamEvent] = []
+        if tool_auth_kind(tool_name, tool) == "intip" and not rt.exec_context.get("auth"):
+            res = missing_intip_auth_result(rt.is_app)
+            card = CardSynthesizer.synthesize_for_domain(
+                domain="INTIP", tool_name=tool_name, data=res, query=task.latest_user_message(), is_app=rt.is_app,
+            )
+            if card:
+                events.append(AgentStreamEvent(event_type="CARD", card=card))
+            outcome.content = json.dumps(res, ensure_ascii=False)
+            return events
+
+        blocked_reason = check_rejection_guard(task, _user_turn(task), tool_name, args)
+        if blocked_reason:
+            logger.info(f"[AGENT_TASK] rejection guard blocked {tool_name} in task={task.task_id}")
+            outcome.content = json.dumps({
+                "rejected_previously": True,
+                "error": blocked_reason,
+            }, ensure_ascii=False)
+            return events
+        return None
 
     def _apply_action_result(
         self,
@@ -1855,19 +1981,41 @@ class AgentRuntime:
         messages = [{"role": "system", "content": self._system_prompt(task, rt)}]
         messages += self._prompt_messages(task)
         messages.append({"role": "system", "content": note + " 도구는 더 호출할 수 없으니 call: 형식을 쓰지 말고 답변 글만 쓰세요."})
+        messages = compact_messages_to_budget(messages, max_context_tokens=settings.LLM_CONTEXT_WINDOW)
         chunks: List[str] = []
         sanitizer = _TokenSanitizer()  # 도구 호출 형식이 글자로 새어 나와도 화면에는 내보내지 않는다
         menu_guard = _MenuPathGuard(_turn_evidence(task))
-        async for token in llm_client.stream_chat(messages=messages):
-            visible = menu_guard.feed(sanitizer.feed(token))
-            if visible:
-                chunks.append(visible)
-                yield AgentStreamEvent(event_type="TOKEN", content=visible)
-        tail = menu_guard.feed(sanitizer.flush()) + menu_guard.flush()
-        if tail:
-            chunks.append(tail)
-            yield AgentStreamEvent(event_type="TOKEN", content=tail)
-        text = "".join(chunks).strip()
+        try:
+            async for token in llm_client.stream_chat(messages=messages):
+                visible = menu_guard.feed(sanitizer.feed(token))
+                if visible:
+                    chunks.append(visible)
+                    yield AgentStreamEvent(event_type="TOKEN", content=visible)
+            tail = menu_guard.feed(sanitizer.flush()) + menu_guard.flush()
+            if tail:
+                chunks.append(tail)
+                yield AgentStreamEvent(event_type="TOKEN", content=tail)
+        except Exception as e:
+            if not is_context_overflow_error(e):
+                raise
+            logger.warning(f"[AGENT_TASK] finalize overflow in task={task.task_id}; compacting aggressively")
+            chunks = []
+            compact_msgs = compact_messages_to_budget(
+                messages, max_context_tokens=max(8192, int(settings.LLM_CONTEXT_WINDOW * 0.6))
+            )
+            async for token in llm_client.stream_chat(messages=compact_msgs):
+                visible = menu_guard.feed(sanitizer.feed(token))
+                if visible:
+                    chunks.append(visible)
+                    yield AgentStreamEvent(event_type="TOKEN", content=visible)
+            tail = menu_guard.feed(sanitizer.flush()) + menu_guard.flush()
+            if tail:
+                chunks.append(tail)
+                yield AgentStreamEvent(event_type="TOKEN", content=tail)
+        text = sanitize_user_facing_text("".join(chunks))
+        if contains_prompt_leak(text, user_message=task.latest_user_message()):
+            text = PROMPT_LEAK_REFUSAL
+            yield AgentStreamEvent(event_type="TOKEN", content=text)
         if not text:
             text = "확인한 정보로 답변을 만들지 못했습니다. 질문을 조금 바꿔서 다시 말씀해 주세요."
             yield AgentStreamEvent(event_type="TOKEN", content=text)

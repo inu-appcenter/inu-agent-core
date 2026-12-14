@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     )
     LLM_TEMPERATURE: float = 0.1
     LLM_MAX_TOKENS: int = 2048
+    LLM_CONTEXT_WINDOW: int = 32768
     LLM_TIMEOUT_SECONDS: float = 60.0
 
     # Semantic Tool Retriever & Embeddings

@@ -135,7 +135,10 @@ class ScheduleAgentJobTool(BaseTool):
         target_time = f"{int(m.group(1)):02d}:{m.group(2)}"
         repeat = str(arguments.get("repeatType") or "EVERYDAY").upper()
         if repeat not in ("EVERYDAY", "WEEKDAYS"):
-            repeat = "EVERYDAY"
+            return {
+                "error": f"예약 작업의 반복 주기 '{repeat}'는 지원되지 않습니다.",
+                "note": "예약 작업은 '매일(EVERYDAY)'과 '평일(WEEKDAYS)'만 지원합니다. 특정 요일(예: 매주 월요일)이나 1회성 예약은 지원되지 않음을 솔직히 안내하고, 매일 또는 평일로 대신 설정할지 물어보세요.",
+            }
 
         token = _extract_clean_token(context)
         if not token:

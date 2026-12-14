@@ -59,6 +59,29 @@ class CardSynthesizer:
 
             # Universal HTTP 401 Unauthorized handling across all tools
             if data.get("status_code") == 401 or data.get("auth_required") or "401" in str(data.get("error", "")):
+                is_intip = (
+                    domain == "INTIP"
+                    or data.get("auth_kind") == "intip"
+                    or "INTIP" in str(data.get("error", ""))
+                    or "인팁" in str(data.get("error", ""))
+                )
+                if is_intip:
+                    return ComponentCard(
+                        type="AUTH_REQUIRED",
+                        title="인팁 계정 로그인이 필요해요",
+                        data={
+                            "message": (
+                                "알림·예약·빈자리 감시 기능을 사용하려면 설정 › 연동에서 인팁 계정에 로그인해 주세요."
+                                if not is_app
+                                else "알림·예약·빈자리 감시 기능을 사용하려면 인팁 계정에 로그인해 주세요."
+                            ),
+                            "authKind": "intip",
+                        },
+                        link=CardLink(
+                            label="인팁 로그인하기",
+                            route="/settings" if not is_app else "/login",
+                        ),
+                    )
                 return ComponentCard(
                     type="AUTH_REQUIRED",
                     title="로그인이 필요한 서비스예요",

@@ -1328,7 +1328,7 @@ def test_settings_change_waits_for_approval_then_runs(monkeypatch):
         tool_step(("action_notice_keyword", {"action": "ADD", "keyword": "장학금"})),
         answer_step("'장학금' 키워드 알림을 등록했어요."),
     ])
-    events = start("장학금 공지 올라오면 알려줘")
+    events = start("장학금 공지 올라오면 알려줘", ctx={**EXT_CTX, "auth": "test-token"})
     confirm = of_type(events, "CONFIRM_REQUIRED")[0]["confirmation"]
     assert confirm["title"] == "공지 키워드 알림 변경"
     assert {"label": "키워드", "value": "장학금"} in confirm["details"]

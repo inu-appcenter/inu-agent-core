@@ -73,6 +73,10 @@ class AgentTask(BaseModel):
     turn_meta: Dict[str, Any] = Field(default_factory=dict)
     # 사용자가 승인 카드를 거절한 사용자 턴 번호 → 그 턴의 계획은 완료로 표시하지 않는다
     declined_turn: Optional[int] = None
+    # 사용자가 거절한 작업 원장: [{"turn": int, "tool": str, "sig": str}]
+    rejected_calls: List[Dict[str, Any]] = Field(default_factory=list)
+    # 이번 턴에 승인 후 실제 실행까지 성공한 변경 작업의 사용자 턴 번호
+    approved_mutations_turn: Optional[int] = None
     step_count: int = 0
     turn_count: int = 0
     created_at: float = Field(default_factory=time.time)
