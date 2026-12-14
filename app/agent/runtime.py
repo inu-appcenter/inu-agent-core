@@ -47,6 +47,7 @@ from app.agent.browser.controller import (
 )
 from app.agent.dates import today_kst
 from app.agent.observation import enrich_tool_observation
+from app.agent.skills import get_guide_body, match_relevant_guide_id
 from app.agent.context_budget import compact_messages_to_budget, is_context_overflow_error
 from app.agent.output_guard import (
     PROMPT_LEAK_REFUSAL,
@@ -1009,6 +1010,11 @@ class AgentRuntime:
                 messages[0]["content"] += "\n\n" + broad
             if playbook_hint_text:
                 messages[0]["content"] += "\n\n" + playbook_hint_text
+            matched_guide_id = match_relevant_guide_id(task.latest_user_message())
+            if matched_guide_id:
+                guide_body = get_guide_body(matched_guide_id)
+                if guide_body:
+                    messages[0]["content"] += f"\n\n[자동 참고 사이트 가이드: {matched_guide_id}]\n{guide_body}"
             source_note = self._source_prompt_note(task)
             if source_note:
                 messages[0]["content"] += "\n\n" + source_note
