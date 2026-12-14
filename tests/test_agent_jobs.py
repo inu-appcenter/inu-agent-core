@@ -239,7 +239,7 @@ def test_job_confirmation_card():
     task.messages = [
         {"role": "user", "content": "매일 8시에 장학 공지 중 나한테 해당되는 새 글 있으면 알려줘"},
         {"role": "assistant", "tool_calls": [{"id": "a", "function": {
-            "name": "search_notices", "arguments": json.dumps({"keywords": ["장학"]})}}]},
+            "name": "search_notices", "arguments": json.dumps({"keywords": ["장학"], "boards": ["생활원"]})}}]},
         {"role": "tool", "tool_call_id": "a", "name": "search_notices", "content": notices("1", "2")},
     ]
     out = CallOutcome()
@@ -456,7 +456,7 @@ async def test_approved_job_reaches_tool_with_recipe(monkeypatch):
     task.messages = [
         {"role": "user", "content": "매일 8시에 장학 공지 중 나한테 해당되는 새 글 있으면 알려줘"},
         {"role": "assistant", "tool_calls": [{"id": "a", "function": {
-            "name": "search_notices", "arguments": json.dumps({"keywords": ["장학"]})}}]},
+            "name": "search_notices", "arguments": json.dumps({"keywords": ["장학"], "boards": ["생활원"]})}}]},
         {"role": "tool", "tool_call_id": "a", "name": "search_notices", "content": _truncate(many, 9000)},
         {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
             "name": "schedule_agent_job", "arguments": json.dumps({"goal": "장학 새 글", "targetTime": "08:00"})}}]},
@@ -491,137 +491,88 @@ def test_parse_tool_items_truncated():
     assert parse_tool_items("그냥 글") is None
 
 
-# --------------------------------------------------------------------------- 키워드 알림 vs 예약 작업
-SIMPLE = ["매일 오전 9시에 장학 공지 새 글 있으면 알려줘", "컴공 공지 새 글 올라오면 알려줘", "근로장학 공지 올라오면 알려줘"]
-JOBS = ["매일 아침 8시에 학교 홈페이지 장학 페이지 바뀌면 알려줘",
-        "매일 8시에 장학 공지 중 나한테 해당되는 것만 알려줘",
-        "매주 월요일 9시에 이번 주 학사 일정 정리해서 알려줘",
-        "매일 11시에 학식 메뉴에 돈까스 있으면 알려줘"]
+
+# --------------------------------------------------------------------------- 기존 알림이 같은 일을 하면 그쪽으로(레시피 모양으로 판정)
+class _RouteTool:
+    def __init__(self, name, path):
+        self.name, self.method, self.path, self.category, self.description = name, "GET", path, "API", ""
 
 
-def test_simple_notice_requests_detected():
-    from app.tools.agent_job_tool import is_simple_notice_keyword_request
-    assert all(is_simple_notice_keyword_request(m) for m in SIMPLE)
-    assert not any(is_simple_notice_keyword_request(m) for m in JOBS)
+@pytest.fixture
+def app_api_tools(monkeypatch):
+    from app.tools.registry import tool_registry
+    for name, path in [("api_getMenu", "/api/cafeterias"), ("api_getWeather", "/api/weathers"),
+                       ("api_getScheduleByMonth", "/api/schedules"), ("api_getAllPost_3", "/api/councilNotices")]:
+        monkeypatch.setitem(tool_registry._tools, name, _RouteTool(name, path))
 
 
-def _confirm(message):
+def _confirm_calls(calls, args=None):
+    """이번 턴에 calls[(도구, 인자)]를 성공적으로 부른 뒤 예약 작업을 요청했을 때의 결과."""
     from app.agent.runtime import AgentRuntime, CallOutcome
     from app.agent.state import AgentTask
     from app.tools.agent_job_tool import ScheduleAgentJobTool
 
-    task = AgentTask(task_id="t_kw", client="WEB")
-    task.messages = [
-        {"role": "user", "content": message},
-        {"role": "assistant", "tool_calls": [{"id": "a", "function": {
-            "name": "search_notices", "arguments": json.dumps({"keywords": ["장학"], "boards": ["장학금"]})}}]},
-        {"role": "tool", "tool_call_id": "a", "name": "search_notices", "content": notices("1")},
-    ]
+    task = AgentTask(task_id="t_shape", client="WEB")
+    task.messages = [{"role": "user", "content": "아무 말투"}]
+    for i, (name, a) in enumerate(calls):
+        task.messages.append({"role": "assistant", "tool_calls": [{"id": f"c{i}", "function": {"name": name, "arguments": json.dumps(a)}}]})
+        task.messages.append({"role": "tool", "tool_call_id": f"c{i}", "name": name, "content": notices(str(i))})
     out = CallOutcome()
-    AgentRuntime()._request_job_confirmation(task, out, "c1", ScheduleAgentJobTool(), {"goal": message, "targetTime": "09:00"})
+    AgentRuntime()._request_job_confirmation(task, out, "x", ScheduleAgentJobTool(),
+                                            {"goal": "목표", "targetTime": "09:00", **(args or {})})
     return out
 
 
-@pytest.mark.parametrize("message", SIMPLE)
-def test_simple_notice_request_redirects_to_keyword_alert(message):
-    out = _confirm(message)
-    assert out.pending is None
-    body = json.loads(out.content)
-    assert "action_notice_keyword" in body["note"] and "즉시" in body["note"] and "장학" in body["note"]
-
-
-@pytest.mark.parametrize("message", JOBS[:2])
-def test_job_requests_still_get_confirmation(message):
-    out = _confirm(message)
-    assert out.pending is not None and out.pending.kind == "confirmation"
-
-
-@pytest.mark.asyncio
-async def test_tool_offer_follows_intent(monkeypatch):
-    from app.agent.runtime import AgentRuntime, build_run_context
-    from app.agent.state import AgentTask
-    from app.tools.agent_job_tool import ScheduleAgentJobTool
-    from app.tools.notification_tools import NoticeKeywordTool
-    from app.tools.registry import tool_registry
-    from app.orchestrator.retriever import tool_retriever
-
-    monkeypatch.setitem(tool_registry._tools, "schedule_agent_job", ScheduleAgentJobTool())
-    monkeypatch.setitem(tool_registry._tools, "action_notice_keyword", NoticeKeywordTool())
-
-    async def no_retrieve(*a, **k):
-        return []
-
-    monkeypatch.setattr(tool_retriever, "retrieve", no_retrieve, raising=False)
-    monkeypatch.setattr(tool_retriever, "is_indexed", True, raising=False)
-    runtime = AgentRuntime()
-    names = {}
-    for msg in (SIMPLE[0], JOBS[1]):
-        task = AgentTask(task_id="t_sel", client="WEB")
-        task.messages = [{"role": "user", "content": msg}]
-        tools = await runtime._select_tools(task, build_run_context("WEB", {}, msg))
-        names[msg] = {t.name for t in tools}
-    assert "action_notice_keyword" in names[SIMPLE[0]] and "schedule_agent_job" not in names[SIMPLE[0]]
-    assert "schedule_agent_job" in names[JOBS[1]]
-
-
-# --------------------------------------------------------------------------- 기존 알림 도구로 보내기
-ROUTED = {
-    "매일 오전 9시에 장학 공지 새 글 있으면 알려줘": "action_notice_keyword",
-    "도서관 제1열람실 자리 나면 알려줘": "campus_seat_sniper_and_watch",
-    "매일 8시에 스터디룸 비면 알려줘": "campus_seat_sniper_and_watch",
-    "평일 11시 반에 학식 알려줘": "action_manage_reminder",
-    "매일 아침 7시에 날씨 알려줘": "action_manage_reminder",
-    "매일 아침 오늘 일정 정리해줘": "action_daily_brief",
-}
-STAYS_JOB = [
-    "매일 아침 8시에 학교 홈페이지 장학 페이지 바뀌면 알려줘",
-    "매일 8시에 장학 공지 중 나한테 해당되는 것만 알려줘",
-    "매일 9시에 총학생회 공지 새 글 있으면 알려줘",
-    "매일 11시에 학식 메뉴에 돈까스 있으면 알려줘",
+REDIRECTED = [
+    ([("search_notices", {"keywords": ["장학"], "boards": ["장학금"]})], {}, "action_notice_keyword"),
+    ([("search_notices", {"keywords": ["수강신청"]})], {}, "action_notice_keyword"),
+    ([("library_reading_rooms_status", {})], {"condition": "nonempty"}, "campus_seat_sniper_and_watch"),
+    ([("api_getMenu", {})], {"condition": "always"}, "action_manage_reminder"),
+    ([("api_getWeather", {})], {"condition": "always"}, "action_manage_reminder"),
+    ([("api_getScheduleByMonth", {})], {"condition": "always"}, "action_daily_brief"),
+]
+KEPT = [
+    ([("campus_web_fetch", {"url": "https://www.inu.ac.kr/x"})], {"condition": "llm_check", "conditionQuestion": "바뀌었나?"}),
+    ([("search_notices", {"keywords": ["장학"]})], {"condition": "llm_check", "conditionQuestion": "나한테 해당되나?"}),
+    ([("search_notices", {"keywords": ["입사"], "boards": ["생활원"]})], {}),                 # 키워드 알림이 안 다루는 게시판
+    ([("api_getAllPost_3", {})], {}),                                                         # 총학생회 공지
+    ([("api_getMenu", {})], {"condition": "llm_check", "conditionQuestion": "돈까스 있나?"}),  # 조건 붙은 학식
+    ([("search_notices", {"keywords": ["장학"]}), ("api_getScheduleByMonth", {})], {}),        # 여러 정보 조합
 ]
 
 
-@pytest.mark.parametrize("message,tool", list(ROUTED.items()))
-def test_alert_tool_routing(message, tool):
-    from app.tools.agent_job_tool import alert_tool_for
-    assert alert_tool_for(message) == tool
-    out = _confirm(message)
-    assert out.pending is None and tool in json.loads(out.content)["error"]
+@pytest.mark.parametrize("calls,args,tool", REDIRECTED)
+def test_recipe_shape_redirects_to_existing_alert(app_api_tools, calls, args, tool):
+    out = _confirm_calls(calls, args)
+    assert out.pending is None
+    assert tool in json.loads(out.content)["error"]
 
 
-@pytest.mark.parametrize("message", STAYS_JOB)
-def test_requests_that_stay_scheduled_jobs(message):
-    from app.tools.agent_job_tool import alert_tool_for
-    assert alert_tool_for(message) is None
-    out = _confirm(message)
+@pytest.mark.parametrize("calls,args", KEPT)
+def test_recipe_shape_keeps_scheduled_job(app_api_tools, calls, args):
+    out = _confirm_calls(calls, args)
     assert out.pending is not None and out.pending.kind == "confirmation"
 
 
 @pytest.mark.asyncio
-async def test_seat_and_fixed_info_do_not_offer_job_tool(monkeypatch):
+async def test_schedule_intent_offers_job_and_alert_tools(monkeypatch):
     from app.agent.runtime import AgentRuntime, build_run_context
     from app.agent.state import AgentTask
     from app.orchestrator.retriever import tool_retriever
-    from app.tools.agent_job_tool import ScheduleAgentJobTool
+    from app.tools.agent_job_tool import ALERT_TOOL_NOTES, ScheduleAgentJobTool
     from app.tools.registry import tool_registry
 
-    class _T:
-        def __init__(self, name):
-            self.name, self.category, self.description = name, "X", ""
-
     monkeypatch.setitem(tool_registry._tools, "schedule_agent_job", ScheduleAgentJobTool())
-    for n in set(ROUTED.values()):
-        monkeypatch.setitem(tool_registry._tools, n, _T(n))
+    for n in ALERT_TOOL_NOTES:
+        monkeypatch.setitem(tool_registry._tools, n, _RouteTool(n, "/x"))
 
     async def no_retrieve(*a, **k):
         return []
 
     monkeypatch.setattr(tool_retriever, "retrieve", no_retrieve, raising=False)
     monkeypatch.setattr(tool_retriever, "is_indexed", True, raising=False)
-    runtime = AgentRuntime()
-    for msg, tool in ROUTED.items():
-        task = AgentTask(task_id="t_r", client="WEB")
-        task.messages = [{"role": "user", "content": msg}]
-        names = {t.name for t in await runtime._select_tools(task, build_run_context("WEB", {}, msg))}
-        assert "schedule_agent_job" not in names, msg
-        assert tool in names, msg
+    msg = "매일 8시에 도서관 자리 있으면 알려줘"
+    task = AgentTask(task_id="t_o", client="WEB")
+    task.messages = [{"role": "user", "content": msg}]
+    names = {t.name for t in await AgentRuntime()._select_tools(task, build_run_context("WEB", {}, msg))}
+    assert {"schedule_agent_job", *ALERT_TOOL_NOTES} <= names

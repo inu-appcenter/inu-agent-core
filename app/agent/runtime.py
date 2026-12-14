@@ -91,8 +91,7 @@ from app.tools.agent_job_tool import (
     SCHEDULE_AGENT_JOB,
     SCHEDULE_INTENT_RE,
     ALERT_TOOL_NOTES,
-    alert_tool_for,
-    is_notice_only_recipe,
+    alert_tool_for_recipe,
 )
 from app.agent.jobs.recipe import RecipeError, build_recipe, describe_condition, describe_steps, successful_calls
 
@@ -1380,7 +1379,7 @@ class AgentRuntime:
         except RecipeError as e:
             outcome.content = json.dumps({"error": f"예약 작업을 만들 수 없습니다: {e}"}, ensure_ascii=False)
             return
-        alert_tool = alert_tool_for(task.latest_user_message() or "")
+        alert_tool = alert_tool_for_recipe(recipe)
         if alert_tool:
             kws = next((st.args.get("keywords") for st in recipe.steps if st.args.get("keywords")), None) or []
             note = ALERT_TOOL_NOTES[alert_tool]
@@ -2074,12 +2073,10 @@ class AgentRuntime:
         for name in ALWAYS_AVAILABLE_TOOLS:
             add(tool_registry.get_tool(name))
         latest = task.latest_user_message() or ""
-        alert_tool = alert_tool_for(latest)
-        if alert_tool:
-            # 기존 알림(키워드·좌석 감시·루틴·데일리 브리프)이 더 알맞다: 예약 작업 도구는 내놓지 않는다
-            add(_exact_tool(alert_tool))
-        elif SCHEDULE_INTENT_RE.search(latest):
-            add(_exact_tool(SCHEDULE_AGENT_JOB))
+        if SCHEDULE_INTENT_RE.search(latest):
+            # 예약·알림 요청으로 보이면 예약 작업과 기존 알림 도구를 함께 내놓고 고르기는 모델에 맡긴다(도구 설명에 기준이 있다)
+            for name in (SCHEDULE_AGENT_JOB, *ALERT_TOOL_NOTES):
+                add(_exact_tool(name))
         selected = [t for t in selected if t.name not in hidden]
         return selected[:MAX_DOMAIN_TOOLS]
 

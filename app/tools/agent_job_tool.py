@@ -7,7 +7,7 @@
 """
 import json
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import httpx
 
@@ -38,64 +38,51 @@ async def _seed_seen(saved: Any, recipe: Any, keys: Any) -> None:
     except Exception as e:
         logger.warning(f"ScheduleAgentJobTool seed failed: {e}")
 
-# 공지 키워드 알림(action_notice_keyword)으로 충분한 요청: "학교·학과 공지에 ~ 올라오면 알려줘" 한 가지 조건뿐인 것.
-# 인팁 서버는 새 공지를 수집해 저장할 때 키워드가 맞는 학생에게 바로 푸시한다(NoticeEventListener → KeywordService).
-# 정해진 시각에 다시 검색하는 예약 작업보다 빠르고 모델 비용도 들지 않는다.
-_NOTICE_RE = re.compile(r"공지|게시판|새\s*글|올라오")
-_NOT_SIMPLE_RE = re.compile(
-    r"페이지|홈페이지|사이트|웹|학칙|규정|학식|식단|메뉴|날씨|버스|셔틀|도서관|열람실|좌석|강의실|"   # 공지 게시판이 아닌 출처
-    r"나한테|나에게|내게|내가|해당|맞는|관련\s*있는\s*것만|조건|지원\s*가능|신청\s*가능|"           # AI 판단 조건
-    r"정리|요약|모아|묶어|브리핑|이번\s*주|다음\s*주|매주|주간|일정|마감\s*임박|"                  # 정해진 시각의 요약·묶음
-    r"비교|그리고|랑\s|하고\s|같이|"
-    r"총학|총학생회|학생회"                                                                             # 키워드 알림이 다루지 않는 게시판(학교·학과 공지만 수집 즉시 발송)                                                                   # 여러 단계·정보 조합
-)
-
-
-def is_simple_notice_keyword_request(message: str) -> bool:
-    """조건이 '공지에 키워드가 올라오면' 하나뿐인 요청이면 True(시각을 말했어도)."""
-    text = message or ""
-    return bool(_NOTICE_RE.search(text)) and not _NOT_SIMPLE_RE.search(text)
-
-
-_SEAT_RE = re.compile(r"(자리|좌석|열람실|스터디룸).{0,20}(나면|비면|생기면|나오면|빠지면|있으면)")
-_DAILY_BRIEF_RE = re.compile(r"(오늘|하루|그날).{0,10}(일정|수업|시간표|강의).{0,15}(정리|요약|브리핑|알려)")
-_FIXED_INFO_RE = re.compile(r"학식|식단|메뉴|날씨|버스|셔틀")
-_CONDITION_RE = re.compile(r"있으면|없으면|나오면|바뀌면|생기면|이상이면|이하면|나한테|해당|맞는|만\s*알려|중에")
-
-
-def alert_tool_for(message: str) -> str | None:
-    """예약 작업보다 알맞은 기존 알림 도구가 있으면 그 이름. 없으면 None(예약 작업 후보).
-
-    - 좌석 나면 알림 → campus_seat_sniper_and_watch(예약 작업은 1시간에 한 번만 봐서 자리를 놓친다)
-    - 오늘 일정·시간표 아침 요약 → action_daily_brief
-    - 학식·날씨·버스를 정해진 시각에 매번 → action_manage_reminder(기존 루틴)
-    - 학교·학과 공지 키워드가 올라오면 → action_notice_keyword(수집 즉시 발송)
-    """
-    text = message or ""
-    if _SEAT_RE.search(text):
-        return "campus_seat_sniper_and_watch"
-    if _DAILY_BRIEF_RE.search(text) and not _CONDITION_RE.search(text):
-        return "action_daily_brief"
-    if _FIXED_INFO_RE.search(text) and not _CONDITION_RE.search(text) and not _NOTICE_RE.search(text):
-        return "action_manage_reminder"
-    if is_simple_notice_keyword_request(text):
-        return "action_notice_keyword"
-    return None
-
+# 기존 알림이 같은 일을 더 잘하는 레시피(말투가 아니라 레시피 모양으로 판정한다)
+# - 학교 공지 키워드: 인팁 서버가 공지를 수집해 저장하는 즉시 보낸다(NoticeEventListener → KeywordService)
+# - 좌석: campus_seat_sniper_and_watch가 계속 지켜본다(예약 작업은 1시간에 한 번만 본다)
+# - 학식·날씨·버스·학사일정을 매번: 기존 루틴·데일리 브리프가 모델 없이 보낸다
+_KEYWORD_ALERT_BOARDS = {"전체", "학사", "학점교류", "일반", "장학금", "등록금", "교육시험", "봉사",
+                         "장학", "근로", "행사", "모집", "공지", "공지사항"}
+_ROUTINE_ROUTES = {("GET", "/api/cafeterias"), ("GET", "/api/weathers"), ("GET", "/api/buses/arrivals")}
+_BRIEF_ROUTES = {("GET", "/api/schedules")}
 
 ALERT_TOOL_NOTES = {
+    "action_notice_keyword": "학교 공지 키워드 알림은 action_notice_keyword(action=ADD)로 등록하세요. 공지가 올라오는 즉시 오므로 답에 '정해진 시각이 아니라 올라오는 즉시 알려 드려요'를 한 줄 넣으세요.",
     "campus_seat_sniper_and_watch": "좌석·스터디룸 빈자리 알림은 campus_seat_sniper_and_watch로 등록하세요(계속 지켜보다가 바로 알림).",
-    "action_daily_brief": "오늘 일정·시간표 아침 요약은 action_daily_brief(데일리 브리프)로 켜거나 시각을 바꾸세요.",
-    "action_manage_reminder": "학식·날씨·버스처럼 정해진 시각에 매번 보내는 알림은 action_manage_reminder(루틴)로 만드세요.",
-    "action_notice_keyword": "공지 키워드 알림은 action_notice_keyword(action=ADD)로 등록하세요. 공지가 올라오는 즉시 오므로 답에 '정해진 시각이 아니라 올라오는 즉시 알려 드려요'를 한 줄 넣으세요.",
+    "action_manage_reminder": "학식·날씨·버스를 정해진 시각에 매번 보내는 알림은 action_manage_reminder(루틴)로 만드세요.",
+    "action_daily_brief": "학사일정 아침 요약은 action_daily_brief(데일리 브리프)로 켜거나 시각을 바꾸세요.",
 }
 
 
-def is_notice_only_recipe(recipe: Any) -> bool:
-    """공지 검색 한 번 + 새 글 조건뿐인 레시피(키워드 알림과 같은 일)."""
-    steps = getattr(recipe, "steps", None) or []
-    return (bool(steps) and all(s.tool == "search_notices" for s in steps)
-            and getattr(recipe.condition, "type", "") == "new_items")
+def _step_route(step: Any) -> tuple:
+    r = getattr(step, "route", None)
+    return tuple(r) if r else ()
+
+
+def alert_tool_for_recipe(recipe: Any) -> Optional[str]:
+    """레시피가 기존 알림 하나로 같은 일을 할 수 있으면 그 도구 이름, 아니면 None(예약 작업으로 둔다).
+
+    판단 조건(llm_check)이 있거나 여러 단계인 레시피는 기존 알림이 대신할 수 없으므로 예약 작업으로 남는다.
+    """
+    steps = list(getattr(recipe, "steps", None) or [])
+    cond = getattr(getattr(recipe, "condition", None), "type", "")
+    if len(steps) != 1 or cond == "llm_check":
+        return None
+    step = steps[0]
+    if step.tool == "search_notices" and cond == "new_items":
+        boards = step.args.get("boards") or ["전체"]
+        boards = [boards] if isinstance(boards, str) else boards
+        if step.args.get("keywords") and all(str(b) in _KEYWORD_ALERT_BOARDS for b in boards):
+            return "action_notice_keyword"
+        return None
+    if step.tool == "library_reading_rooms_status":
+        return "campus_seat_sniper_and_watch"
+    if cond == "always" and _step_route(step) in _ROUTINE_ROUTES:
+        return "action_manage_reminder"
+    if cond == "always" and _step_route(step) in _BRIEF_ROUTES:
+        return "action_daily_brief"
+    return None
 
 
 class ScheduleAgentJobTool(BaseTool):
