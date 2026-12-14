@@ -60,6 +60,7 @@ from app.agent.policy import (
     has_date_reference,
     is_factual_campus_query,
     is_false_completion_after_decline,
+    is_lms_query,
     missing_intip_auth_result,
     needs_factual_tool_check,
     record_rejection,
@@ -1143,14 +1144,22 @@ class AgentRuntime:
                     held = []
                     streamed_content = False
                 elif zero_tool_hold and not tool_calls and needs_factual_tool_check(content):
-                    logger.warning(f"[AGENT_TASK] blocked zero-tool factual claim in task={task.task_id}; retrying")
-                    retried_zero_tool_fact = True
-                    retry_note = (
-                        "도구로 확인하지 않고 학교 URL·주소·출구·전화번호·시설 위치를 답했습니다. "
-                        "기억으로 추측하지 말고 먼저 read_site_guide, search_notices 또는 browser_open으로 "
-                        "공식 페이지를 확인한 뒤 답하세요."
+                    user_q = task.latest_user_message()
+                    if is_lms_query(user_q):
+                        injected_name = "read_site_guide"
+                        injected_args: Dict[str, Any] = {"site_id": "lms"}
+                    else:
+                        injected_name = SEARCH_NOTICES
+                        injected_args = _followup_search_args(task)
+                    logger.warning(
+                        f"[AGENT_TASK] blocked zero-tool factual claim in task={task.task_id}; "
+                        f"forcing {injected_name}: {injected_args}"
                     )
-                    continue
+                    retried_zero_tool_fact = True
+                    tool_calls = self._assign_call_ids({"tool_calls": [
+                        {"type": "function", "function": {"name": injected_name, "arguments": injected_args}}
+                    ]})
+                    content, held, streamed_content = "", [], False
                 elif date_hold and not tool_calls:
                     mismatch = find_date_weekday_mismatch(content)
                     if mismatch:
@@ -1451,6 +1460,16 @@ class AgentRuntime:
             tool = None
         if tool is None:
             outcome.content = json.dumps({"error": f"'{name}' 도구가 없습니다. 제공된 도구 목록에서 고르세요."}, ensure_ascii=False)
+            return
+
+        if tool.name.startswith("api_") and tool_auth_kind(tool.name, tool) == "intip" and not rt.exec_context.get("auth"):
+            res = missing_intip_auth_result(rt.is_app)
+            card = CardSynthesizer.synthesize_for_domain(
+                domain="INTIP", tool_name=tool.name, data=res, query=task.latest_user_message(), is_app=rt.is_app,
+            )
+            if card:
+                yield AgentStreamEvent(event_type="CARD", card=card)
+            outcome.content = json.dumps(res, ensure_ascii=False)
             return
 
         if tool.name == SCHEDULE_AGENT_JOB and call_signature(tool.name, args) not in task.approved_signatures:

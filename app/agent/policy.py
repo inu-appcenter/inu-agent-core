@@ -137,6 +137,15 @@ _DATE_WEEKDAY_RE = re.compile(
     r"(?:(\d{4})[-./년]\s*)?(\d{1,2})[-./월]\s*(\d{1,2})일?\s*(?:\(\s*([월화수목금토일])(?:요일)?\s*\)|([월화수목금토일])요일)"
 )
 
+_WEEKDAY_DATE_RE = re.compile(
+    r"([월화수목금토일])요일\s*\(\s*(?:(\d{4})[-./년]\s*)?(\d{1,2})[-./월]\s*(\d{1,2})일?\s*\)"
+)
+
+
+def is_lms_query(user_message: str) -> bool:
+    """이러닝·LMS·사이버캠퍼스 관련 질문인지 판별."""
+    return bool(re.search(r"이러닝|\blms\b|사이버캠퍼스", user_message or "", re.IGNORECASE))
+
 
 def is_factual_campus_query(user_message: str) -> bool:
     """학교 사실 확인(URL·주소·출구·연락처·시설·채용 등)이 필요한 질문인지 판별."""
@@ -154,13 +163,20 @@ def has_date_reference(text: str) -> bool:
 
 
 def find_date_weekday_mismatch(text: str, today: Optional[date] = None) -> Optional[str]:
-    """텍스트 내 '날짜 + 요일' 표기에서 실제 달력과 어긋난 경우 교정 안내를 반환."""
+    """텍스트 내 '날짜 + 요일' 또는 '요일(날짜)' 표기에서 실제 달력과 어긋난 경우 교정 안내를 반환."""
     today = today or today_kst()
+    candidates = []
     for m in _DATE_WEEKDAY_RE.finditer(text or ""):
         raw_year, raw_month, raw_day, paren_wd, space_wd = m.groups()
         stated = paren_wd or space_wd
-        if not stated:
-            continue
+        if stated:
+            candidates.append((raw_year, raw_month, raw_day, stated))
+    for m in _WEEKDAY_DATE_RE.finditer(text or ""):
+        stated, raw_year, raw_month, raw_day = m.groups()
+        if stated:
+            candidates.append((raw_year, raw_month, raw_day, stated))
+
+    for raw_year, raw_month, raw_day, stated in candidates:
         month, day = int(raw_month), int(raw_day)
         if raw_year:
             year = int(raw_year)
