@@ -38,7 +38,7 @@ class ManageReminderTool(BaseTool):
     """
     def __init__(self):
         self.name = "action_manage_reminder"
-        self.description = "특정 시각에 캠퍼스 정보(학식, 날씨, 버스 등)를 보내는 맞춤 푸시 알림을 생성, 조회, 수정, 삭제합니다. '평일 11시 반에 학식 알려줘', '매일 아침 날씨 알려줘'처럼 고정 정보를 정해진 시각에 매번 보내는 요청은 예약 작업이 아니라 이 도구를 쓰세요."
+        self.description = "특정 시각에 캠퍼스 정보(학식, 날씨, 버스 등)나 개인 리마인더(면담, 과제 제출, 일정 확인 등)를 보내는 맞춤 푸시 알림을 생성, 조회, 수정, 삭제합니다. '평일 11시 반에 학식 알려줘', '내일 9시 면담 알려줘' 같은 요청은 예약 작업이 아니라 이 도구를 쓰세요."
         self.category = "REMINDER"
         self.parameters_schema = {
             "type": "object",
@@ -54,8 +54,8 @@ class ManageReminderTool(BaseTool):
                 },
                 "targetTool": {
                     "type": "string",
-                    "enum": ["CAFETERIA", "WEATHER", "BUS", "NOTICE"],
-                    "description": "알림으로 발송할 대상 데이터 도구"
+                    "enum": ["CAFETERIA", "WEATHER", "BUS", "NOTICE", "REMINDER"],
+                    "description": "알림으로 발송할 대상 데이터 도구 (일반 개인 리마인더/일정/메모는 REMINDER)"
                 },
                 "title": {
                     "type": "string",
@@ -127,9 +127,12 @@ class ManageReminderTool(BaseTool):
                     res = await client.get(f"{base_url}/api/agent/reminders", headers=headers)
                 elif action == "CREATE":
                     target_time = str(arguments.get("targetTime") or "08:30").strip()
-                    target_tool = str(arguments.get("targetTool") or "CAFETERIA").upper()
-                    title = arguments.get("title") or f"{target_tool} 알림"
                     repeat_type = str(arguments.get("repeatType") or "WEEKDAYS").upper()
+                    raw_tool = str(arguments.get("targetTool") or "").strip().upper()
+                    target_tool = raw_tool or ("REMINDER" if repeat_type == "ONCE" else "CAFETERIA")
+                    title = arguments.get("title") or (
+                        "맞춤 리마인더" if target_tool == "REMINDER" else f"{target_tool} 알림"
+                    )
                     tool_params = dict(arguments.get("toolParams")) if isinstance(arguments.get("toolParams"), dict) else {}
                     target_date = str(arguments.get("targetDate") or "").strip()
                     if target_date and "targetDate" not in tool_params:
