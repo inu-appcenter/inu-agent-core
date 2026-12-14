@@ -279,7 +279,12 @@ class NoticeKeywordTool(BaseTool):
     """
     def __init__(self):
         self.name = "action_notice_keyword"
-        self.description = "새로운 공지사항이 올라올 때 알림을 받을 키워드를 등록, 조회, 삭제합니다."
+        self.description = (
+            "새로운 공지사항이 올라올 때 알림을 받을 키워드를 등록, 조회, 삭제합니다. "
+            "인팁 서버가 학교·학과 공지를 수집하는 즉시 키워드가 맞는 글을 푸시하므로, "
+            "'장학 공지 새 글 올라오면 알려줘'처럼 공지 키워드 조건 하나뿐인 요청은 시각을 말했더라도 이 도구로 등록하세요. "
+            "등록한 뒤 답에는 '정해진 시각이 아니라 올라오는 즉시 알려 드려요'를 한 줄 넣으세요."
+        )
         self.category = "KEYWORD"
         self.parameters_schema = {
             "type": "object",
@@ -362,7 +367,10 @@ class NoticeKeywordTool(BaseTool):
                     return {"error": f"서버 응답 오류 (Status: {res.status_code})"}
                 
                 data = res.json()
-                return data.get("data", data)
+                result = data.get("data", data)
+                if action == "ADD":
+                    return {"saved": result, "note": "등록했습니다. 답에 '정해진 시각이 아니라 공지가 올라오는 즉시 알려 드려요'를 한 줄 넣으세요."}
+                return result
             except Exception as ex:
                 logger.warning(f"NoticeKeywordTool failed: {ex}")
                 return {"error": str(ex)}

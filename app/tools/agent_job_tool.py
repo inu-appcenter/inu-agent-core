@@ -38,6 +38,30 @@ async def _seed_seen(saved: Any, recipe: Any, keys: Any) -> None:
     except Exception as e:
         logger.warning(f"ScheduleAgentJobTool seed failed: {e}")
 
+# 공지 키워드 알림(action_notice_keyword)으로 충분한 요청: "학교·학과 공지에 ~ 올라오면 알려줘" 한 가지 조건뿐인 것.
+# 인팁 서버는 새 공지를 수집해 저장할 때 키워드가 맞는 학생에게 바로 푸시한다(NoticeEventListener → KeywordService).
+# 정해진 시각에 다시 검색하는 예약 작업보다 빠르고 모델 비용도 들지 않는다.
+_NOTICE_RE = re.compile(r"공지|게시판|새\s*글|올라오")
+_NOT_SIMPLE_RE = re.compile(
+    r"페이지|홈페이지|사이트|웹|학칙|규정|학식|식단|메뉴|날씨|버스|셔틀|도서관|열람실|좌석|강의실|"   # 공지 게시판이 아닌 출처
+    r"나한테|나에게|내게|내가|해당|맞는|관련\s*있는\s*것만|조건|지원\s*가능|신청\s*가능|"           # AI 판단 조건
+    r"정리|요약|모아|묶어|브리핑|이번\s*주|다음\s*주|매주|주간|일정|마감\s*임박|"                  # 정해진 시각의 요약·묶음
+    r"비교|그리고|랑\s|하고\s|같이"                                                                   # 여러 단계·정보 조합
+)
+
+
+def is_simple_notice_keyword_request(message: str) -> bool:
+    """조건이 '공지에 키워드가 올라오면' 하나뿐인 요청이면 True(시각을 말했어도)."""
+    text = message or ""
+    return bool(_NOTICE_RE.search(text)) and not _NOT_SIMPLE_RE.search(text)
+
+
+def is_notice_only_recipe(recipe: Any) -> bool:
+    """공지 검색 한 번 + 새 글 조건뿐인 레시피(키워드 알림과 같은 일)."""
+    steps = getattr(recipe, "steps", None) or []
+    return (bool(steps) and all(s.tool == "search_notices" for s in steps)
+            and getattr(recipe.condition, "type", "") == "new_items")
+
 
 class ScheduleAgentJobTool(BaseTool):
     requires_confirmation = True
@@ -53,6 +77,11 @@ class ScheduleAgentJobTool(BaseTool):
             "반드시 먼저 공개 조회 도구(search_notices 등)로 지금 한 번 확인해 결과를 보여 준 뒤 부르세요. "
             "서버가 이번에 성공한 조회를 그대로 다시 실행하므로 확인 방법은 따로 적지 않습니다. "
             "학식·버스처럼 고정 정보를 매번 보내는 알림은 action_manage_reminder를 쓰세요. "
+            "'장학 공지 새 글 올라오면 알려줘'처럼 학교·학과 공지에 키워드가 올라오면 알리는 것뿐인 요청은 "
+            "시각을 말했더라도 이 도구가 아니라 action_notice_keyword(키워드 알림, 올라오는 즉시 발송)를 쓰세요. "
+            "이 도구는 공지 게시판이 아닌 출처(학교 웹페이지, 학칙 자료, 학식·날씨·버스·도서관), "
+            "AI 판단 조건('나한테 해당되는 것만'), 정해진 시각의 요약·묶음('매주 월요일 이번 주 일정 정리'), "
+            "여러 단계·정보 조합에 씁니다. "
             "포털 성적·개인 기록 확인은 아직 예약할 수 없습니다."
         )
         self.parameters_schema = {
