@@ -192,6 +192,7 @@ VALUE_LABELS = {
     "BUS": "버스",
     "WEATHER": "날씨",
     "NOTICE": "공지",
+    "REMINDER": "개인 알림",
     "SCHOOL": "학교 공지",
     "DEPARTMENT": "학과 공지",
     "LIBRARY_SEAT": "열람실 좌석",

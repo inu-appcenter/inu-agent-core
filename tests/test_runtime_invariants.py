@@ -233,3 +233,37 @@ async def test_runtime_start_sanitizes_unhandled_llm_error(monkeypatch):
     err_ev = next(ev for ev in events if ev.event_type == "ERROR")
     assert "ContextWindowExceededError" not in (err_ev.error or "")
     assert "32768" not in (err_ev.error or "")
+
+
+@pytest.mark.asyncio
+async def test_manage_reminder_once_defaults_to_personal_reminder_and_korean_label():
+    tool = ManageReminderTool()
+    details = describe_arguments(
+        tool,
+        {"action": "CREATE", "repeatType": "ONCE", "targetTime": "09:00", "targetTool": "REMINDER"},
+    )
+    labels = {d["label"]: d["value"] for d in details}
+    assert labels["알림 내용"] == "개인 알림"
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {"success": True, "data": {"id": 1}}
+
+    mock_client = AsyncMock()
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.post.return_value = mock_resp
+
+    with patch("app.tools.notification_tools.httpx.AsyncClient", return_value=mock_client):
+        res = await tool.execute(
+            {
+                "action": "CREATE",
+                "targetTime": "09:00",
+                "targetDate": "2026-12-15",
+                "repeatType": "ONCE",
+                "title": "QA 테스트 확인",
+            },
+            {"auth": "token-123"},
+        )
+    assert res == {"id": 1}
+    posted_json = mock_client.post.call_args.kwargs["json"]
+    assert posted_json["targetTool"] == "REMINDER"
