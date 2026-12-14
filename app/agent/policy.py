@@ -7,9 +7,11 @@
 3. 거짓 완료 방지: 거절 직후 승인된 실행 없이 완료를 주장하는 답변 감지
 """
 import re
+from datetime import date
 from typing import Any, Dict, Optional
 
 from app.agent.control_tools import call_signature
+from app.agent.dates import WEEKDAYS, today_kst
 from app.agent.state import AgentTask
 from app.tools.action_tool import ClientActionTool
 from app.tools.base import BaseTool
@@ -108,3 +110,70 @@ def is_false_completion_after_decline(text: str) -> bool:
         if not re.search(r"(?:등록했습니다|예약했습니다|설정했습니다|유지됩니다)", cleaned):
             return False
     return bool(_FALSE_COMPLETION_RE.search(cleaned))
+
+
+_FACTUAL_QUERY_RE = re.compile(
+    r"이러닝|lms|사이버캠퍼스|접속|주소|도로명|몇\s*번\s*출구|출구|위치|어디|전화|번호"
+    r"|자동발급기|주차|보건실|보건진료소|생협|셔틀|기숙사|사용료|채용|현장실습|취업박람회",
+    re.IGNORECASE,
+)
+
+_FAKE_OR_UNVERIFIED_FACT_RE = re.compile(
+    r"lms\.inu\.ac\.kr"
+    r"|https?://[a-z0-9.-]*inu\.ac\.kr\b"
+    r"|032-835-\d{4}"
+    r"|(?:아카데미로|송도동|송도과학로|테크노파크로)\s*\d+"
+    r"|\d+\s*번\s*출구"
+    r"|자동발급기.*(?:학생회관|도서관|복지회관|대학본부)"
+    r"|(?:학생회관|도서관|복지회관|대학본부).*자동발급기",
+    re.IGNORECASE,
+)
+
+_DATE_REF_RE = re.compile(
+    r"(?:월|화|수|목|금|토|일)요일|이번\s*주|다음\s*주|내일|모레|\d{1,2}\s*월\s*\d{1,2}\s*일|\d{4}-\d{2}-\d{2}|리마인더|알림|일정"
+)
+
+_DATE_WEEKDAY_RE = re.compile(
+    r"(?:(\d{4})[-./년]\s*)?(\d{1,2})[-./월]\s*(\d{1,2})일?\s*(?:\(\s*([월화수목금토일])(?:요일)?\s*\)|([월화수목금토일])요일)"
+)
+
+
+def is_factual_campus_query(user_message: str) -> bool:
+    """학교 사실 확인(URL·주소·출구·연락처·시설·채용 등)이 필요한 질문인지 판별."""
+    return bool(_FACTUAL_QUERY_RE.search(user_message or ""))
+
+
+def needs_factual_tool_check(draft_answer: str) -> bool:
+    """도구 근거 없이 학교 URL·주소·출구·전화번호·시설 위치를 단정하는 초안인지 판별."""
+    return bool(_FAKE_OR_UNVERIFIED_FACT_RE.search(draft_answer or ""))
+
+
+def has_date_reference(text: str) -> bool:
+    """날짜·요일·일정 관련 표현이 포함됐는지 판별."""
+    return bool(_DATE_REF_RE.search(text or ""))
+
+
+def find_date_weekday_mismatch(text: str, today: Optional[date] = None) -> Optional[str]:
+    """텍스트 내 '날짜 + 요일' 표기에서 실제 달력과 어긋난 경우 교정 안내를 반환."""
+    today = today or today_kst()
+    for m in _DATE_WEEKDAY_RE.finditer(text or ""):
+        raw_year, raw_month, raw_day, paren_wd, space_wd = m.groups()
+        stated = paren_wd or space_wd
+        if not stated:
+            continue
+        month, day = int(raw_month), int(raw_day)
+        if raw_year:
+            year = int(raw_year)
+        else:
+            year = today.year + 1 if (today.month == 12 and month == 1) else today.year
+        try:
+            parsed = date(year, month, day)
+        except ValueError:
+            continue
+        actual = WEEKDAYS[parsed.weekday()]
+        if actual != stated:
+            return (
+                f"날짜·요일 불일치: {parsed.isoformat()}은 {stated}요일이 아니라 {actual}요일입니다. "
+                "[현재 시점]의 2주 달력 기준으로 날짜와 요일을 정확히 맞춰 다시 작성하세요."
+            )
+    return None

@@ -8,9 +8,11 @@ Migrated from inu-portal-server actions:
 """
 import json
 import logging
+from datetime import date
 from typing import Any, Dict, List, Optional
 import httpx
 
+from app.agent import dates as agent_dates
 from app.core.config import settings
 from app.tools.base import BaseTool
 
@@ -135,6 +137,18 @@ class ManageReminderTool(BaseTool):
                     )
                     tool_params = dict(arguments.get("toolParams")) if isinstance(arguments.get("toolParams"), dict) else {}
                     target_date = str(arguments.get("targetDate") or "").strip()
+                    if target_date:
+                        try:
+                            parsed_target = date.fromisoformat(target_date)
+                        except ValueError:
+                            return {"error": f"날짜 형식({target_date})이 올바르지 않습니다. YYYY-MM-DD 형식으로 입력해 주세요."}
+                        today = agent_dates.today_kst()
+                        if parsed_target < today:
+                            wd = agent_dates.WEEKDAYS[today.weekday()]
+                            return {
+                                "error": f"지정한 날짜({target_date})는 이미 지난 날짜입니다. (오늘: {today.isoformat()} {wd}요일)",
+                                "hint": "오늘 이후 날짜로 다시 지정해 주세요.",
+                            }
                     if target_date and "targetDate" not in tool_params:
                         tool_params["targetDate"] = target_date
                     payload = {
