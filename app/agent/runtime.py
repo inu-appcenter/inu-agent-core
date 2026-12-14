@@ -46,6 +46,7 @@ from app.agent.browser.controller import (
     browser_tool_schemas,
 )
 from app.agent.dates import today_kst
+from app.agent.observation import enrich_tool_observation
 from app.agent.context_budget import compact_messages_to_budget, is_context_overflow_error
 from app.agent.output_guard import (
     PROMPT_LEAK_REFUSAL,
@@ -1370,7 +1371,9 @@ class AgentRuntime:
             logger.info(f"[AGENT] search_knowledge args={json.dumps(args, ensure_ascii=False)[:300]}")
             try:
                 raw = await search_knowledge(args)
-                outcome.content = _truncate(raw, KNOWLEDGE_RESULT_CHARS)
+                outcome.content = enrich_tool_observation(
+                    SEARCH_KNOWLEDGE, args, _truncate(raw, KNOWLEDGE_RESULT_CHARS)
+                )
                 if '"results"' in raw and '"count": 0' not in raw:
                     rt.used_knowledge = True
                     if settings.REVIEW_SHORT_DRAFT:
@@ -1707,6 +1710,7 @@ class AgentRuntime:
             text += "\n[규정 먼저]: " + _NO_DEVICE_RULES_NOTE
         limit = FULL_LIST_RESULT_CHARS if tool.name in FULL_LIST_TOOLS else MAX_TOOL_RESULT_CHARS
         outcome.content = _truncate(_mask(text), limit) if text else json.dumps({"status": "success", "data": None}, ensure_ascii=False)
+        outcome.content = enrich_tool_observation(tool.name, args, outcome.content)
         raw_text = ""
         if isinstance(raw_last, (dict, list)):
             try:
