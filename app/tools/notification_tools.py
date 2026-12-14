@@ -66,6 +66,10 @@ class ManageReminderTool(BaseTool):
                     "enum": ["WEEKDAYS", "EVERYDAY", "ONCE"],
                     "description": "반복 주기 (WEEKDAYS: 평일, EVERYDAY: 매일, ONCE: 1회)"
                 },
+                "targetDate": {
+                    "type": "string",
+                    "description": "1회(ONCE) 알림일 때 실행 날짜 (YYYY-MM-DD 형식, 예: '2026-12-15')"
+                },
                 "toolParams": {
                     "type": "object",
                     "description": "도구 실행에 전달할 세부 파라미터 (예: 식당명, 정류소명 등)"
@@ -126,14 +130,20 @@ class ManageReminderTool(BaseTool):
                     target_tool = str(arguments.get("targetTool") or "CAFETERIA").upper()
                     title = arguments.get("title") or f"{target_tool} 알림"
                     repeat_type = str(arguments.get("repeatType") or "WEEKDAYS").upper()
+                    tool_params = dict(arguments.get("toolParams")) if isinstance(arguments.get("toolParams"), dict) else {}
+                    target_date = str(arguments.get("targetDate") or "").strip()
+                    if target_date and "targetDate" not in tool_params:
+                        tool_params["targetDate"] = target_date
                     payload = {
                         "title": title,
                         "targetTime": target_time,
                         "repeatType": repeat_type,
                         "targetTool": target_tool,
-                        "toolParamsJson": json.dumps(arguments.get("toolParams", {}), ensure_ascii=False) if isinstance(arguments.get("toolParams"), dict) else "{}",
+                        "toolParamsJson": json.dumps(tool_params, ensure_ascii=False),
                         "route": "/mypage/notification/daily-brief?tab=agent",
                     }
+                    if target_date:
+                        payload["targetDate"] = target_date
                     if arguments.get("schedulesJson"):
                         payload["schedulesJson"] = str(arguments.get("schedulesJson"))
                     res = await client.post(f"{base_url}/api/agent/reminders", json=payload, headers=headers)
@@ -156,10 +166,13 @@ class ManageReminderTool(BaseTool):
                     res = await client.get(f"{base_url}/api/agent/reminders", headers=headers)
                 
                 if res.status_code >= 400:
-                    return {"error": f"서버 응답 오류 (Status: {res.status_code})", "action": action}
-                
+                    return {"error": f"서버 응답 오류 (Status: {res.status_code})", "action": action, "persisted": False}
+
                 data = res.json()
-                return data.get("data", data)
+                inner = data.get("data", data)
+                if action == "CREATE" and inner is None:
+                    return {"error": "알림 생성 응답이 비어 있습니다. 저장 여부를 확인해 주세요.", "action": action, "persisted": False}
+                return inner
             except Exception as ex:
                 logger.warning(f"ManageReminderTool failed: {ex}")
                 return {"error": str(ex), "action": action}

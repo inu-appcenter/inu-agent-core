@@ -166,8 +166,9 @@ ARGUMENT_LABELS = {
     "keyword": "키워드",
     "title": "알림 제목",
     "targetTime": "알림 시각",
+    "targetDate": "실행 날짜",
     "time": "수신 시각",
-    "enabled": "켜기",
+    "enabled": "상태",
     "repeatType": "반복",
     "targetTool": "알림 내용",
     "targetName": "장소",
@@ -178,8 +179,28 @@ ARGUMENT_LABELS = {
     "targetType": "공지 범위",
     "scope": "일정 범위",
 }
-# 사용자가 확인할 필요 없는 고정 파라미터
-HIDDEN_ARGUMENTS = {"menuId", "pgmId"}
+# 승인 카드에 보여줄 사람이 읽는 값 매핑
+VALUE_LABELS = {
+    "CREATE": "생성",
+    "DELETE": "삭제",
+    "TOGGLE": "켜기/끄기",
+    "ADD": "추가",
+    "ONCE": "1회",
+    "WEEKDAYS": "평일",
+    "EVERYDAY": "매일",
+    "CAFETERIA": "학식",
+    "BUS": "버스",
+    "WEATHER": "날씨",
+    "NOTICE": "공지",
+    "SCHOOL": "학교 공지",
+    "DEPARTMENT": "학과 공지",
+    "LIBRARY_SEAT": "열람실 좌석",
+    "STUDY_ROOM": "스터디룸",
+    "True": "켜기",
+    "False": "끄기",
+}
+# 사용자가 확인할 필요 없는 고정/내부 파라미터
+HIDDEN_ARGUMENTS = {"menuId", "pgmId", "schedulesJson", "toolParams"}
 _YYYYMMDD = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
 
 
@@ -195,10 +216,16 @@ def describe_arguments(tool: BaseTool, arguments: Dict[str, Any]) -> List[Dict[s
     for key in keys:
         if key in HIDDEN_ARGUMENTS:
             continue
-        value = str(arguments[key])
-        m = _YYYYMMDD.match(value)
-        if m:
-            value = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
+        raw_val = arguments[key]
+        if isinstance(raw_val, bool):
+            value = VALUE_LABELS.get(str(raw_val), str(raw_val))
+        else:
+            value = str(raw_val)
+            m = _YYYYMMDD.match(value)
+            if m:
+                value = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
+            else:
+                value = VALUE_LABELS.get(value, VALUE_LABELS.get(value.upper(), value))
         details.append({"label": ARGUMENT_LABELS.get(key, key), "value": value})
     return details
 
@@ -228,6 +255,9 @@ def normalize_plan(raw: Any) -> List[Dict[str, str]]:
         if not isinstance(it, dict):
             continue
         content = str(it.get("content") or "").strip()
+        if content:
+            from app.agent.output_guard import sanitize_plan_content
+            content = sanitize_plan_content(content)
         status = str(it.get("status") or "pending")
         if status not in ("pending", "in_progress", "completed"):
             status = "pending"
