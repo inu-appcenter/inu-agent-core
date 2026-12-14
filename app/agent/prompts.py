@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 from typing import Optional
 
+from app.agent.dates import WEEKDAYS
 from app.agent.knowledge_search import knowledge_search_enabled
 from app.agent.skills import guide_index_text
 from app.orchestrator.prompts import get_current_semester, get_korean_weekday
@@ -61,6 +62,15 @@ def build_agent_system_prompt(
     now = datetime.now(KST)
     semester = get_current_semester(now.replace(tzinfo=None))
     weekday = get_korean_weekday(now.replace(tzinfo=None))
+    monday = now.date() - timedelta(days=now.date().weekday())
+    this_week_cal = ", ".join(
+        f"{WEEKDAYS[i]} {(monday + timedelta(days=i)).month}/{(monday + timedelta(days=i)).day}"
+        for i in range(7)
+    )
+    next_week_cal = ", ".join(
+        f"{WEEKDAYS[i]} {(monday + timedelta(days=7 + i)).month}/{(monday + timedelta(days=7 + i)).day}"
+        for i in range(7)
+    )
     runner_line = (
         "사용자 단말기(확장 프로그램/앱)가 연결되어 있어 포털·LMS·도서관·STARinU 등 로그인이 필요한 사이트도 사용자 세션으로 조회할 수 있습니다."
         if has_action_runner
@@ -87,7 +97,9 @@ def build_agent_system_prompt(
 [현재 시점]
 - {now.year}년 {now.month}월 {now.day}일 ({weekday}) {now.strftime('%H:%M')} KST
 - 현재 학기: {semester}
-- 사용자가 다른 시점을 말하지 않으면 현재 연도·학기를 기준으로 합니다.
+- 이번 주 달력: {this_week_cal}
+- 다음 주 달력: {next_week_cal}
+- 기준: 현재 연도·학기, 날짜·요일은 위 달력(지난 날짜 먼저 짚기).
 
 [환경]
 - 클라이언트: {client}

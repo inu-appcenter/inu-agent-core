@@ -24,6 +24,8 @@ INTIP_AUTH_TOOLS = {
     "api_action_manage_reminder",
     "api_action_daily_brief",
     "api_action_notice_keyword",
+    "api_action_my_settings",
+    "api_getReportList",
     "api_action_chat_push",
     "api_action_campus_watch",
 }
