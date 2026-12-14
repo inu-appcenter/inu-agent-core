@@ -87,7 +87,12 @@ from app.orchestrator.retriever import tool_retriever
 from app.tools.base import BaseTool
 from app.tools.openapi import FULL_LIST_TOOLS
 from app.tools.registry import tool_registry
-from app.tools.agent_job_tool import SCHEDULE_AGENT_JOB, SCHEDULE_INTENT_RE
+from app.tools.agent_job_tool import (
+    SCHEDULE_AGENT_JOB,
+    SCHEDULE_INTENT_RE,
+    ALERT_TOOL_NOTES,
+    alert_tool_for_recipe,
+)
 from app.agent.jobs.recipe import RecipeError, build_recipe, describe_condition, describe_steps, successful_calls
 
 MAX_STEPS_PER_RUN = 16        # 한 번의 스트림(사용자 요청/재개)에서 도는 최대 LLM 스텝 (브라우저 탐색 포함)
@@ -1374,6 +1379,16 @@ class AgentRuntime:
         except RecipeError as e:
             outcome.content = json.dumps({"error": f"예약 작업을 만들 수 없습니다: {e}"}, ensure_ascii=False)
             return
+        alert_tool = alert_tool_for_recipe(recipe)
+        if alert_tool:
+            kws = next((st.args.get("keywords") for st in recipe.steps if st.args.get("keywords")), None) or []
+            note = ALERT_TOOL_NOTES[alert_tool]
+            if alert_tool == "action_notice_keyword" and kws:
+                note += f" 키워드 예: {', '.join(map(str, kws[:3]))}"
+            outcome.content = json.dumps({
+                "error": f"이 요청은 예약 작업이 아니라 {alert_tool}로 처리하세요.", "note": note,
+            }, ensure_ascii=False)
+            return
         bound = {k: v for k, v in args.items() if k != "recipe"}
         bound["recipe"] = recipe.model_dump()
         # 승인 카드에 보인 항목은 등록 직후 '이미 본 것'으로 기록한다(첫 실행에 옛 글을 알리지 않도록)
@@ -2057,8 +2072,11 @@ class AgentRuntime:
             logger.warning(f"[AGENT_TASK] tool retrieval failed: {e}")
         for name in ALWAYS_AVAILABLE_TOOLS:
             add(tool_registry.get_tool(name))
-        if SCHEDULE_INTENT_RE.search(task.latest_user_message() or ""):
-            add(_exact_tool(SCHEDULE_AGENT_JOB))
+        latest = task.latest_user_message() or ""
+        if SCHEDULE_INTENT_RE.search(latest):
+            # 예약·알림 요청으로 보이면 예약 작업과 기존 알림 도구를 함께 내놓고 고르기는 모델에 맡긴다(도구 설명에 기준이 있다)
+            for name in (SCHEDULE_AGENT_JOB, *ALERT_TOOL_NOTES):
+                add(_exact_tool(name))
         selected = [t for t in selected if t.name not in hidden]
         return selected[:MAX_DOMAIN_TOOLS]
 

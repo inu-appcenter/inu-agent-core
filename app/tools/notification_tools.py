@@ -38,7 +38,7 @@ class ManageReminderTool(BaseTool):
     """
     def __init__(self):
         self.name = "action_manage_reminder"
-        self.description = "특정 시각에 캠퍼스 정보(학식, 날씨, 버스 등)를 보내는 맞춤 푸시 알림을 생성, 조회, 수정, 삭제합니다."
+        self.description = "특정 시각에 캠퍼스 정보(학식, 날씨, 버스 등)를 보내는 맞춤 푸시 알림을 생성, 조회, 수정, 삭제합니다. '평일 11시 반에 학식 알려줘', '매일 아침 날씨 알려줘'처럼 고정 정보를 정해진 시각에 매번 보내는 요청은 예약 작업이 아니라 이 도구를 쓰세요."
         self.category = "REMINDER"
         self.parameters_schema = {
             "type": "object",
@@ -171,7 +171,7 @@ class DailyBriefTool(BaseTool):
     """
     def __init__(self):
         self.name = "action_daily_brief"
-        self.description = "매일 아침 시간표 및 학사일정을 요약해 보내주는 데일리 브리프의 수신 시각, On/Off, 일정 범위를 조회하거나 변경합니다."
+        self.description = "매일 아침 시간표 및 학사일정을 요약해 보내주는 데일리 브리프의 수신 시각, On/Off, 일정 범위를 조회하거나 변경합니다. '매일 아침 오늘 일정 정리해줘' 같은 요청은 예약 작업이 아니라 이 도구로 켜세요."
         self.category = "DAILY_BRIEF"
         self.parameters_schema = {
             "type": "object",
@@ -279,7 +279,12 @@ class NoticeKeywordTool(BaseTool):
     """
     def __init__(self):
         self.name = "action_notice_keyword"
-        self.description = "새로운 공지사항이 올라올 때 알림을 받을 키워드를 등록, 조회, 삭제합니다."
+        self.description = (
+            "새로운 공지사항이 올라올 때 알림을 받을 키워드를 등록, 조회, 삭제합니다. "
+            "인팁 서버가 학교·학과 공지를 수집하는 즉시 키워드가 맞는 글을 푸시하므로, "
+            "'장학 공지 새 글 올라오면 알려줘'처럼 공지 키워드 조건 하나뿐인 요청은 시각을 말했더라도 이 도구로 등록하세요. "
+            "등록한 뒤 답에는 '정해진 시각이 아니라 올라오는 즉시 알려 드려요'를 한 줄 넣으세요."
+        )
         self.category = "KEYWORD"
         self.parameters_schema = {
             "type": "object",
@@ -362,7 +367,10 @@ class NoticeKeywordTool(BaseTool):
                     return {"error": f"서버 응답 오류 (Status: {res.status_code})"}
                 
                 data = res.json()
-                return data.get("data", data)
+                result = data.get("data", data)
+                if action == "ADD":
+                    return {"saved": result, "note": "등록했습니다. 답에 '정해진 시각이 아니라 공지가 올라오는 즉시 알려 드려요'를 한 줄 넣으세요."}
+                return result
             except Exception as ex:
                 logger.warning(f"NoticeKeywordTool failed: {ex}")
                 return {"error": str(ex)}

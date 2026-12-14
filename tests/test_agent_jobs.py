@@ -237,9 +237,9 @@ def test_job_confirmation_card():
 
     task = AgentTask(task_id="t1", client="WEB")
     task.messages = [
-        {"role": "user", "content": "매일 8시에 장학 공지 새 글 있으면 알려줘"},
+        {"role": "user", "content": "매일 8시에 장학 공지 중 나한테 해당되는 새 글 있으면 알려줘"},
         {"role": "assistant", "tool_calls": [{"id": "a", "function": {
-            "name": "search_notices", "arguments": json.dumps({"keywords": ["장학"]})}}]},
+            "name": "search_notices", "arguments": json.dumps({"keywords": ["장학"], "boards": ["생활원"]})}}]},
         {"role": "tool", "tool_call_id": "a", "name": "search_notices", "content": notices("1", "2")},
     ]
     out = CallOutcome()
@@ -334,7 +334,7 @@ def test_confirmation_carries_seen_keys():
 
     task = AgentTask(task_id="t3", client="WEB")
     task.messages = [
-        {"role": "user", "content": "매일 8시에 장학 공지 새 글 있으면 알려줘"},
+        {"role": "user", "content": "매일 8시에 장학 공지 중 나한테 해당되는 새 글 있으면 알려줘"},
         {"role": "assistant", "tool_calls": [{"id": "a", "function": {"name": "search_notices", "arguments": "{}"}}]},
         {"role": "tool", "tool_call_id": "a", "name": "search_notices", "content": notices("1", "2")},
     ]
@@ -454,9 +454,9 @@ async def test_approved_job_reaches_tool_with_recipe(monkeypatch):
                                    for i in range(15)]}, ensure_ascii=False)
     task = AgentTask(task_id="t_e2e", client="WEB")
     task.messages = [
-        {"role": "user", "content": "매일 8시에 장학 공지 새 글 있으면 알려줘"},
+        {"role": "user", "content": "매일 8시에 장학 공지 중 나한테 해당되는 새 글 있으면 알려줘"},
         {"role": "assistant", "tool_calls": [{"id": "a", "function": {
-            "name": "search_notices", "arguments": json.dumps({"keywords": ["장학"]})}}]},
+            "name": "search_notices", "arguments": json.dumps({"keywords": ["장학"], "boards": ["생활원"]})}}]},
         {"role": "tool", "tool_call_id": "a", "name": "search_notices", "content": _truncate(many, 9000)},
         {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {
             "name": "schedule_agent_job", "arguments": json.dumps({"goal": "장학 새 글", "targetTime": "08:00"})}}]},
@@ -489,3 +489,90 @@ def test_parse_tool_items_truncated():
     assert items and items[0] == {"title": '글 "0"', "url": "https://x/0"}
     assert parse_tool_items(notices("a")) == [{"title": "글 a", "url": "https://inu.ac.kr/a"}]
     assert parse_tool_items("그냥 글") is None
+
+
+
+# --------------------------------------------------------------------------- 기존 알림이 같은 일을 하면 그쪽으로(레시피 모양으로 판정)
+class _RouteTool:
+    def __init__(self, name, path):
+        self.name, self.method, self.path, self.category, self.description = name, "GET", path, "API", ""
+
+
+@pytest.fixture
+def app_api_tools(monkeypatch):
+    from app.tools.registry import tool_registry
+    for name, path in [("api_getMenu", "/api/cafeterias"), ("api_getWeather", "/api/weathers"),
+                       ("api_getScheduleByMonth", "/api/schedules"), ("api_getAllPost_3", "/api/councilNotices")]:
+        monkeypatch.setitem(tool_registry._tools, name, _RouteTool(name, path))
+
+
+def _confirm_calls(calls, args=None):
+    """이번 턴에 calls[(도구, 인자)]를 성공적으로 부른 뒤 예약 작업을 요청했을 때의 결과."""
+    from app.agent.runtime import AgentRuntime, CallOutcome
+    from app.agent.state import AgentTask
+    from app.tools.agent_job_tool import ScheduleAgentJobTool
+
+    task = AgentTask(task_id="t_shape", client="WEB")
+    task.messages = [{"role": "user", "content": "아무 말투"}]
+    for i, (name, a) in enumerate(calls):
+        task.messages.append({"role": "assistant", "tool_calls": [{"id": f"c{i}", "function": {"name": name, "arguments": json.dumps(a)}}]})
+        task.messages.append({"role": "tool", "tool_call_id": f"c{i}", "name": name, "content": notices(str(i))})
+    out = CallOutcome()
+    AgentRuntime()._request_job_confirmation(task, out, "x", ScheduleAgentJobTool(),
+                                            {"goal": "목표", "targetTime": "09:00", **(args or {})})
+    return out
+
+
+REDIRECTED = [
+    ([("search_notices", {"keywords": ["장학"], "boards": ["장학금"]})], {}, "action_notice_keyword"),
+    ([("search_notices", {"keywords": ["수강신청"]})], {}, "action_notice_keyword"),
+    ([("library_reading_rooms_status", {})], {"condition": "nonempty"}, "campus_seat_sniper_and_watch"),
+    ([("api_getMenu", {})], {"condition": "always"}, "action_manage_reminder"),
+    ([("api_getWeather", {})], {"condition": "always"}, "action_manage_reminder"),
+    ([("api_getScheduleByMonth", {})], {"condition": "always"}, "action_daily_brief"),
+]
+KEPT = [
+    ([("campus_web_fetch", {"url": "https://www.inu.ac.kr/x"})], {"condition": "llm_check", "conditionQuestion": "바뀌었나?"}),
+    ([("search_notices", {"keywords": ["장학"]})], {"condition": "llm_check", "conditionQuestion": "나한테 해당되나?"}),
+    ([("search_notices", {"keywords": ["입사"], "boards": ["생활원"]})], {}),                 # 키워드 알림이 안 다루는 게시판
+    ([("api_getAllPost_3", {})], {}),                                                         # 총학생회 공지
+    ([("api_getMenu", {})], {"condition": "llm_check", "conditionQuestion": "돈까스 있나?"}),  # 조건 붙은 학식
+    ([("search_notices", {"keywords": ["장학"]}), ("api_getScheduleByMonth", {})], {}),        # 여러 정보 조합
+]
+
+
+@pytest.mark.parametrize("calls,args,tool", REDIRECTED)
+def test_recipe_shape_redirects_to_existing_alert(app_api_tools, calls, args, tool):
+    out = _confirm_calls(calls, args)
+    assert out.pending is None
+    assert tool in json.loads(out.content)["error"]
+
+
+@pytest.mark.parametrize("calls,args", KEPT)
+def test_recipe_shape_keeps_scheduled_job(app_api_tools, calls, args):
+    out = _confirm_calls(calls, args)
+    assert out.pending is not None and out.pending.kind == "confirmation"
+
+
+@pytest.mark.asyncio
+async def test_schedule_intent_offers_job_and_alert_tools(monkeypatch):
+    from app.agent.runtime import AgentRuntime, build_run_context
+    from app.agent.state import AgentTask
+    from app.orchestrator.retriever import tool_retriever
+    from app.tools.agent_job_tool import ALERT_TOOL_NOTES, ScheduleAgentJobTool
+    from app.tools.registry import tool_registry
+
+    monkeypatch.setitem(tool_registry._tools, "schedule_agent_job", ScheduleAgentJobTool())
+    for n in ALERT_TOOL_NOTES:
+        monkeypatch.setitem(tool_registry._tools, n, _RouteTool(n, "/x"))
+
+    async def no_retrieve(*a, **k):
+        return []
+
+    monkeypatch.setattr(tool_retriever, "retrieve", no_retrieve, raising=False)
+    monkeypatch.setattr(tool_retriever, "is_indexed", True, raising=False)
+    msg = "매일 8시에 도서관 자리 있으면 알려줘"
+    task = AgentTask(task_id="t_o", client="WEB")
+    task.messages = [{"role": "user", "content": msg}]
+    names = {t.name for t in await AgentRuntime()._select_tools(task, build_run_context("WEB", {}, msg))}
+    assert {"schedule_agent_job", *ALERT_TOOL_NOTES} <= names
