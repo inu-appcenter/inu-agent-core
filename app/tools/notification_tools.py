@@ -38,7 +38,7 @@ class ManageReminderTool(BaseTool):
     """
     def __init__(self):
         self.name = "action_manage_reminder"
-        self.description = "특정 시각에 캠퍼스 정보(학식, 날씨, 버스 등)를 보내는 맞춤 푸시 알림을 생성, 조회, 수정, 삭제합니다."
+        self.description = "특정 시각에 캠퍼스 정보(학식, 날씨, 버스 등)를 보내는 맞춤 푸시 알림을 생성, 조회, 수정, 삭제합니다. '평일 11시 반에 학식 알려줘', '매일 아침 날씨 알려줘'처럼 고정 정보를 정해진 시각에 매번 보내는 요청은 예약 작업이 아니라 이 도구를 쓰세요."
         self.category = "REMINDER"
         self.parameters_schema = {
             "type": "object",
@@ -171,7 +171,7 @@ class DailyBriefTool(BaseTool):
     """
     def __init__(self):
         self.name = "action_daily_brief"
-        self.description = "매일 아침 시간표 및 학사일정을 요약해 보내주는 데일리 브리프의 수신 시각, On/Off, 일정 범위를 조회하거나 변경합니다."
+        self.description = "매일 아침 시간표 및 학사일정을 요약해 보내주는 데일리 브리프의 수신 시각, On/Off, 일정 범위를 조회하거나 변경합니다. '매일 아침 오늘 일정 정리해줘' 같은 요청은 예약 작업이 아니라 이 도구로 켜세요."
         self.category = "DAILY_BRIEF"
         self.parameters_schema = {
             "type": "object",

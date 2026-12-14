@@ -562,3 +562,66 @@ async def test_tool_offer_follows_intent(monkeypatch):
         names[msg] = {t.name for t in tools}
     assert "action_notice_keyword" in names[SIMPLE[0]] and "schedule_agent_job" not in names[SIMPLE[0]]
     assert "schedule_agent_job" in names[JOBS[1]]
+
+
+# --------------------------------------------------------------------------- 기존 알림 도구로 보내기
+ROUTED = {
+    "매일 오전 9시에 장학 공지 새 글 있으면 알려줘": "action_notice_keyword",
+    "도서관 제1열람실 자리 나면 알려줘": "campus_seat_sniper_and_watch",
+    "매일 8시에 스터디룸 비면 알려줘": "campus_seat_sniper_and_watch",
+    "평일 11시 반에 학식 알려줘": "action_manage_reminder",
+    "매일 아침 7시에 날씨 알려줘": "action_manage_reminder",
+    "매일 아침 오늘 일정 정리해줘": "action_daily_brief",
+}
+STAYS_JOB = [
+    "매일 아침 8시에 학교 홈페이지 장학 페이지 바뀌면 알려줘",
+    "매일 8시에 장학 공지 중 나한테 해당되는 것만 알려줘",
+    "매일 9시에 총학생회 공지 새 글 있으면 알려줘",
+    "매일 11시에 학식 메뉴에 돈까스 있으면 알려줘",
+]
+
+
+@pytest.mark.parametrize("message,tool", list(ROUTED.items()))
+def test_alert_tool_routing(message, tool):
+    from app.tools.agent_job_tool import alert_tool_for
+    assert alert_tool_for(message) == tool
+    out = _confirm(message)
+    assert out.pending is None and tool in json.loads(out.content)["error"]
+
+
+@pytest.mark.parametrize("message", STAYS_JOB)
+def test_requests_that_stay_scheduled_jobs(message):
+    from app.tools.agent_job_tool import alert_tool_for
+    assert alert_tool_for(message) is None
+    out = _confirm(message)
+    assert out.pending is not None and out.pending.kind == "confirmation"
+
+
+@pytest.mark.asyncio
+async def test_seat_and_fixed_info_do_not_offer_job_tool(monkeypatch):
+    from app.agent.runtime import AgentRuntime, build_run_context
+    from app.agent.state import AgentTask
+    from app.orchestrator.retriever import tool_retriever
+    from app.tools.agent_job_tool import ScheduleAgentJobTool
+    from app.tools.registry import tool_registry
+
+    class _T:
+        def __init__(self, name):
+            self.name, self.category, self.description = name, "X", ""
+
+    monkeypatch.setitem(tool_registry._tools, "schedule_agent_job", ScheduleAgentJobTool())
+    for n in set(ROUTED.values()):
+        monkeypatch.setitem(tool_registry._tools, n, _T(n))
+
+    async def no_retrieve(*a, **k):
+        return []
+
+    monkeypatch.setattr(tool_retriever, "retrieve", no_retrieve, raising=False)
+    monkeypatch.setattr(tool_retriever, "is_indexed", True, raising=False)
+    runtime = AgentRuntime()
+    for msg, tool in ROUTED.items():
+        task = AgentTask(task_id="t_r", client="WEB")
+        task.messages = [{"role": "user", "content": msg}]
+        names = {t.name for t in await runtime._select_tools(task, build_run_context("WEB", {}, msg))}
+        assert "schedule_agent_job" not in names, msg
+        assert tool in names, msg

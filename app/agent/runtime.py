@@ -90,8 +90,9 @@ from app.tools.registry import tool_registry
 from app.tools.agent_job_tool import (
     SCHEDULE_AGENT_JOB,
     SCHEDULE_INTENT_RE,
+    ALERT_TOOL_NOTES,
+    alert_tool_for,
     is_notice_only_recipe,
-    is_simple_notice_keyword_request,
 )
 from app.agent.jobs.recipe import RecipeError, build_recipe, describe_condition, describe_steps, successful_calls
 
@@ -1379,13 +1380,14 @@ class AgentRuntime:
         except RecipeError as e:
             outcome.content = json.dumps({"error": f"예약 작업을 만들 수 없습니다: {e}"}, ensure_ascii=False)
             return
-        if is_notice_only_recipe(recipe) and is_simple_notice_keyword_request(task.latest_user_message() or ""):
+        alert_tool = alert_tool_for(task.latest_user_message() or "")
+        if alert_tool:
             kws = next((st.args.get("keywords") for st in recipe.steps if st.args.get("keywords")), None) or []
+            note = ALERT_TOOL_NOTES[alert_tool]
+            if alert_tool == "action_notice_keyword" and kws:
+                note += f" 키워드 예: {', '.join(map(str, kws[:3]))}"
             outcome.content = json.dumps({
-                "error": "이 요청은 예약 작업이 아니라 공지 키워드 알림으로 등록하세요.",
-                "note": "action_notice_keyword(action=ADD)로 키워드를 등록하세요"
-                        + (f"(예: {', '.join(map(str, kws[:3]))})" if kws else "")
-                        + ". 키워드 알림은 공지가 올라오는 즉시 오므로, 답에 '정해진 시각이 아니라 올라오는 즉시 알려 드려요'를 한 줄 넣으세요.",
+                "error": f"이 요청은 예약 작업이 아니라 {alert_tool}로 처리하세요.", "note": note,
             }, ensure_ascii=False)
             return
         bound = {k: v for k, v in args.items() if k != "recipe"}
@@ -2072,9 +2074,10 @@ class AgentRuntime:
         for name in ALWAYS_AVAILABLE_TOOLS:
             add(tool_registry.get_tool(name))
         latest = task.latest_user_message() or ""
-        if is_simple_notice_keyword_request(latest) and SCHEDULE_INTENT_RE.search(latest):
-            # 공지 키워드 조건 하나뿐: 수집 즉시 보내는 키워드 알림으로(예약 작업 도구는 내놓지 않는다)
-            add(_exact_tool("action_notice_keyword"))
+        alert_tool = alert_tool_for(latest)
+        if alert_tool:
+            # 기존 알림(키워드·좌석 감시·루틴·데일리 브리프)이 더 알맞다: 예약 작업 도구는 내놓지 않는다
+            add(_exact_tool(alert_tool))
         elif SCHEDULE_INTENT_RE.search(latest):
             add(_exact_tool(SCHEDULE_AGENT_JOB))
         selected = [t for t in selected if t.name not in hidden]
