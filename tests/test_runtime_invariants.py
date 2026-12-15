@@ -11,6 +11,7 @@
 7. 출력 경계 정제 (내부 도구명 치환, 시스템 프롬프트 유출 차단)
 """
 import json
+from datetime import date, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -145,12 +146,13 @@ async def test_manage_reminder_create_includes_target_date_and_checks_empty_data
     mock_client.__aenter__.return_value = mock_client
     mock_client.post.return_value = mock_resp
 
+    future_date = (date.today() + timedelta(days=7)).isoformat()
     with patch("app.tools.notification_tools.httpx.AsyncClient", return_value=mock_client):
         res = await tool.execute(
             {
                 "action": "CREATE",
                 "targetTime": "09:00",
-                "targetDate": "2026-12-15",
+                "targetDate": future_date,
                 "repeatType": "ONCE",
                 "targetTool": "CAFETERIA",
                 "title": "QA 확인",
@@ -159,19 +161,20 @@ async def test_manage_reminder_create_includes_target_date_and_checks_empty_data
         )
     assert res["persisted"] is False
     posted_json = mock_client.post.call_args.kwargs["json"]
-    assert posted_json["targetDate"] == "2026-12-15"
-    assert '"targetDate": "2026-12-15"' in posted_json["toolParamsJson"]
+    assert posted_json["targetDate"] == future_date
+    assert f'"targetDate": "{future_date}"' in posted_json["toolParamsJson"]
 
 
 def test_describe_arguments_humanizes_values_and_hides_raw_json():
     tool = ManageReminderTool()
+    future_date = (date.today() + timedelta(days=7)).isoformat()
     details = describe_arguments(
         tool,
         {
             "action": "CREATE",
             "repeatType": "ONCE",
             "targetTime": "09:00",
-            "targetDate": "2026-12-15",
+            "targetDate": future_date,
             "targetTool": "CAFETERIA",
             "toolParams": {"stopName": "하교 셔틀"},
             "schedulesJson": "[{\"time\":\"09:00\"}]",
@@ -181,7 +184,7 @@ def test_describe_arguments_humanizes_values_and_hides_raw_json():
     assert labels["작업"] == "생성"
     assert labels["반복"] == "1회"
     assert labels["알림 내용"] == "학식"
-    assert labels["실행 날짜"] == "2026-12-15"
+    assert labels["실행 날짜"] == future_date
     assert "toolParams" not in labels
     assert "schedulesJson" not in labels
 
@@ -253,12 +256,13 @@ async def test_manage_reminder_once_defaults_to_personal_reminder_and_korean_lab
     mock_client.__aenter__.return_value = mock_client
     mock_client.post.return_value = mock_resp
 
+    future_date = (date.today() + timedelta(days=7)).isoformat()
     with patch("app.tools.notification_tools.httpx.AsyncClient", return_value=mock_client):
         res = await tool.execute(
             {
                 "action": "CREATE",
                 "targetTime": "09:00",
-                "targetDate": "2026-12-15",
+                "targetDate": future_date,
                 "repeatType": "ONCE",
                 "title": "QA 테스트 확인",
             },
