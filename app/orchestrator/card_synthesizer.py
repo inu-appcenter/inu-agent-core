@@ -229,11 +229,17 @@ class CardSynthesizer:
             return None
 
         items: List[ListItem] = []
+        tag_map = {
+            "LAW": "공식학칙",
+            "ADMIN": "공식FAQ",
+            "STATIC": "학교안내",
+        }
         for cit in citations[:4]:
             if isinstance(cit, dict):
                 title = cit.get("title") or "인천대학교 공식 공지/학칙 원문"
                 url = cit.get("url", "https://www.inu.ac.kr")
-                tag = "공식학칙" if cit.get("type") == "LAW" else "공지출처"
+                cit_type = str(cit.get("type") or "").upper()
+                tag = tag_map.get(cit_type, "공지출처")
                 items.append(
                     ListItem(
                         title=title,
@@ -244,9 +250,9 @@ class CardSynthesizer:
                 )
 
         return ListCard(
-            title="📜 INUChat 학사 지식베이스 공식 출처 (Citations)",
+            title="📜 INUChat 공식 출처 (학칙·공지·FAQ)",
             items=items,
-            footer_text="인천대학교 공식 규정집 및 학사 공지 원문을 기반으로 검증되었습니다.",
+            footer_text="인천대학교 공식 학칙·공지·FAQ 지식베이스 원문 기준",
         )
 
     @classmethod
