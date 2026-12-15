@@ -214,3 +214,83 @@ def test_law_only_search_also_reads_guidance_pages():
 
     assert _sources({"sources": ["law"]}) == ["law", "static"]
     assert _sources({"sources": ["notice"]}) == ["notice"]
+
+
+def test_dorm_and_campus_synonyms_expand():
+    from app.agent.knowledge_search import expand_query
+
+    assert "제2기숙사" in expand_query("2기숙사 택배실 어디야?")
+    assert "고장신고" in expand_query("기숙사 고장 신고 방법")
+    assert "Wi-Fi" in expand_query("학교 와이파이 비밀번호")
+
+
+def test_search_knowledge_fallback_forwards_context(monkeypatch):
+    import asyncio
+    import httpx
+    from app.agent.knowledge_search import KnowledgeSearcher
+    from app.tools.inuchat import InuAiKnowledgeTool
+
+    captured = {}
+
+    class _FakeResp:
+        status_code = 503
+
+    class _FakeClient:
+        async def post(self, url, json=None, headers=None, timeout=None):
+            return _FakeResp()
+
+    async def _fake_execute(self, params, context=None):
+        captured["params"] = params
+        captured["context"] = context
+        return {"success": True, "data": {"rag_answer": "기숙사 택배실 안내", "citations": []}}
+
+    monkeypatch.setattr(InuAiKnowledgeTool, "execute", _fake_execute)
+    searcher = KnowledgeSearcher(client=_FakeClient(), base_url="http://ai.local", api_key="k")
+    raw = asyncio.run(
+        searcher.search(
+            {"queries": ["2기숙사 택배실"]},
+            context={"inuchat_history": [{"role": "user", "content": "2기숙사야"}], "session_id": "task_1"},
+        )
+    )
+    assert '"fallback": true' in raw
+    assert captured["context"]["session_id"] == "task_1"
+    assert captured["context"]["inuchat_history"][0]["content"] == "2기숙사야"
+
+
+def test_format_results_injects_rule_guide_only_for_law_or_admin():
+    from app.agent.knowledge_search import format_results
+
+    law_out = format_results(
+        {"results": [{"id": "K1", "source": "law", "title": "제23조", "text": "휴학 규정"}]}
+    )
+    assert "rule_guide" in law_out
+    assert "admin(학교 등록 실무 기준)" in law_out["rule_guide"]
+
+    admin_out = format_results(
+        {"results": [{"id": "K1", "source": "admin", "title": "택배 FAQ", "text": "지하 1층"}]}
+    )
+    assert "rule_guide" in admin_out
+
+    notice_out = format_results(
+        {"results": [{"id": "K1", "source": "notice", "title": "일반 공지", "text": "행사 안내"}]}
+    )
+    assert "rule_guide" not in notice_out
+
+
+def test_format_results_adds_followup_hint_on_truncation_or_cross_ref():
+    from app.agent.knowledge_search import format_results
+
+    trunc_out = format_results(
+        {"results": [{"id": "K1", "source": "notice", "title": "장학", "text": "긴 내용 …(생략)"}]}
+    )
+    assert "followup_hint" in trunc_out
+
+    xref_out = format_results(
+        {"results": [{"id": "K1", "source": "law", "title": "제10조", "text": "별표 1 및 제22조에 따른다."}]}
+    )
+    assert "followup_hint" in xref_out
+
+    plain_out = format_results(
+        {"results": [{"id": "K1", "source": "notice", "title": "단순 안내", "text": "평일 9시~18시 운영"}]}
+    )
+    assert "followup_hint" not in plain_out
