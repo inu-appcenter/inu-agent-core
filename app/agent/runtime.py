@@ -18,6 +18,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 from dataclasses import dataclass, field
 import asyncio
 import difflib
+import inspect
 import json
 import re
 import time
@@ -123,7 +124,7 @@ MAX_TOOL_RESULT_CHARS = 6000
 FULL_LIST_RESULT_CHARS = 14000  # 시간표·성적 전체(app.tools.openapi.FULL_LIST_TOOLS)
 GRADE_RESULT_CHARS = 12000  # 성적·취득학점 종합 조회(요약+졸업요건+학기별+과목별)
 NOTICE_RESULT_CHARS = 9000  # 공지 검색은 본문 몇 개를 함께 돌려주므로 조금 더 길게 둔다
-KNOWLEDGE_RESULT_CHARS = 9000  # 학칙·규정 근거 조각 최대 15개
+KNOWLEDGE_RESULT_CHARS = 16000  # 학칙·규정 근거 조각 최대 15개 + 판정 체크리스트/힌트
 BROWSER_RESULT_CHARS = 9000   # 페이지 스냅샷 (본문 + 요소 목록)
 MAX_PROMPT_MESSAGES = 60      # 프롬프트에 넣는 최근 메시지 수
 MAX_STORED_MESSAGES = 120
@@ -151,6 +152,59 @@ def _hidden_legacy_tools() -> set:
     if knowledge_search_enabled():
         return HIDDEN_LEGACY_TOOLS | KNOWLEDGE_LEGACY_TOOLS
     return HIDDEN_LEGACY_TOOLS
+
+def _extract_anonymized_academic_context(task: AgentTask) -> Dict[str, Any]:
+    """task.messages 내 학적/성적 도구 결과에서 비식별 학적 정보만 추출한다 (PII 제외)."""
+    allowed_keys = ("entryYear", "departmentName", "enrollmentStatus", "acquiredCredits", "gradeAverage")
+    extracted: Dict[str, Any] = {}
+    academic_tools = {
+        "action_portal_get_academic_record",
+        "action_portal_get_grade_report",
+        "PORTAL_GET_ACADEMIC_RECORD",
+        "PORTAL_GET_GRADE_REPORT",
+    }
+    for msg in reversed(task.messages):
+        if msg.get("role") != "tool" or msg.get("name") not in academic_tools:
+            continue
+        raw = msg.get("content")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            candidates = [parsed]
+            if isinstance(parsed.get("data"), dict):
+                candidates.append(parsed["data"])
+            if isinstance(parsed.get("computedTotals"), dict):
+                candidates.append(parsed["computedTotals"])
+            for cand in candidates:
+                for key in allowed_keys:
+                    if key not in extracted and cand.get(key) not in (None, ""):
+                        extracted[key] = cand[key]
+        if len(extracted) == len(allowed_keys):
+            break
+    return extracted
+
+
+def _extract_inuchat_history(task: AgentTask, limit: int = 6) -> List[Dict[str, str]]:
+    """현재 마지막 user 발화를 제외한 최근 대화(user/assistant)를 추출한다."""
+    msgs: List[Dict[str, str]] = []
+    last_user_idx = -1
+    for idx in range(len(task.messages) - 1, -1, -1):
+        if task.messages[idx].get("role") == "user":
+            last_user_idx = idx
+            break
+    for idx, msg in enumerate(task.messages):
+        if idx == last_user_idx:
+            continue
+        role = msg.get("role")
+        content = msg.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            msgs.append({"role": role, "content": content.strip()})
+    return msgs[-limit:]
+
 
 _STUDENT_ID_RE = re.compile(r"\b(?:19|20)\d{7}\b")
 
@@ -1428,7 +1482,14 @@ class AgentRuntime:
                                    status_category="INU_AI_KNOWLEDGE", status_state="running")
             logger.info(f"[AGENT] search_knowledge args={json.dumps(args, ensure_ascii=False)[:300]}")
             try:
-                raw = await search_knowledge(args)
+                inuchat_ctx = {
+                    "inuchat_history": _extract_inuchat_history(task),
+                    "session_id": task.task_id,
+                }
+                if "context" in inspect.signature(search_knowledge).parameters:
+                    raw = await search_knowledge(args, context=inuchat_ctx)
+                else:
+                    raw = await search_knowledge(args)
                 outcome.content = enrich_tool_observation(
                     SEARCH_KNOWLEDGE, args, _truncate(raw, KNOWLEDGE_RESULT_CHARS)
                 )
@@ -1729,14 +1790,21 @@ class AgentRuntime:
         dispatched = None
         args = _fix_said_weekday_arg(task, args)
 
+        call_exec_ctx = dict(rt.exec_context or {})
+        call_academic_ctx: Dict[str, Any] = {}
+        if str(getattr(tool, "category", "")).upper() == "INU_AI_KNOWLEDGE":
+            call_academic_ctx = _extract_anonymized_academic_context(task)
+            call_exec_ctx["inuchat_history"] = _extract_inuchat_history(task)
+            call_exec_ctx["session_id"] = task.task_id
+
         async for res in orchestrator._execute_tool(
             tool=tool,
             tool_args=args,
             request=request,
-            exec_context=rt.exec_context,
+            exec_context=call_exec_ctx,
             emitted_cards=set(),
             emitted_actions=set(),
-            academic_context={},
+            academic_context=call_academic_ctx,
         ):
             event, summary = res[0], res[1]
             raw = res[4] if len(res) > 4 else None
@@ -2229,6 +2297,12 @@ class AgentRuntime:
             ("휴학", "복학", "복수전공", "부전공", "전과", "제적", "학칙", "학사규정", "수강포기"): [
                 "inuai_knowledge_search",
                 "api_inu_ai_knowledge",
+            ],
+            ("기숙사", "생활원", "생활관", "통금", "벌점", "상점", "입사", "퇴사", "택배실", "세탁실", "고장신고", "btl", "룸메이트"): [
+                "inuai_knowledge_search",
+            ],
+            ("학생증", "와이파이", "wifi", "주차", "증명서", "셔틀", "보건실", "분실물", "복사", "프린트", "교환학생", "계절학기"): [
+                "inuai_knowledge_search",
             ],
             ("내 좌석", "내 열람실", "좌석 남은", "좌석 연장", "자리 연장", "배정된 좌석", "이용 중인 좌석", "좌석 반납", "퇴실"): [
                 "action_lib_get_my_seat",
