@@ -12,13 +12,40 @@ from app.core.config import settings
 from app.core.logging import logger
 
 
+HISTORY_MAX_MESSAGES = 6
+HISTORY_MAX_CHARS = 300
+
+
 class InuAiKnowledgeTool(BaseTool):
     def __init__(self, base_url: Optional[str] = None):
         self.name = "inuai_knowledge_search"
-        self.description = "인천대학교 공식 학칙, 학사 규정, 졸업 요건, 복수전공/부전공/전과 기준, 휴학/복학/학사경고, 장학금 규정 및 상세 공지사항 RAG 검색"
+        self.description = (
+            "인천대학교 공식 학칙·학사 규정·졸업 요건·복수전공/전과·휴학/복학·장학금 규정, "
+            "생활원(기숙사) 규정·생활수칙·FAQ·공지, 캠퍼스 생활 FAQ 및 상세 공지사항 RAG 검색"
+        )
         self.category = "INU_AI_KNOWLEDGE"
         self.base_url = base_url or settings.INUCHAT_BASE_URL
         self.endpoint = f"{self.base_url.rstrip('/')}/inuchat/chat"
+
+    def _normalize_history(self, raw_history: Any) -> List[Dict[str, str]]:
+        if not isinstance(raw_history, list):
+            return []
+        normalized: List[Dict[str, str]] = []
+        for item in raw_history[-HISTORY_MAX_MESSAGES:]:
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            if not isinstance(content, str):
+                continue
+            content = content.strip()
+            if not content:
+                continue
+            if len(content) > HISTORY_MAX_CHARS:
+                content = content[:HISTORY_MAX_CHARS] + "..."
+            raw_role = str(item.get("role") or "user").strip().lower()
+            role = "assistant" if raw_role in {"assistant", "model", "bot"} else "user"
+            normalized.append({"role": role, "content": content})
+        return normalized
 
     def get_schema(self) -> Dict[str, Any]:
         return {
@@ -40,16 +67,23 @@ class InuAiKnowledgeTool(BaseTool):
         }
 
     async def execute(self, params: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        question = params.get("question") or (context or {}).get("query") or ""
+        ctx = context or {}
+        question = params.get("question") or ctx.get("query") or ""
         if not question:
             return {"success": False, "error": "No question provided"}
 
-        logger.info(f"Calling InuChat RAG Knowledge Tool for: '{question[:50]}'")
+        history = self._normalize_history(ctx.get("inuchat_history") or ctx.get("history"))
+        session_id = ctx.get("session_id")
+        payload: Dict[str, Any] = {"question": question, "history": history}
+        if session_id:
+            payload["sessionId"] = str(session_id)
+
+        logger.info(f"Calling InuChat RAG Knowledge Tool for: '{question[:50]}' (history={len(history)})")
         try:
             async with httpx.AsyncClient(timeout=18.0) as client:
                 resp = await client.post(
                     self.endpoint,
-                    json={"question": question, "history": []},
+                    json=payload,
                     headers={"X-Guest-Device-Id": "agent-core"},
                 )
                 if resp.status_code == 200:
@@ -77,18 +111,25 @@ class InuAiKnowledgeTool(BaseTool):
         Stream response tokens directly from InuChat /inuchat/chat for 0ms latency direct pass-through.
         Yields tuple: (token: str, is_done: bool, accumulated_text: str, citations: List[Dict[str, str]])
         """
-        question = params.get("question") or (context or {}).get("query") or ""
+        ctx = context or {}
+        question = params.get("question") or ctx.get("query") or ""
         if not question:
             return
 
-        logger.info(f"Stream calling InuChat RAG Knowledge Tool for: '{question[:50]}'")
+        history = self._normalize_history(ctx.get("inuchat_history") or ctx.get("history"))
+        session_id = ctx.get("session_id")
+        payload: Dict[str, Any] = {"question": question, "history": history}
+        if session_id:
+            payload["sessionId"] = str(session_id)
+
+        logger.info(f"Stream calling InuChat RAG Knowledge Tool for: '{question[:50]}' (history={len(history)})")
         accumulated = []
         try:
             async with httpx.AsyncClient(timeout=28.0) as client:
                 async with client.stream(
                     "POST",
                     self.endpoint,
-                    json={"question": question, "history": []},
+                    json=payload,
                     headers={"X-Guest-Device-Id": "agent-core"},
                 ) as resp:
                     if resp.status_code != 200:
@@ -181,12 +222,12 @@ class InuAiKnowledgeTool(BaseTool):
                 return clean_cand
 
         # 도메인/경로 기반 구체적 출처 표기
+        if "/sites/dorm" in url or "/dorm/" in url or "/bbs/dorm/" in url or "dorm.inu.ac.kr" in url:
+            return "생활원(기숙사) 공지 및 안내"
         if "inu.ac.kr" in url:
             if "1560" in url or "rule" in url or "subview.do" in url:
                 return "인천대학교 학칙 및 규정집 원문"
             return "인천대학교 학사 공지사항"
-        elif "dorm.inu.ac.kr" in url:
-            return "생활관(기숙사) 공지사항"
 
         return "관련 공지 원문"
 

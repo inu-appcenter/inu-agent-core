@@ -978,7 +978,10 @@ class AgentOrchestrator:
                     status_category="INU_AI_KNOWLEDGE",
                     status_state="running",
                 )
-                async for token, is_done, full_acc, citations in inuchat_tool.stream_execute({"question": inu_question}):
+                async for token, is_done, full_acc, citations in inuchat_tool.stream_execute(
+                    {"question": inu_question},
+                    context={"history": request.history, "session_id": request.session_id},
+                ):
                     if token:
                         tokens_emitted += 1
                         yield AgentStreamEvent(event_type="TOKEN", content=token)
@@ -2160,7 +2163,8 @@ class AgentOrchestrator:
                 None,
             )
 
-            clean_msg = sanitize_text(request.message)
+            raw_question = str((tool_args or {}).get("question") or "").strip() or request.message
+            clean_msg = sanitize_text(raw_question)
             inu_q = clean_msg
             if academic_context:
                 ac_parts = []
@@ -2180,8 +2184,14 @@ class AgentOrchestrator:
             status_state = "completed"
             status_title = f"{tool_display_name} 확인 완료"
 
+            inuchat_ctx = dict(exec_context or {})
+            if request.history and not inuchat_ctx.get("inuchat_history"):
+                inuchat_ctx["inuchat_history"] = request.history
+            if request.session_id and not inuchat_ctx.get("session_id"):
+                inuchat_ctx["session_id"] = request.session_id
+
             try:
-                res = await tool.execute({"question": inu_q}, exec_context)
+                res = await tool.execute({"question": inu_q}, inuchat_ctx)
                 if isinstance(res, dict) and res.get("success") and res.get("data"):
                     rag_data = res.get("data", {})
                     rag_answer = rag_data.get("rag_answer", "")

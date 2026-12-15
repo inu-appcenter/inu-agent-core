@@ -29,6 +29,17 @@ DEFAULT_LIMIT = 8
 MAX_LIMIT = 15
 SOURCES = ("law", "notice", "static", "admin")
 
+LAW_ADMIN_RULE_GUIDE = (
+    "[학칙·실무 기준 판정 체크리스트]\n"
+    "1. admin(학교 등록 실무 기준)이 일반 조문보다 우선하나, 더 최근 당해 학기 공지가 동일 제도를 명시적으로 개정한 경우 최신 공지를 우선합니다.\n"
+    "2. 공지 유의사항·단서('단', '다만')·특별 신분 전용 제한이 본문 일반 허용보다 우선합니다(하위 세부 조건부 특례가 있으면 특례 우선).\n"
+    "3. 목적 자체가 규정상 불가하면 일반 신청 수단으로도 불가로 판정합니다.\n"
+    "4. 교육과정 표에서 지정 필수·선택 학점이 분리 규정된 경우 합산하고(단일 수치로 축소 금지), 총 졸업학점과 하위 영역 중복 합산 금지, 무단위 표 숫자는 제목 단위와 결합하며, 일반 학생 질의에 특수·계약 과정 수치를 섞지 마세요.\n"
+    "5. 수치 계산·환산 질문은 산출 과정을 먼저 전개한 뒤 최종 수치 결론을 제시하세요.\n"
+    "6. 근거 규정명과 조항 번호(예: 학칙 제OO조)를 본문에 정확히 인용하세요."
+)
+_CROSS_REF_RE = re.compile(r"(?:별표|시행세칙|제\s*\d+\s*조(?:의\s*\d+)?\s*(?:에\s*따|을\s*준용|규정에\s*의))")
+
 SOURCE_LABELS = {
     "law": "학칙·규정",
     "notice": "공지",
@@ -152,6 +163,13 @@ def format_results(payload: Dict[str, Any], today: Optional[date] = None) -> Dic
     result: Dict[str, Any] = {"count": len(evidence), "results": evidence}
     if evidence:
         result["cite_note"] = "답에 쓴 근거마다 cite 값을 그대로 출처로 옮겨 쓴다. 조문 번호·규정 이름을 바꾸거나 합치지 않는다."
+        if any(r.get("source") in {"law", "admin"} for r in evidence):
+            result["rule_guide"] = LAW_ADMIN_RULE_GUIDE
+        if any("…(생략)" in str(r.get("text") or "") or _CROSS_REF_RE.search(str(r.get("text") or "")) for r in evidence):
+            result["followup_hint"] = (
+                "일부 본문이 생략되었거나 다른 조문·별표를 참조하고 있습니다. "
+                "누락된 기준이나 별표·참조 조항이 필요하면 해당 조항명·별표명으로 search_knowledge를 1회 더 호출해 확인하세요."
+            )
     if any(r.get("expired") for r in evidence):
         result["expired_note"] = "expired: true인 근거는 지난 학기 기준이다. 쓰면 '지난 학기 기준'이라고 밝히고 이번 학기 공지(search_notices)로 확인한다."
     if not evidence:
@@ -175,12 +193,20 @@ class KnowledgeSearcher:
         async with httpx.AsyncClient(timeout=FETCH_TIMEOUT) as c:
             return await c.post(url, json=body, headers=headers)
 
-    async def _fallback(self, queries: List[str], reason: str) -> Dict[str, Any]:
+    async def _fallback(
+        self,
+        queries: List[str],
+        reason: str,
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         from app.tools.inuchat import InuAiKnowledgeTool
 
         logger.warning(f"[KNOWLEDGE] retrieve failed ({reason}); falling back to /inuchat/chat")
         try:
-            res = await InuAiKnowledgeTool(base_url=self.base_url).execute({"question": queries[0]})
+            res = await InuAiKnowledgeTool(base_url=self.base_url).execute(
+                {"question": queries[0]},
+                context=context,
+            )
         except Exception as e:  # 예비 경로도 실패하면 오류로 돌려준다
             res = {"success": False, "error": type(e).__name__}
         if not res.get("success"):
@@ -195,7 +221,7 @@ class KnowledgeSearcher:
             "citations": data.get("citations") or [],
         }
 
-    async def search(self, args: Dict[str, Any]) -> str:
+    async def search(self, args: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> str:
         queries = [expand_query(q) for q in _queries(args or {})]
         if not queries:
             return json.dumps({"error": "queries에 찾을 질문을 1~3개 넣으세요."}, ensure_ascii=False)
@@ -214,7 +240,10 @@ class KnowledgeSearcher:
                               ensure_ascii=False)
 
         if resp.status_code == 401 or resp.status_code >= 500:
-            return json.dumps(await self._fallback(queries, f"HTTP {resp.status_code}"), ensure_ascii=False)
+            return json.dumps(
+                await self._fallback(queries, f"HTTP {resp.status_code}", context=context),
+                ensure_ascii=False,
+            )
         if resp.status_code != 200:
             return json.dumps({"error": f"학칙·규정 검색 실패 (HTTP {resp.status_code})", "note": FAIL_NOTE},
                               ensure_ascii=False)
@@ -239,6 +268,11 @@ QUERY_SYNONYMS = (
     ("결석", "출석 수업시간 3분의 1"),
     ("최대 학점", "기준취득학점"),
     ("몇 학점까지", "기준취득학점"),
+    ("1기숙사", "제1기숙사"),
+    ("2기숙사", "제2기숙사"),
+    ("3기숙사", "제3기숙사"),
+    ("기숙사 고장", "생활원 시설 고장신고"),
+    ("와이파이", "무선랜 Wi-Fi"),
 )
 
 
@@ -247,17 +281,18 @@ def expand_query(query: str) -> str:
     return " ".join([query, *dict.fromkeys(extra)]) if extra else query
 
 
-async def search_knowledge(args: Dict[str, Any]) -> str:
-    return await KnowledgeSearcher().search(args)
+async def search_knowledge(args: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> str:
+    return await KnowledgeSearcher().search(args, context=context)
 
 
 def search_knowledge_schema() -> Dict[str, Any]:
     return {"type": "function", "function": {
         "name": SEARCH_KNOWLEDGE,
         "description": (
-            "인천대 학칙·학사 규정 조문, 졸업·휴학·복학·전과·복수전공·장학 기준, 공지 첨부 내용(표·PDF), 학교 안내 페이지에서 "
-            "질문에 맞는 근거 조각을 찾아 줍니다. 각 근거에는 출처 종류·제목·조문 또는 첨부 이름·날짜·URL이 붙어 나옵니다. "
-            "규정·자격·기준을 묻는 질문에 먼저 쓰세요. 최근 모집·신청 기간·마감은 search_notices로 찾으세요."
+            "인천대 학칙·학사 규정 조문, 졸업·휴학·복학·전과·복수전공·장학 기준, 생활원(기숙사) 규정·생활수칙·FAQ·공지, "
+            "캠퍼스 생활·시설 FAQ, 공지 첨부 내용(표·PDF), 학교 안내 페이지에서 질문에 맞는 근거 조각을 찾아 줍니다. "
+            "각 근거에는 출처 종류·제목·조문 또는 첨부 이름·날짜·URL이 붙어 나옵니다. "
+            "규정·자격·기준·기숙사/캠퍼스 FAQ를 묻는 질문에 먼저 쓰세요. 최근 모집·신청 기간·마감은 search_notices로 찾으세요."
         ),
         "parameters": {"type": "object", "properties": {
             "queries": {"type": "array", "items": {"type": "string"},
