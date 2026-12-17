@@ -4,12 +4,14 @@ Standard JSON-RPC 2.0 over HTTP and SSE transports.
 Exposes both Server-Direct Tools and On-Device Client Action Tools to MCP clients and AI servers.
 """
 from typing import Dict, Any, List, Optional
+import hmac
 import json
 import asyncio
 from uuid import uuid4
-from fastapi import APIRouter, Request, Query
+from fastapi import APIRouter, HTTPException, Request, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from app.core.config import settings
 from app.core.logging import logger
 from app.tools.registry import tool_registry
 from app.tools.action_tool import ClientActionTool
@@ -188,11 +190,16 @@ async def handle_jsonrpc_request(body: Dict[str, Any]) -> Dict[str, Any]:
                 }
         except Exception as e:
             logger.error(f"[MCP] Tool execution error for '{tool_name}': {e}", exc_info=True)
+            err_msg = (
+                "Error executing tool"
+                if (settings.APP_ENV == "production" and not settings.DEBUG)
+                else f"Error executing tool: {str(e)}"
+            )
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": f"Error executing tool: {str(e)}"}],
+                    "content": [{"type": "text", "text": err_msg}],
                     "isError": True,
                 }
             }
@@ -255,10 +262,22 @@ async def handle_jsonrpc_request(body: Dict[str, Any]) -> Dict[str, Any]:
         }
 
 
+def _check_mcp_auth(request: Request) -> None:
+    expected = settings.INU_INTERNAL_S2S_SECRET or ""
+    if not expected:
+        if settings.APP_ENV == "production":
+            raise HTTPException(status_code=403, detail="MCP requires INU_INTERNAL_S2S_SECRET in production")
+        return
+    given = request.headers.get("x-internal-secret", "")
+    if not given or not hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+
 @router.post("", summary="MCP JSON-RPC Endpoint")
 @router.post("/messages", summary="MCP Messages Endpoint (SSE transport target)")
 async def mcp_post(request: Request):
     """Direct POST handler for JSON-RPC 2.0 MCP requests."""
+    _check_mcp_auth(request)
     try:
         body = await request.json()
     except Exception as e:
@@ -277,6 +296,7 @@ async def mcp_sse(request: Request):
     Standard MCP SSE Transport Endpoint.
     Sends an initial 'endpoint' event telling the client where to POST messages.
     """
+    _check_mcp_auth(request)
     session_id = uuid4().hex[:12]
 
     async def event_generator():
@@ -288,7 +308,7 @@ async def mcp_sse(request: Request):
         # 2. Keep connection alive with periodic pings
         try:
             while not await request.is_disconnected():
-                await asyncio.sleep(1)
+                await asyncio.sleep(15)
                 yield ": keepalive\n\n"
         except (asyncio.CancelledError, GeneratorExit):
             pass

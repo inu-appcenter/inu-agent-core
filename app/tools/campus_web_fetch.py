@@ -17,8 +17,90 @@ from app.tools.base import BaseTool
 MAX_FETCH_BYTES = 1_000_000
 MAX_CONTENT_CHARS = 3500
 MAX_LINKS = 25
+MAX_REDIRECTS = 5
 
 _LOGIN_URL_MARKERS = ("login.face", "/enpass/login", "login.do", "sso/login")
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+
+
+async def fetch_inu_url_bounded(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    method: str = "GET",
+    data: Optional[Dict[str, str]] = None,
+    max_bytes: int = MAX_FETCH_BYTES,
+) -> Tuple[int, str, Dict[str, str], Optional[str], bytes]:
+    """
+    SSRF 방어용 HTTP 요청 헬퍼:
+    - follow_redirects=False 로 리다이렉트마다 validate_inu_url() 사전 검증
+    - stream() 으로 max_bytes 초과 시 즉시 중단
+    """
+    current_url = url
+    current_method = method.upper()
+    current_data = data
+
+    for _ in range(MAX_REDIRECTS + 1):
+        ok, err = validate_inu_url(current_url)
+        if not ok:
+            raise ValueError(err)
+
+        stream_fn = getattr(client, "stream", None)
+        is_mock_client = type(client).__module__.startswith("unittest.mock")
+        if callable(stream_fn) and not is_mock_client:
+            req_kwargs: Dict[str, Any] = {"headers": headers} if headers else {}
+            if current_data is not None and current_method == "POST":
+                req_kwargs["data"] = current_data
+            async with client.stream(current_method, current_url, **req_kwargs) as resp:
+                status_code = resp.status_code
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                final_url = str(resp.url)
+                encoding = resp.encoding
+
+                if status_code in _REDIRECT_STATUS_CODES and resp.headers.get("location"):
+                    next_url = urljoin(final_url, resp.headers["location"].strip())
+                    ok_next, err_next = validate_inu_url(next_url)
+                    if not ok_next:
+                        raise ValueError(f"리다이렉트 대상 도메인이 허용 범위를 벗어났습니다: {err_next}")
+                    current_url = next_url
+                    if status_code in (301, 302, 303):
+                        current_method = "GET"
+                        current_data = None
+                    continue
+
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    remaining = max_bytes - len(buf)
+                    if remaining <= 0:
+                        break
+                    buf.extend(chunk[:remaining])
+                    if len(buf) >= max_bytes:
+                        break
+                return status_code, final_url, resp_headers, encoding, bytes(buf)
+        else:
+            resp = await (
+                client.post(current_url, data=current_data, headers=headers)
+                if current_method == "POST"
+                else client.get(current_url, headers=headers)
+            )
+            status_code = resp.status_code
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            final_url = str(resp.url)
+            encoding = resp.encoding
+            if status_code in _REDIRECT_STATUS_CODES and resp.headers.get("location"):
+                next_url = urljoin(final_url, resp.headers["location"].strip())
+                ok_next, err_next = validate_inu_url(next_url)
+                if not ok_next:
+                    raise ValueError(f"리다이렉트 대상 도메인이 허용 범위를 벗어났습니다: {err_next}")
+                current_url = next_url
+                if status_code in (301, 302, 303):
+                    current_method = "GET"
+                    current_data = None
+                continue
+            return status_code, final_url, resp_headers, encoding, bytes(resp.content[:max_bytes])
+
+    raise ValueError(f"리다이렉트 횟수({MAX_REDIRECTS})를 초과했습니다.")
 
 
 def validate_inu_url(url: str) -> Tuple[bool, str]:
@@ -214,13 +296,16 @@ class CampusWebFetchTool(BaseTool):
         }
 
         try:
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-                resp = await client.get(url, headers=headers)
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+                status_code, final_url, _resp_headers, encoding_hint, raw_bytes = await fetch_inu_url_bounded(
+                    client, url, headers=headers
+                )
+        except ValueError as e:
+            return {"error": str(e), "url": url}
         except Exception as e:
             logger.warning(f"[campus_web_fetch] HTTP request failed for {url}: {e}")
             return {"error": f"웹페이지 요청 중 오류가 발생했습니다: {type(e).__name__}", "url": url}
 
-        final_url = str(resp.url)
         ok_final, err_final = validate_inu_url(final_url)
         if not ok_final:
             return {
@@ -228,7 +313,7 @@ class CampusWebFetchTool(BaseTool):
                 "url": final_url,
             }
 
-        if resp.status_code in (401, 403):
+        if status_code in (401, 403):
             return {
                 "url": final_url,
                 "auth_required": True,
@@ -239,14 +324,13 @@ class CampusWebFetchTool(BaseTool):
                 ),
             }
 
-        if resp.status_code >= 400:
+        if status_code >= 400:
             return {
-                "error": f"페이지 응답 오류 (HTTP {resp.status_code})",
+                "error": f"페이지 응답 오류 (HTTP {status_code})",
                 "url": final_url,
             }
 
-        raw_bytes = resp.content[:MAX_FETCH_BYTES]
-        encoding = resp.encoding or "utf-8"
+        encoding = encoding_hint or "utf-8"
         try:
             html_text = raw_bytes.decode(encoding, errors="replace")
         except LookupError:

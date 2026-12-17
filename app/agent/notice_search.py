@@ -22,7 +22,7 @@ import httpx
 
 from app.agent.campus_sites import CALENDAR_URL, CALENDAR_WORDS, STATIC_PAGES, dept_site
 from app.agent.dates import annotate_dates, latest_deadline, today_kst
-from app.tools.campus_web_fetch import validate_inu_url
+from app.tools.campus_web_fetch import MAX_FETCH_BYTES, fetch_inu_url_bounded, validate_inu_url
 
 logger = logging.getLogger(__name__)
 
@@ -326,19 +326,36 @@ class NoticeSearcher:
                     resp = await self._client.post(url, data=form)
                 else:
                     resp = await self._client.get(url, headers=headers) if headers else await self._client.get(url)
-            else:
-                async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, follow_redirects=True, headers=_HEADERS) as c:
-                    resp = (await c.post(url, data=form) if form is not None
-                            else await c.get(url, headers=headers or None))
+                final = str(resp.url)
+                if not validate_inu_url(final)[0]:
+                    return "", "학교 밖 주소로 이동해서 중단"
+                if resp.status_code >= 400:
+                    return "", f"HTTP {resp.status_code}"
+                return resp.text, ""
+
+            merged_headers = {**_HEADERS, **(headers or {})}
+            async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, follow_redirects=False) as c:
+                status_code, final, _resp_headers, encoding_hint, raw = await fetch_inu_url_bounded(
+                    c,
+                    url,
+                    headers=merged_headers,
+                    method="POST" if form is not None else "GET",
+                    data=form,
+                    max_bytes=MAX_FETCH_BYTES,
+                )
+        except ValueError as e:
+            return "", str(e)
         except Exception as e:  # 네트워크 오류는 게시판 단위로 보고하고 나머지는 계속한다
             logger.warning(f"[NOTICE] fetch failed {url}: {e}")
             return "", f"불러오지 못함 ({type(e).__name__})"
-        final = str(resp.url)
         if not validate_inu_url(final)[0]:
             return "", "학교 밖 주소로 이동해서 중단"
-        if resp.status_code >= 400:
-            return "", f"HTTP {resp.status_code}"
-        return resp.text, ""
+        if status_code >= 400:
+            return "", f"HTTP {status_code}"
+        try:
+            return raw.decode(encoding_hint or "utf-8", errors="replace"), ""
+        except LookupError:
+            return raw.decode("utf-8", errors="replace"), ""
 
     async def _resolve_board(self, spec: str) -> Tuple[List[Tuple[str, str, str, int]], str]:
         """게시판 이름이나 주소를 [(표시 이름, host, site, 번호)]로 바꾼다. 사이트 첫 화면이면 게시판 여러 개."""

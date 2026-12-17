@@ -32,6 +32,7 @@ from app.llm.schemas import AgentStreamEvent, ChatRequest
 router = APIRouter()
 
 SSE_HEADERS = {"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
+_ALLOWED_CLIENTS = frozenset({"INTIP", "UNIDORM", "WEB"})
 
 
 class AgentStreamRequest(ChatRequest):
@@ -79,7 +80,17 @@ def _sse(events: AsyncGenerator[AgentStreamEvent, None], req: Request) -> Stream
                 yield f"data: {json.dumps(event.model_dump(exclude_none=True), ensure_ascii=False)}\n\n"
         except Exception as e:
             logger.error(f"[AGENT_API] stream error: {e}", exc_info=True)
-            yield f"data: {json.dumps({'event_type': 'ERROR', 'error': str(e)}, ensure_ascii=False)}\n\n"
+            err_msg = (
+                "일시적인 처리 오류가 발생했습니다."
+                if (settings.APP_ENV == "production" and not settings.DEBUG)
+                else str(e)
+            )
+            yield f"data: {json.dumps({'event_type': 'ERROR', 'error': err_msg}, ensure_ascii=False)}\n\n"
+        finally:
+            try:
+                await events.aclose()
+            except Exception:
+                pass
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers=SSE_HEADERS)
 
@@ -94,11 +105,14 @@ async def agent_stream(
     x_agent_source: str = Header(default="", alias="X-Agent-Source"),
 ):
     if x_appcenter_client:
-        body.client = x_appcenter_client.upper()
+        candidate = x_appcenter_client.strip().upper()
+        if candidate not in _ALLOWED_CLIENTS:
+            raise HTTPException(status_code=400, detail="지원하지 않는 X-AppCenter-Client 값입니다.")
+        body.client = candidate
     body.client_context = _merge_auth(body.client_context, auth, authorization)
     if x_agent_source:
         body.client_context["source"] = x_agent_source.lower()
-    logger.info(f"[AGENT_API] stream task={body.task_id} client={body.client} msg='{body.message[:30]}'")
+    logger.info(f"[AGENT_API] stream task={body.task_id} client={body.client} msg_len={len(body.message)}")
     return _sse(agent_runtime.start(body, task_id=body.task_id), req)
 
 
@@ -110,7 +124,13 @@ async def agent_resume(
     auth: str = Header(default="", alias="Auth"),
     x_appcenter_client: str = Header(default="", alias="X-AppCenter-Client"),
 ):
-    client = x_appcenter_client.upper() if x_appcenter_client else body.client
+    if x_appcenter_client:
+        candidate = x_appcenter_client.strip().upper()
+        if candidate not in _ALLOWED_CLIENTS:
+            raise HTTPException(status_code=400, detail="지원하지 않는 X-AppCenter-Client 값입니다.")
+        client = candidate
+    else:
+        client = body.client
     ctx = _merge_auth(body.client_context, auth, authorization)
     logger.info(f"[AGENT_API] resume task={body.task_id} kind={body.kind}")
     return _sse(

@@ -10,16 +10,16 @@ from pydantic import BaseModel, Field
 # -----------------------------------------------------------------------------
 
 class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant", "tool"]
-    content: str
+    role: Literal["user", "assistant", "tool"]
+    content: str = Field(..., max_length=16000)
     name: Optional[str] = None
     tool_call_id: Optional[str] = None
 
 
 class ChatRequest(BaseModel):
-    message: str = Field(..., description="User prompt or query")
-    history: List[ChatMessage] = Field(default_factory=list, description="Recent conversation history")
-    session_id: Optional[str] = Field(default=None, description="Client chat session ID for multi-turn callbacks")
+    message: str = Field(..., min_length=1, max_length=4000, description="User prompt or query")
+    history: List[ChatMessage] = Field(default_factory=list, max_length=30, description="Recent conversation history")
+    session_id: Optional[str] = Field(default=None, max_length=128, description="Client chat session ID for multi-turn callbacks")
     client: Literal["INTIP", "UNIDORM", "WEB"] = Field(default="INTIP", description="Originating client platform")
     client_context: Optional[Dict[str, Any]] = Field(
         default=None,
