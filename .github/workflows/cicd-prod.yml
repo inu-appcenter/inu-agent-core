@@ -27,7 +27,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
 
       - name: Run Pytest
         run: |
@@ -89,16 +89,18 @@ jobs:
             cd ${{ secrets.MOUNT_PATH }}
             
             # .env 파일 생성
+            umask 077
             cat > .env <<'EOF'
             ${{ secrets.ENV_PROD }}
             EOF
-            
+            chmod 600 .env
+
             export DOCKERHUB_USERNAME=${{ secrets.USERNAME }}
             export PROJECT_NAME=${{ secrets.PROJECT_NAME }}
             export IMAGE_TAG=latest
-            
+
             # Docker Hub 로그인 및 최신 이미지 Pull
-            docker login -u ${{ secrets.USERNAME }} -p ${{ secrets.TOKEN }}
+            printf '%s\n' '${{ secrets.TOKEN }}' | docker login -u ${{ secrets.USERNAME }} --password-stdin
             docker compose pull agent-core
             
             # 컨테이너 실행
