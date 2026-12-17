@@ -5,6 +5,7 @@ and deterministic Mock embeddings for offline/testing scenarios.
 """
 from typing import List, Optional
 import asyncio
+import threading
 import numpy as np
 
 from app.core.config import settings
@@ -18,19 +19,24 @@ class FastEmbedBackend:
     """
     _instance: Optional["FastEmbedBackend"] = None
     _model = None
+    _model_lock = threading.Lock()
 
     @classmethod
     def get_instance(cls) -> "FastEmbedBackend":
         if cls._instance is None:
-            cls._instance = FastEmbedBackend()
+            with cls._model_lock:
+                if cls._instance is None:
+                    cls._instance = FastEmbedBackend()
         return cls._instance
 
     def _get_model(self):
         if self._model is None:
-            from fastembed import TextEmbedding
-            model_name = settings.EMBEDDING_MODEL_NAME
-            logger.info(f"Initializing FastEmbed TextEmbedding model: {model_name}")
-            self._model = TextEmbedding(model_name=model_name)
+            with self._model_lock:
+                if self._model is None:
+                    from fastembed import TextEmbedding
+                    model_name = settings.EMBEDDING_MODEL_NAME
+                    logger.info(f"Initializing FastEmbed TextEmbedding model: {model_name}")
+                    self._model = TextEmbedding(model_name=model_name)
         return self._model
 
     def embed(self, texts: List[str]) -> List[List[float]]:
