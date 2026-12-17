@@ -1,14 +1,20 @@
+import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.core.config import settings
+from app.core.http_client import http_client_manager
 from app.core.logging import setup_logging, logger
+from app.core.redis_client import redis_manager
+from app.core.request_context import normalize_request_id, request_id_var
 from app.api.v1.router import api_v1_router
 from app.mcp.server import router as mcp_router
 from app.api.internal.jobs import router as internal_jobs_router
 from app.tools.registry import tool_registry
 from app.orchestrator.retriever import tool_retriever
+from app.agent.runtime import agent_runtime
 
 
 @asynccontextmanager
@@ -33,6 +39,9 @@ async def lifespan(app: FastAPI):
 
     # Shutdown actions
     logger.info(f"Shutting down {settings.APP_NAME}...")
+    await agent_runtime.shutdown(timeout=10.0)
+    await http_client_manager.close()
+    await redis_manager.close()
 
 
 app = FastAPI(
@@ -44,13 +53,56 @@ app = FastAPI(
     redoc_url="/redoc" if settings.DEBUG or settings.APP_ENV != "production" else None,
 )
 
-# CORS Configuration
+
+@app.middleware("http")
+async def request_context_middleware(request: Request, call_next):
+    req_id = normalize_request_id(request.headers.get("X-Request-ID"))
+    request.state.request_id = req_id
+    token = request_id_var.set(req_id)
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        response.headers["X-Request-ID"] = req_id
+        log_fn = logger.debug if request.url.path == "/api/v1/health" else logger.info
+        log_fn(f"{request.method} {request.url.path} -> {response.status_code} ({elapsed_ms}ms)")
+        return response
+    except Exception as exc:
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        logger.error(
+            f"Unhandled exception on {request.method} {request.url.path} ({elapsed_ms}ms): {exc}",
+            exc_info=True,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error", "request_id": req_id},
+            headers={"X-Request-ID": req_id},
+        )
+    finally:
+        request_id_var.reset(token)
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    req_id = getattr(request.state, "request_id", None) or request_id_var.get()
+    logger.error(f"Unhandled exception on {request.method} {request.url.path}: {exc}", exc_info=True)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error", "request_id": req_id},
+        headers={"X-Request-ID": req_id},
+    )
+
+
+# CORS Configuration (와일드카드 오리진과 allow_credentials=True 동시 사용 금지)
+_cors_origins = settings.cors_origins_list
+_cors_has_wildcard = not _cors_origins or "*" in _cors_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.cors_origins_list if settings.cors_origins_list else ["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins if _cors_origins else ["*"],
+    allow_credentials=not _cors_has_wildcard,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Auth", "Content-Type", "X-AppCenter-Client", "X-Agent-Source", "X-Admin-Key", "X-Internal-Secret", "X-Request-ID"],
+    expose_headers=["X-Request-ID"],
 )
 
 # Include API Routers
@@ -66,5 +118,6 @@ async def root():
         "version": "0.1.0",
         "docs": "/docs" if settings.DEBUG or settings.APP_ENV != "production" else "disabled",
         "health": "/api/v1/health",
+        "ready": "/api/v1/health/ready",
         "tools_count": len(tool_registry.list_tools()),
     }
