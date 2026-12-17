@@ -16,6 +16,7 @@ from fastapi import APIRouter, Header, HTTPException
 from app.agent.jobs.recipe import TARGET_TOOL
 from app.core.auth_token import first_token
 from app.core.config import settings
+from app.core.http_client import http_client_manager
 
 router = APIRouter()
 
@@ -30,8 +31,8 @@ def _headers(token: str) -> Dict[str, str]:
 async def _call(method: str, path: str, token: str, **kw) -> Any:
     url = f"{settings.INU_PORTAL_SERVER_URL.rstrip('/')}/api/agent/reminders{path}"
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            res = await client.request(method, url, headers=_headers(token), **kw)
+        client = http_client_manager.get_client()
+        res = await client.request(method, url, headers=_headers(token), timeout=10.0, **kw)
     except httpx.HTTPError as e:
         raise HTTPException(status_code=502, detail=f"인팁 서버 연결 실패 ({type(e).__name__})")
     if res.status_code >= 400:

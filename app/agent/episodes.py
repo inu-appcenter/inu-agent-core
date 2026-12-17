@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -23,10 +24,14 @@ import redis.asyncio as aioredis
 from app.agent.playbook import _mask_intent, _normalize_url_path, is_volatile_path
 from app.core.anonymizer import sanitize_text
 from app.core.config import settings
+from app.core.file_io import append_line
 from app.core.logging import logger
+from app.core.redis_client import redis_manager
 
 EPISODE_STREAM = "inu_agent:episodes"
 SIGNAL_STREAM = "inu_agent:signals"
+EPISODE_INDEX_PREFIX = "inu_agent:ep_idx:"
+EPISODE_INDEX_TTL_SECONDS = 7 * 24 * 3600
 STREAM_MAXLEN = 50_000
 DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 EVIDENCE_CHARS = 16000
@@ -252,24 +257,14 @@ class EpisodeStore:
         self._redis: Optional[aioredis.Redis] = None
         self._redis_unavailable = False
         self._dir = data_dir or DATA_DIR
+        self._episode_index: Dict[str, Episode] = {}
 
     async def _get_redis(self) -> Optional[aioredis.Redis]:
         if self._redis_unavailable:
             return None
-        if self._redis is None:
-            try:
-                client = aioredis.Redis(
-                    host=settings.REDIS_HOST, port=settings.REDIS_PORT,
-                    password=settings.REDIS_PASSWORD or None, db=settings.REDIS_DB,
-                    decode_responses=True, socket_connect_timeout=1.5, socket_timeout=1.5,
-                )
-                await client.ping()
-                self._redis = client
-            except Exception as e:
-                self._redis_unavailable = True
-                logger.warning(f"[EpisodeStore] Redis unavailable ({type(e).__name__}); using local JSONL.")
-                return None
-        return self._redis
+        if self._redis is not None:
+            return self._redis
+        return await redis_manager.get_client()
 
     def _file(self, stream: str) -> Path:
         return self._dir / ("episodes.jsonl" if stream == EPISODE_STREAM else "signals.jsonl")
@@ -283,10 +278,7 @@ class EpisodeStore:
             except Exception as e:
                 logger.warning(f"[EpisodeStore] xadd failed ({type(e).__name__}); using local JSONL.")
         try:
-            path = self._file(stream)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as f:
-                f.write(payload + "\n")
+            await asyncio.to_thread(append_line, self._file(stream), payload)
         except Exception as e:
             logger.warning(f"[EpisodeStore] local append failed: {e}")
 
@@ -316,7 +308,19 @@ class EpisodeStore:
         return rows
 
     async def add_episode(self, ep: Episode) -> None:
-        await self._append(EPISODE_STREAM, ep.model_dump_json())
+        payload = ep.model_dump_json()
+        await self._append(EPISODE_STREAM, payload)
+        idx_key = f"{ep.task_id}:{ep.turn}"
+        self._episode_index[idx_key] = ep
+        if len(self._episode_index) > 2000:
+            oldest_key = next(iter(self._episode_index))
+            self._episode_index.pop(oldest_key, None)
+        r = await self._get_redis()
+        if r is not None:
+            try:
+                await r.set(f"{EPISODE_INDEX_PREFIX}{idx_key}", payload, ex=EPISODE_INDEX_TTL_SECONDS)
+            except Exception as e:
+                logger.warning(f"[EpisodeStore] index set failed ({type(e).__name__})")
 
     async def add_signal(self, sg: Signal) -> None:
         await self._append(SIGNAL_STREAM, sg.model_dump_json())
@@ -329,6 +333,21 @@ class EpisodeStore:
 
     async def find_episode(self, task_id: str, turn: Optional[int] = None, since_ts: float = 0.0) -> Optional[Episode]:
         """task_id(와 turn)에 해당하는 가장 최근 에피소드."""
+        if turn is not None:
+            idx_key = f"{task_id}:{turn}"
+            cached = self._episode_index.get(idx_key)
+            if cached is not None and cached.ts >= since_ts:
+                return cached
+            r = await self._get_redis()
+            if r is not None:
+                try:
+                    raw = await r.get(f"{EPISODE_INDEX_PREFIX}{idx_key}")
+                    if raw:
+                        ep = Episode.model_validate_json(raw)
+                        if ep.ts >= since_ts:
+                            return ep
+                except Exception as e:
+                    logger.warning(f"[EpisodeStore] index get failed ({type(e).__name__})")
         hits = [e for e in await self.episodes(since_ts) if e.task_id == task_id and (turn is None or e.turn == turn)]
         return max(hits, key=lambda e: e.ts) if hits else None
 

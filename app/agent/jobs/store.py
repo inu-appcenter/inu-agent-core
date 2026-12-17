@@ -17,7 +17,9 @@ from typing import Any, Dict, Iterable, List, Optional
 import redis.asyncio as aioredis
 
 from app.core.config import settings
+from app.core.file_io import atomic_write_text
 from app.core.logging import logger
+from app.core.redis_client import redis_manager
 
 SEEN_PREFIX = "inu_agent:job_seen:"
 FAIL_PREFIX = "inu_agent:job_fail:"
@@ -43,20 +45,9 @@ class JobStateStore:
     async def _get_redis(self) -> Optional[aioredis.Redis]:
         if self._redis_unavailable:
             return None
-        if self._redis is None:
-            try:
-                client = aioredis.Redis(
-                    host=settings.REDIS_HOST, port=settings.REDIS_PORT,
-                    password=settings.REDIS_PASSWORD or None, db=settings.REDIS_DB,
-                    decode_responses=True, socket_connect_timeout=1.5, socket_timeout=1.5,
-                )
-                await client.ping()
-                self._redis = client
-            except Exception as e:
-                self._redis_unavailable = True
-                logger.warning(f"[JobStore] Redis unavailable ({type(e).__name__}); using local JSON fallback.")
-                return None
-        return self._redis
+        if self._redis is not None:
+            return self._redis
+        return await redis_manager.get_client()
 
     # ---------------------------------------------------------------- 파일
     def _load(self) -> Dict[str, Any]:
@@ -69,8 +60,7 @@ class JobStateStore:
 
     def _save(self, data: Dict[str, Any]) -> None:
         try:
-            self._file_path.parent.mkdir(parents=True, exist_ok=True)
-            self._file_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            atomic_write_text(self._file_path, json.dumps(data, ensure_ascii=False))
         except Exception as e:
             logger.warning(f"[JobStore] Failed to write local file: {e}")
 

@@ -20,7 +20,9 @@ import redis.asyncio as aioredis
 
 from app.core.anonymizer import sanitize_text
 from app.core.config import settings
+from app.core.file_io import atomic_write_text
 from app.core.logging import logger
+from app.core.redis_client import redis_manager
 from app.llm.embeddings import get_embeddings
 
 PLAYBOOK_REDIS_KEY = "inu_agent:playbooks"
@@ -217,24 +219,9 @@ class PlaybookStore:
     async def _get_redis(self) -> Optional[aioredis.Redis]:
         if self._redis_unavailable:
             return None
-        if self._redis is None:
-            try:
-                client = aioredis.Redis(
-                    host=settings.REDIS_HOST,
-                    port=settings.REDIS_PORT,
-                    password=settings.REDIS_PASSWORD or None,
-                    db=settings.REDIS_DB,
-                    decode_responses=True,
-                    socket_connect_timeout=1.5,
-                    socket_timeout=1.5,
-                )
-                await client.ping()
-                self._redis = client
-            except Exception as e:
-                self._redis_unavailable = True
-                logger.warning(f"[PlaybookStore] Redis unavailable ({type(e).__name__}); using local JSON fallback.")
-                return None
-        return self._redis
+        if self._redis is not None:
+            return self._redis
+        return await redis_manager.get_client()
 
     def _load_local(self) -> Dict[str, NavigationPlaybook]:
         if self._cache is not None:
@@ -255,9 +242,8 @@ class PlaybookStore:
     def _save_local(self, items: Dict[str, NavigationPlaybook]) -> None:
         self._cache = items
         try:
-            self._file_path.parent.mkdir(parents=True, exist_ok=True)
             data = [pb.model_dump() for pb in items.values()]
-            self._file_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_text(self._file_path, json.dumps(data, ensure_ascii=False, indent=2))
         except Exception as e:
             logger.warning(f"[PlaybookStore] Failed to write local file: {e}")
 

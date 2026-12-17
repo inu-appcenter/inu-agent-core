@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   agent-core:
     image: ${DOCKERHUB_USERNAME:-inuappcenter}/${PROJECT_NAME:-inu-agent-core}:${IMAGE_TAG:-latest}
@@ -8,8 +6,9 @@ services:
       dockerfile: Dockerfile
     container_name: ${CONTAINER_NAME:-inu-agent-core}
     restart: unless-stopped
+    stop_grace_period: 35s
     ports:
-      - "${APP_PORT:-8000}:8000"
+      - "${APP_BIND_HOST:-0.0.0.0}:${APP_PORT:-8000}:8000"
     env_file:
       - .env
     environment:
@@ -18,14 +17,37 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      - agent-redis
+      agent-redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/v1/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
     networks:
       - agent-network
 
   agent-redis:
     image: redis:7-alpine
-    container_name: inu-agent-redis
+    container_name: ${REDIS_CONTAINER_NAME:-inu-agent-redis}
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
     volumes:
       - redis-data:/data
     networks:

@@ -78,7 +78,7 @@ class InuAiKnowledgeTool(BaseTool):
         if session_id:
             payload["sessionId"] = str(session_id)
 
-        logger.info(f"Calling InuChat RAG Knowledge Tool for: '{question[:50]}' (history={len(history)})")
+        logger.info(f"Calling InuChat RAG Knowledge Tool (question_len={len(question)}, history={len(history)})")
         try:
             async with httpx.AsyncClient(timeout=18.0) as client:
                 resp = await client.post(
@@ -122,7 +122,7 @@ class InuAiKnowledgeTool(BaseTool):
         if session_id:
             payload["sessionId"] = str(session_id)
 
-        logger.info(f"Stream calling InuChat RAG Knowledge Tool for: '{question[:50]}' (history={len(history)})")
+        logger.info(f"Stream calling InuChat RAG Knowledge Tool (question_len={len(question)}, history={len(history)})")
         accumulated = []
         try:
             async with httpx.AsyncClient(timeout=28.0) as client:

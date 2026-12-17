@@ -1,12 +1,43 @@
 import json
-from fastapi import APIRouter, Request, Header
+from typing import Any, Dict, Optional
+from fastapi import APIRouter, HTTPException, Request, Header
 from fastapi.responses import StreamingResponse
 
+from app.core.auth_token import extract_token, first_token
+from app.core.config import settings
 from app.llm.schemas import ChatRequest, ChatActionCallbackRequest
 from app.orchestrator.engine import orchestrator
 from app.core.logging import logger
 
 router = APIRouter()
+
+_ALLOWED_CLIENTS = frozenset({"INTIP", "UNIDORM", "WEB"})
+
+
+def _resolve_client_header(x_appcenter_client: str, default_client: str) -> str:
+    if not x_appcenter_client:
+        return default_client
+    candidate = x_appcenter_client.strip().upper()
+    if candidate not in _ALLOWED_CLIENTS:
+        raise HTTPException(status_code=400, detail="지원하지 않는 X-AppCenter-Client 값입니다.")
+    return candidate
+
+
+def _inject_token(ctx: Optional[Dict[str, Any]], *headers: str) -> tuple[Optional[Dict[str, Any]], bool]:
+    token = first_token(*headers) or extract_token(ctx)
+    if not token:
+        return ctx, False
+    merged = dict(ctx or {})
+    merged["auth"] = token
+    merged["authorization"] = f"Bearer {token}"
+    merged["accessToken"] = token
+    return merged, True
+
+
+def _safe_error_text(exc: Exception) -> str:
+    if settings.APP_ENV == "production" and not settings.DEBUG:
+        return "일시적인 처리 오류가 발생했습니다."
+    return str(exc)
 
 
 @router.post("/chat/stream", summary="Stream AI Agent chat response via SSE")
@@ -17,35 +48,15 @@ async def chat_stream(
     auth: str = Header(default="", alias="Auth"),
     x_appcenter_client: str = Header(default="", alias="X-AppCenter-Client"),
 ):
-    # If header specifies client origin, override request client
-    if x_appcenter_client:
-        request.client = x_appcenter_client.upper()
+    request.client = _resolve_client_header(x_appcenter_client, request.client)
+    request.client_context, has_auth = _inject_token(request.client_context, auth, authorization)
 
-    raw_token = auth or authorization
-    if not raw_token and request.client_context:
-        raw_token = (
-            request.client_context.get("accessToken")
-            or request.client_context.get("access_token")
-            or request.client_context.get("auth")
-            or request.client_context.get("authorization")
-            or request.client_context.get("token")
-            or ""
-        )
-    if raw_token:
-        if request.client_context is None:
-            request.client_context = {}
-        clean_token = str(raw_token).replace("Bearer ", "").strip()
-        request.client_context["auth"] = clean_token
-        request.client_context["authorization"] = f"Bearer {clean_token}"
-        request.client_context["accessToken"] = clean_token
-
-    logger.info(f"Incoming chat request: '{request.message[:30]}...' from client: {request.client} (Auth: {bool(raw_token)})")
-
+    logger.info(f"Incoming chat request: msg_len={len(request.message)} from client: {request.client} (Auth: {has_auth})")
 
     async def event_generator():
+        stream = orchestrator.run_stream(request)
         try:
-            async for event in orchestrator.run_stream(request):
-                # Check for client disconnect
+            async for event in stream:
                 if await req.is_disconnected():
                     logger.warning("Client disconnected from SSE stream")
                     break
@@ -54,8 +65,13 @@ async def chat_stream(
                 yield f"data: {data_str}\n\n"
         except Exception as e:
             logger.error(f"Error in chat event generator: {e}", exc_info=True)
-            err_data = json.dumps({"event_type": "ERROR", "error": str(e)}, ensure_ascii=False)
+            err_data = json.dumps({"event_type": "ERROR", "error": _safe_error_text(e)}, ensure_ascii=False)
             yield f"data: {err_data}\n\n"
+        finally:
+            try:
+                await stream.aclose()
+            except Exception:
+                pass
 
     return StreamingResponse(
         event_generator(),
@@ -76,27 +92,8 @@ async def chat_action_callback(
     auth: str = Header(default="", alias="Auth"),
     x_appcenter_client: str = Header(default="", alias="X-AppCenter-Client"),
 ):
-    if x_appcenter_client:
-        callback_req.client = x_appcenter_client.upper()
-
-    raw_token = auth or authorization
-    if not raw_token and callback_req.client_context:
-        raw_token = (
-            callback_req.client_context.get("accessToken")
-            or callback_req.client_context.get("access_token")
-            or callback_req.client_context.get("auth")
-            or callback_req.client_context.get("authorization")
-            or callback_req.client_context.get("token")
-            or ""
-        )
-    if raw_token:
-        if callback_req.client_context is None:
-            callback_req.client_context = {}
-        clean_token = str(raw_token).replace("Bearer ", "").strip()
-        callback_req.client_context["auth"] = clean_token
-        callback_req.client_context["authorization"] = f"Bearer {clean_token}"
-        callback_req.client_context["accessToken"] = clean_token
-
+    callback_req.client = _resolve_client_header(x_appcenter_client, callback_req.client)
+    callback_req.client_context, _ = _inject_token(callback_req.client_context, auth, authorization)
 
     logger.info(
         f"Incoming action callback: action_id={callback_req.action_id} success={callback_req.success} "
@@ -104,8 +101,9 @@ async def chat_action_callback(
     )
 
     async def event_generator():
+        stream = orchestrator.resume_stream_with_action_result(callback_req)
         try:
-            async for event in orchestrator.resume_stream_with_action_result(callback_req):
+            async for event in stream:
                 if await req.is_disconnected():
                     logger.warning("Client disconnected from action callback SSE stream")
                     break
@@ -114,8 +112,13 @@ async def chat_action_callback(
                 yield f"data: {data_str}\n\n"
         except Exception as e:
             logger.error(f"Error in action callback event generator: {e}", exc_info=True)
-            err_data = json.dumps({"event_type": "ERROR", "error": str(e)}, ensure_ascii=False)
+            err_data = json.dumps({"event_type": "ERROR", "error": _safe_error_text(e)}, ensure_ascii=False)
             yield f"data: {err_data}\n\n"
+        finally:
+            try:
+                await stream.aclose()
+            except Exception:
+                pass
 
     return StreamingResponse(
         event_generator(),

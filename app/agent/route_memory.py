@@ -23,7 +23,9 @@ import redis.asyncio as aioredis
 from app.agent.episodes import Signal, episode_store
 from app.agent.playbook import PlaybookStep, _cosine_similarity, _mask_intent
 from app.core.config import settings
+from app.core.file_io import atomic_write_text
 from app.core.logging import logger
+from app.core.redis_client import redis_manager
 from app.llm.embeddings import get_embeddings
 
 ROUTE_REDIS_KEY = "inu_agent:routes"
@@ -145,20 +147,9 @@ class RouteMemory:
     async def _get_redis(self) -> Optional[aioredis.Redis]:
         if self._redis_unavailable:
             return None
-        if self._redis is None:
-            try:
-                client = aioredis.Redis(
-                    host=settings.REDIS_HOST, port=settings.REDIS_PORT,
-                    password=settings.REDIS_PASSWORD or None, db=settings.REDIS_DB,
-                    decode_responses=True, socket_connect_timeout=1.5, socket_timeout=1.5,
-                )
-                await client.ping()
-                self._redis = client
-            except Exception as e:
-                self._redis_unavailable = True
-                logger.warning(f"[RouteMemory] Redis unavailable ({type(e).__name__}); using local JSON fallback.")
-                return None
-        return self._redis
+        if self._redis is not None:
+            return self._redis
+        return await redis_manager.get_client()
 
     def _file_mtime(self) -> float:
         try:
@@ -185,9 +176,9 @@ class RouteMemory:
     def _save_local(self, items: Dict[str, RouteRecord]) -> None:
         self._cache = items
         try:
-            self._file_path.parent.mkdir(parents=True, exist_ok=True)
-            self._file_path.write_text(
-                json.dumps([r.model_dump() for r in items.values()], ensure_ascii=False, indent=1), encoding="utf-8"
+            atomic_write_text(
+                self._file_path,
+                json.dumps([r.model_dump() for r in items.values()], ensure_ascii=False, indent=1),
             )
             self._cache_mtime = self._file_mtime()
         except Exception as e:
@@ -212,10 +203,16 @@ class RouteMemory:
         return items if include_expired else [x for x in items if not x.is_expired(now)]
 
     async def get(self, route_id: str) -> Optional[RouteRecord]:
-        for x in await self.list_all(include_expired=True):
-            if x.route_id == route_id:
-                return x
-        return None
+        r = await self._get_redis()
+        if r is not None:
+            try:
+                raw = await r.hget(ROUTE_REDIS_KEY, route_id)
+                if raw:
+                    return RouteRecord.model_validate_json(raw)
+                return None
+            except Exception as e:
+                logger.warning(f"[RouteMemory] Redis hget failed ({type(e).__name__}); falling back to local.")
+        return self._load_local().get(route_id)
 
     async def _save(self, rec: RouteRecord) -> None:
         r = await self._get_redis()

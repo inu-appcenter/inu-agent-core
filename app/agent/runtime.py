@@ -861,31 +861,46 @@ class AgentRuntime:
         task_id: Optional[str] = None,
     ) -> AsyncGenerator[AgentStreamEvent, None]:
         """새 요청 또는 기존 Task에 이어지는 사용자 메시지."""
-        task = await agent_task_store.load(task_id) if task_id else None
         rt = build_run_context(request.client, request.client_context, request.message)
-
-        # 범위 밖 질문 차단은 새 작업에만 적용 (되묻기에 대한 짧은 답변이 오탐되지 않도록)
-        out_of_scope = classify_out_of_scope(request.message) if task is None else None
-        if out_of_scope is not None:
-            yield AgentStreamEvent(event_type="TOKEN", content=get_out_of_scope_refusal_message(out_of_scope))
-            yield AgentStreamEvent(event_type="DONE")
-            return
-
-        is_new = task is None
-        if task is None:
-            task = AgentTask(client=request.client)
-            for h in (request.history or [])[-6:]:
-                role = getattr(h, "role", None)
-                content = getattr(h, "content", None)
-                if role in ("user", "assistant") and content:
-                    task.messages.append({"role": role, "content": content})
-
-        if not await agent_task_store.acquire_lock(task.task_id):
-            yield AgentStreamEvent(event_type="ERROR", error="이전 요청을 아직 처리하고 있습니다. 잠시 후 다시 시도해 주세요.")
-            yield AgentStreamEvent(event_type="DONE")
-            return
+        locked_id: Optional[str] = None
+        task: Optional[AgentTask] = None
 
         try:
+            if task_id:
+                if not await agent_task_store.acquire_lock(task_id):
+                    yield AgentStreamEvent(event_type="ERROR", error="이전 요청을 아직 처리하고 있습니다. 잠시 후 다시 시도해 주세요.")
+                    yield AgentStreamEvent(event_type="DONE")
+                    return
+                locked_id = task_id
+                task = await agent_task_store.load(task_id)
+
+            # 범위 밖 질문 차단은 새 작업에만 적용 (되묻기에 대한 짧은 답변이 오탐되지 않도록)
+            out_of_scope = classify_out_of_scope(request.message) if task is None else None
+            if out_of_scope is not None:
+                yield AgentStreamEvent(event_type="TOKEN", content=get_out_of_scope_refusal_message(out_of_scope))
+                yield AgentStreamEvent(event_type="DONE")
+                return
+
+            is_new = task is None
+            if task is None:
+                task = AgentTask(client=request.client)
+                for h in (request.history or [])[-6:]:
+                    role = getattr(h, "role", None)
+                    content = getattr(h, "content", None)
+                    if role in ("user", "assistant") and content:
+                        task.messages.append({"role": role, "content": content})
+
+                if locked_id is not None and locked_id != task.task_id:
+                    await agent_task_store.release_lock(locked_id)
+                    locked_id = None
+
+            if locked_id is None:
+                if not await agent_task_store.acquire_lock(task.task_id):
+                    yield AgentStreamEvent(event_type="ERROR", error="이전 요청을 아직 처리하고 있습니다. 잠시 후 다시 시도해 주세요.")
+                    yield AgentStreamEvent(event_type="DONE")
+                    return
+                locked_id = task.task_id
+
             task.client = request.client
             task.client_context = strip_secrets(rt.client_context)
             task.status = "running"
@@ -907,17 +922,19 @@ class AgentRuntime:
             async for ev in self._run_loop(task, rt):
                 yield ev
         except Exception as e:
-            logger.error(f"[AGENT_TASK_ERROR] task={task.task_id} {e}", exc_info=True)
-            task.status = "failed"
-            await agent_task_store.save(task)
+            logger.error(f"[AGENT_TASK_ERROR] task={task.task_id if task else task_id} {e}", exc_info=True)
+            if task is not None:
+                task.status = "failed"
+                await agent_task_store.save(task)
             yield AgentStreamEvent(
                 event_type="ERROR",
                 error="일시적인 처리 오류가 발생했어요. 잠시 후 다시 시도해 주세요.",
-                task_id=task.task_id,
+                task_id=task.task_id if task else task_id,
             )
             yield AgentStreamEvent(event_type="DONE")
         finally:
-            await agent_task_store.release_lock(task.task_id)
+            if locked_id is not None:
+                await agent_task_store.release_lock(locked_id)
 
     async def resume(
         self,
@@ -935,31 +952,32 @@ class AgentRuntime:
         error_message: Optional[str] = None,
     ) -> AsyncGenerator[AgentStreamEvent, None]:
         """대기 중인 인터럽트에 대한 응답으로 Task를 재개."""
-        task = await agent_task_store.load(task_id)
-        if task is None:
-            yield AgentStreamEvent(event_type="ERROR", error="작업이 만료되었거나 존재하지 않습니다. 다시 요청해 주세요.")
-            yield AgentStreamEvent(event_type="DONE")
-            return
-        if task.pending is None or task.pending.kind != kind:
-            yield AgentStreamEvent(
-                event_type="ERROR",
-                task_id=task.task_id,
-                error=f"이 작업은 지금 '{kind}' 응답을 기다리고 있지 않습니다. (현재 상태: {task.status})",
-            )
-            yield AgentStreamEvent(event_type="DONE")
-            return
-        if kind == "client_action" and action_id and task.pending.payload.get("action_id") != action_id:
-            yield AgentStreamEvent(event_type="ERROR", task_id=task.task_id, error="대기 중인 단말기 작업과 결과가 일치하지 않습니다.")
+        if not await agent_task_store.acquire_lock(task_id):
+            yield AgentStreamEvent(event_type="ERROR", task_id=task_id, error="이미 처리 중인 응답입니다.")
             yield AgentStreamEvent(event_type="DONE")
             return
 
-        if not await agent_task_store.acquire_lock(task.task_id):
-            yield AgentStreamEvent(event_type="ERROR", task_id=task.task_id, error="이미 처리 중인 응답입니다.")
-            yield AgentStreamEvent(event_type="DONE")
-            return
-
-        rt = build_run_context(client or task.client, {**task.client_context, **(client_context or {})}, task.latest_user_message())
+        task: Optional[AgentTask] = None
         try:
+            task = await agent_task_store.load(task_id)
+            if task is None:
+                yield AgentStreamEvent(event_type="ERROR", error="작업이 만료되었거나 존재하지 않습니다. 다시 요청해 주세요.")
+                yield AgentStreamEvent(event_type="DONE")
+                return
+            if task.pending is None or task.pending.kind != kind:
+                yield AgentStreamEvent(
+                    event_type="ERROR",
+                    task_id=task.task_id,
+                    error=f"이 작업은 지금 '{kind}' 응답을 기다리고 있지 않습니다. (현재 상태: {task.status})",
+                )
+                yield AgentStreamEvent(event_type="DONE")
+                return
+            if kind == "client_action" and action_id and task.pending.payload.get("action_id") != action_id:
+                yield AgentStreamEvent(event_type="ERROR", task_id=task.task_id, error="대기 중인 단말기 작업과 결과가 일치하지 않습니다.")
+                yield AgentStreamEvent(event_type="DONE")
+                return
+
+            rt = build_run_context(client or task.client, {**task.client_context, **(client_context or {})}, task.latest_user_message())
             task.client_context = strip_secrets(rt.client_context)
             task.status = "running"
             yield self._task_event(task)
@@ -978,17 +996,18 @@ class AgentRuntime:
             async for ev in self._run_loop(task, rt):
                 yield ev
         except Exception as e:
-            logger.error(f"[AGENT_TASK_RESUME_ERROR] task={task.task_id} {e}", exc_info=True)
-            task.status = "failed"
-            await agent_task_store.save(task)
+            logger.error(f"[AGENT_TASK_RESUME_ERROR] task={task.task_id if task else task_id} {e}", exc_info=True)
+            if task is not None:
+                task.status = "failed"
+                await agent_task_store.save(task)
             yield AgentStreamEvent(
                 event_type="ERROR",
                 error="일시적인 처리 오류가 발생했어요. 잠시 후 다시 시도해 주세요.",
-                task_id=task.task_id,
+                task_id=task.task_id if task else task_id,
             )
             yield AgentStreamEvent(event_type="DONE")
         finally:
-            await agent_task_store.release_lock(task.task_id)
+            await agent_task_store.release_lock(task_id)
 
     # ------------------------------------------------------------------ #
     # 메인 루프
@@ -2195,11 +2214,37 @@ class AgentRuntime:
     # 경험 기록과 신호 (episodes.py, route_memory.py)
     # ------------------------------------------------------------------ #
     _background: set = set()
+    _bg_semaphore: Optional[asyncio.Semaphore] = None
+
+    def _get_bg_semaphore(self) -> asyncio.Semaphore:
+        if self._bg_semaphore is None:
+            self._bg_semaphore = asyncio.Semaphore(32)
+        return self._bg_semaphore
 
     def _spawn(self, coro) -> None:
-        t = asyncio.create_task(coro)
+        if len(self._background) >= 128:
+            coro.close()
+            logger.warning("[AGENT_TASK] background queue full; dropping non-critical turn record")
+            return
+
+        sem = self._get_bg_semaphore()
+
+        async def _guarded():
+            async with sem:
+                await coro
+
+        t = asyncio.create_task(_guarded())
         self._background.add(t)
         t.add_done_callback(self._background.discard)
+
+    async def shutdown(self, timeout: float = 10.0) -> None:
+        if not self._background:
+            return
+        pending = list(self._background)
+        logger.info(f"[AGENT_TASK] draining {len(pending)} background tasks...")
+        done, still_pending = await asyncio.wait(pending, timeout=timeout)
+        for task in still_pending:
+            task.cancel()
 
     async def _record_turn(self, task: AgentTask) -> None:
         """끝난 턴을 에피소드로 남기고, 운영 요청이면 경로 기억에 '관찰'로 더한다(후보일 뿐 힌트가 되지는 않는다)."""

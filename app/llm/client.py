@@ -2,13 +2,17 @@
 LLM Client integration module for LiteLLM / vLLM (OpenAI-compatible) via HTTPX
 Bypasses Cloudflare / SDK-level header blocking and handles streaming natively.
 """
+from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Dict, Any, List, Optional
 import json
 import httpx
 
 from app.core.config import settings
+from app.core.http_client import http_client_manager
 from app.core.logging import logger
 import re
+
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
 
 
 class StreamingThoughtExtractor:
@@ -91,6 +95,15 @@ class LLMClient:
             f"Initialized LLMClient (HTTPX) pointing to {self._base_url} (Model: {settings.LLM_MODEL_NAME})"
         )
 
+    @asynccontextmanager
+    async def _borrow_client(self) -> AsyncGenerator[httpx.AsyncClient, None]:
+        # 테스트에서 httpx.AsyncClient를 패치한 경우 패치된 팩토리를 그대로 사용한다.
+        if httpx.AsyncClient is not _REAL_ASYNC_CLIENT:
+            async with httpx.AsyncClient(timeout=self._timeout) as client:
+                yield client
+            return
+        yield http_client_manager.get_client()
+
     def _get_headers(self) -> Dict[str, str]:
         headers = {
             "Content-Type": "application/json",
@@ -127,9 +140,9 @@ class LLMClient:
         url = f"{self._base_url}/chat/completions"
         headers = self._get_headers()
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        async with self._borrow_client() as client:
             try:
-                async with client.stream("POST", url, json=payload, headers=headers) as response:
+                async with client.stream("POST", url, json=payload, headers=headers, timeout=self._timeout) as response:
                     if response.status_code != 200:
                         err_body = await response.aread()
                         logger.error(

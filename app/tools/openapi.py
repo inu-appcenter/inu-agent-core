@@ -4,6 +4,7 @@ Dynamically syncs endpoints from Spring Boot /v3/api-docs and transforms them in
 """
 from typing import Dict, Any, List, Optional
 import re
+from urllib.parse import quote
 import httpx
 
 from app.core.auth_token import extract_token
@@ -104,7 +105,10 @@ class OpenApiTool(BaseTool):
         query_params = {}
         for k, v in coerced_arguments.items():
             if k in path_vars:
-                url_path = url_path.replace(f"{{{k}}}", str(v))
+                raw_val = str(v)
+                if "/" in raw_val or "\\" in raw_val or ".." in raw_val:
+                    return {"error": f"유효하지 않은 경로 파라미터입니다: {k}"}
+                url_path = url_path.replace(f"{{{k}}}", quote(raw_val, safe=""))
             elif not declared_props or k in declared_props:
                 query_params[k] = v
 

@@ -27,7 +27,7 @@ from app.core.logging import logger
 from app.llm.schemas import ClientActionInstruction, ClientActionRequest
 from app.tools.campus_client_browse import infer_auth_domain
 from app.agent.dates import annotate_dates
-from app.tools.campus_web_fetch import MAX_FETCH_BYTES, validate_inu_url
+from app.tools.campus_web_fetch import MAX_FETCH_BYTES, fetch_inu_url_bounded, validate_inu_url
 
 BROWSER_OPEN = "browser_open"
 BROWSER_CLICK = "browser_click"
@@ -417,27 +417,34 @@ class BrowserController:
         if re.search(r"/(?:[a-z]+-)?api/", urlparse(url).path):
             headers["Accept"] = "application/json"  # 공개 API는 HTML을 달라고 하면 XML을 준다
         try:
-            async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, follow_redirects=True, headers=headers) as client:
-                resp = await (client.post(url, data=data) if data is not None else client.get(url))
+            async with httpx.AsyncClient(timeout=FETCH_TIMEOUT, follow_redirects=False) as client:
+                status_code, final_url, resp_headers, encoding_hint, raw = await fetch_inu_url_bounded(
+                    client,
+                    url,
+                    headers=headers,
+                    method="POST" if data is not None else "GET",
+                    data=data,
+                    max_bytes=MAX_FETCH_BYTES,
+                )
+        except ValueError as e:
+            return {}, f"학교 밖 사이트로 이동해서 중단했습니다: {e}"
         except Exception as e:
             logger.warning(f"[BROWSER] fetch failed {url}: {e}")
             return {}, f"페이지를 불러오지 못했습니다 ({type(e).__name__}). 잠시 후 다시 시도하거나 다른 경로를 찾으세요."
-        final_url = str(resp.url)
         ok, err = validate_inu_url(final_url)
         if not ok:
             return {}, f"학교 밖 사이트로 이동해서 중단했습니다: {err}"
-        if resp.status_code in (401, 403):
+        if status_code in (401, 403):
             return {"url": final_url, "login_wall": True, "title": "", "text": "", "elements": [], "forms": []}, ""
-        if resp.status_code >= 400:
-            return {}, f"페이지 응답 오류 (HTTP {resp.status_code})"
-        ctype = resp.headers.get("content-type", "")
-        raw = resp.content[:MAX_FETCH_BYTES]
+        if status_code >= 400:
+            return {}, f"페이지 응답 오류 (HTTP {status_code})"
+        ctype = resp_headers.get("content-type", "")
         json_snap = _json_snapshot(raw, final_url)
         if json_snap is not None:
             return json_snap, ""
         if "html" not in ctype and "xml" not in ctype and "text" not in ctype:
             return {}, f"웹페이지가 아닌 파일입니다 ({ctype or '알 수 없음'}). 파일 링크 주소만 사용자에게 안내하세요."
-        encoding = resp.encoding or "utf-8"
+        encoding = encoding_hint or "utf-8"
         head = raw[:2048].decode("ascii", errors="ignore").lower()
         m = re.search(r"charset=[\"']?([a-z0-9_\-]+)", head)
         if m:

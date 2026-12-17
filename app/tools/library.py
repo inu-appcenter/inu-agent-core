@@ -137,7 +137,7 @@ class LibrarySeatTool(BaseTool):
         }
 
         try:
-            async with httpx.AsyncClient(timeout=8.0, verify=False) as client:
+            async with httpx.AsyncClient(timeout=8.0) as client:
                 resp = await client.get(self.api_url, params=params, headers=headers)
                 if resp.status_code != 200:
                     return {"error": f"도서관 좌석 서버 응답 오류 (HTTP {resp.status_code})"}

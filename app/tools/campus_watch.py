@@ -4,6 +4,7 @@ Handles library seat vacancy alert reservations (Sniper), study room cancellatio
 and managing watch jobs.
 """
 from typing import Dict, Any, List, Optional
+from urllib.parse import quote
 import httpx
 import re
 
@@ -97,7 +98,7 @@ class CampusWatchTool(BaseTool):
             headers["Auth"] = clean_token
             headers["Authorization"] = f"Bearer {clean_token}"
 
-        candidate_urls = [self.portal_server_url, "https://intip.inuappcenter.kr"]
+        candidate_urls = [self.portal_server_url] if self.portal_server_url else []
 
         # 1. 감시 목록 조회
         if action == "LIST":
@@ -140,7 +141,7 @@ class CampusWatchTool(BaseTool):
                 try:
                     async with httpx.AsyncClient(timeout=4.0) as client:
                         resp = await client.delete(
-                            f"{base_url.rstrip('/')}/api/v1/agent/watch-jobs/{job_id}",
+                            f"{base_url.rstrip('/')}/api/v1/agent/watch-jobs/{quote(str(job_id), safe='')}",
                             headers=headers,
                         )
                         if resp.status_code in [200, 204]:

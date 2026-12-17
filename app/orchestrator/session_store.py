@@ -11,13 +11,15 @@ import redis.asyncio as aioredis
 
 from app.core.config import settings
 from app.core.logging import logger
+from app.core.redis_client import redis_manager
+
+MAX_MEMORY_ENTRIES = 2000
 
 
 class ActionSessionStore:
     def __init__(self) -> None:
         self._redis_client: Optional[aioredis.Redis] = None
         self._redis_unavailable: bool = False
-        self._warned_fallback: bool = False
         self._memory_store: Dict[str, tuple[float, str]] = {}
 
     @staticmethod
@@ -27,34 +29,19 @@ class ActionSessionStore:
     async def _get_redis(self) -> Optional[aioredis.Redis]:
         if self._redis_unavailable:
             return None
-        if self._redis_client is None:
-            try:
-                client = aioredis.Redis(
-                    host=settings.REDIS_HOST,
-                    port=settings.REDIS_PORT,
-                    password=settings.REDIS_PASSWORD or None,
-                    db=settings.REDIS_DB,
-                    decode_responses=True,
-                    socket_connect_timeout=1.5,
-                    socket_timeout=1.5,
-                )
-                await client.ping()
-                self._redis_client = client
-            except Exception as e:
-                self._redis_unavailable = True
-                if not self._warned_fallback:
-                    self._warned_fallback = True
-                    logger.warning(
-                        f"[ActionSessionStore] Redis unavailable ({type(e).__name__}); using in-memory TTL fallback."
-                    )
-                return None
-        return self._redis_client
+        if self._redis_client is not None:
+            return self._redis_client
+        return await redis_manager.get_client()
 
     def _prune_expired_memory(self) -> None:
         now = time.monotonic()
         expired = [k for k, (exp, _) in self._memory_store.items() if exp <= now]
         for k in expired:
             del self._memory_store[k]
+        if len(self._memory_store) >= MAX_MEMORY_ENTRIES:
+            overflow = len(self._memory_store) - MAX_MEMORY_ENTRIES + 1
+            for k, _ in sorted(self._memory_store.items(), key=lambda kv: kv[1][0])[:overflow]:
+                self._memory_store.pop(k, None)
 
     async def save(
         self,

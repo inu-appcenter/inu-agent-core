@@ -58,6 +58,10 @@ async def check_intip_account(token: str) -> Dict[str, Any]:
             for k, (ts, _) in list(_cache.items()):
                 if now - ts >= CACHE_SECONDS:
                     _cache.pop(k, None)
+            if len(_cache) > 2000:
+                overflow = len(_cache) - 2000
+                for k, _ in sorted(_cache.items(), key=lambda kv: kv[1][0])[:overflow]:
+                    _cache.pop(k, None)
     return dict(result)
 
 
