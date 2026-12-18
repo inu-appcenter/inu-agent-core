@@ -192,7 +192,8 @@ class RouteMemory:
                 for raw in (await r.hgetall(ROUTE_REDIS_KEY)).values():
                     try:
                         items.append(RouteRecord.model_validate_json(raw))
-                    except Exception:
+                    except (ValueError, TypeError) as exc:
+                        logger.debug(f"[RouteMemory] Skipped invalid route record: {exc}")
                         continue
             except Exception as e:
                 logger.warning(f"[RouteMemory] Redis read failed ({type(e).__name__}); using local JSON fallback.")

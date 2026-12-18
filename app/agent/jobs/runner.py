@@ -95,7 +95,8 @@ async def default_executor(name: str, args: Dict[str, Any], route: Optional[List
 def _parse(raw: str) -> Any:
     try:
         return json.loads(raw)
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        logger.debug(f"[JobRunner] JSON parse fallback: {exc}")
         return None
 
 
@@ -139,7 +140,8 @@ _TITLE_URL_RE = re.compile(r'"title"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"url"\s*:\s
 def _unescape(v: str) -> str:
     try:
         return json.loads(f'"{v}"')
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        logger.debug(f"[JobRunner] String unescape fallback: {exc}")
         return v
 
 
