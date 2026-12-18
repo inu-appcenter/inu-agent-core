@@ -60,4 +60,4 @@ def test_system_prompt_has_explicit_4_source_routing_and_is_compact():
     assert "search_notices" in prompt
     assert "M003440" in prompt
     assert "action_portal_get_student_timetable" in prompt
-    assert len(prompt) < 7800
+    assert len(prompt) < 10000

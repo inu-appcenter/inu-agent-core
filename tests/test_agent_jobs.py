@@ -409,8 +409,14 @@ async def test_route_allowlist_survives_rename(monkeypatch):
     from app.agent.jobs.runner import default_executor
     from app.tools.registry import tool_registry
 
-    monkeypatch.setitem(tool_registry._tools, "api_getAllPost_9", _FakeApiTool("api_getAllPost_9", "GET", "/api/councilNotices"))
-    monkeypatch.setitem(tool_registry._tools, "api_deletePost", _FakeApiTool("api_deletePost", "DELETE", "/api/councilNotices"))
+    monkeypatch.setattr(
+        tool_registry,
+        "_tools",
+        {
+            "api_getAllPost_9": _FakeApiTool("api_getAllPost_9", "GET", "/api/councilNotices"),
+            "api_deletePost": _FakeApiTool("api_deletePost", "DELETE", "/api/councilNotices"),
+        },
+    )
     # 저장된 레시피의 옛 이름(api_getAllPost_3)이 없어도 같은 경로의 도구로 실행한다
     step = {"tool": "api_getAllPost_3", "args": {}, "route": ["GET", "/api/councilNotices"]}
     recipe = validate_recipe({**notice_recipe(), "steps": [step]})
