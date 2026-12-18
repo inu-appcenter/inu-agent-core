@@ -260,7 +260,8 @@ class PlaybookStore:
                 for val in raw_map.values():
                     try:
                         out.append(NavigationPlaybook.model_validate_json(val))
-                    except Exception:
+                    except (ValueError, TypeError) as exc:
+                        logger.debug(f"[PlaybookStore] Skipped invalid playbook entry: {exc}")
                         continue
                 return out
             except Exception as e:
@@ -299,8 +300,8 @@ class PlaybookStore:
             try:
                 removed = await r.hdel(PLAYBOOK_REDIS_KEY, playbook_id)
                 return bool(removed)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"[PlaybookStore] Redis hdel failed, falling back to local: {exc}")
         items = self._load_local()
         if playbook_id in items:
             del items[playbook_id]

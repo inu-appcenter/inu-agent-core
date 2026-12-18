@@ -300,7 +300,8 @@ class LLMClient:
                                                 tool_calls_map[idx]["function"]["name"] += tc["function"]["name"]
                                             if tc.get("function", {}).get("arguments"):
                                                 tool_calls_map[idx]["function"]["arguments"] += tc["function"]["arguments"]
-                                except Exception:
+                                except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                                    logger.debug(f"[LLMClient] Skipped malformed SSE chunk: {exc}")
                                     continue
 
                             # Tool calls for engine execution (parsed dict arguments)
@@ -312,7 +313,8 @@ class LLMClient:
                                 raw_args = tc_item["function"]["arguments"]
                                 try:
                                     parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                                except Exception:
+                                except (json.JSONDecodeError, TypeError) as exc:
+                                    logger.debug(f"[LLMClient] Raw tool args fallback: {exc}")
                                     parsed_args = {"query": raw_args}
                                 parsed_tc = {
                                     "id": tc_item.get("id"),
@@ -753,8 +755,8 @@ class LLMClient:
                             "arguments": fn_args if isinstance(fn_args, dict) else {},
                         }
                     })
-            except Exception:
-                pass
+            except (json.JSONDecodeError, TypeError, ValueError, AttributeError) as exc:
+                logger.debug(f"[LLMClient] Failed to parse prompt-based tool call block: {exc}")
         return tcs
 
 

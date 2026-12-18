@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 import re
 
+from app.core.logging import logger
 from app.tools.campus_web_fetch import validate_inu_url
 
 MAX_TEXT_CHARS = 30000
@@ -440,8 +441,8 @@ def parse_html(html: str, url: str) -> Dict[str, Any]:
     try:
         parser.feed(html)
         parser.close()
-    except Exception:
-        pass
+    except (ValueError, TypeError) as exc:
+        logger.debug(f"[SnapshotParser] HTML feed/close skipped: {exc}")
     snap = parser.result()
     snap["url"] = url
     # 메뉴·꼬리말은 본문에서 빼지만, 꼬리말의 주소·전화(기관 위치)는 자주 묻는 정보라 따로 남긴다

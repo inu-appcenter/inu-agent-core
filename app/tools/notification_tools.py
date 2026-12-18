@@ -268,8 +268,8 @@ class DailyBriefTool(BaseTool):
                         if get_resp.status_code == 200:
                             curr_data = get_resp.json()
                             curr_settings = curr_data.get("data", {}) if isinstance(curr_data, dict) else {}
-                    except Exception:
-                        pass
+                    except (httpx.HTTPError, ValueError) as exc:
+                        logger.debug(f"[DailyBriefTool] Prefetch current settings failed: {exc}")
 
                     target_time = str(arguments.get("time") or arguments.get("targetTime") or curr_settings.get("timetableDailyBriefTime") or "08:30").strip()
                     enabled = arguments.get("enabled", True)

@@ -150,9 +150,9 @@ def parse_tool_items(content: str) -> Optional[List[Dict[str, Any]]]:
         text = text[: -len(_TRUNC_TAIL)]
     try:
         return extract_items(json.loads(text))
-    except Exception:
-        pass
-    pairs = _TITLE_URL_RE.findall(text)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        # 길이 제한으로 잘린 JSON이면 정규식 폴백으로 title/url 쌍을 복구한다
+        pairs = _TITLE_URL_RE.findall(text)
     if not pairs:
         return None
     return [{"title": _unescape(t), "url": _unescape(u)} for t, u in pairs]

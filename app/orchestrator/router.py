@@ -19,8 +19,6 @@ class DynamicBusMatcher:
     Dynamically fetches bus stop aliases and route sections from inu-portal-server APIs.
     Performs real-time fuzzy matching with zero hardcoded IDs or station names.
     """
-    _cached_aliases: Optional[List[Dict[str, Any]]] = None
-    _cached_sections: Optional[List[Dict[str, Any]]] = None
 
     @classmethod
     async def get_live_metadata(cls) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -44,150 +42,145 @@ class DynamicBusMatcher:
 
         return aliases, sections
 
+    @staticmethod
+    def _expand_candidate_tokens(cand: str, synonyms: Dict[str, List[str]], *, split_commas: bool = False) -> List[str]:
+        normalized = cand.replace("/", " ")
+        if split_commas:
+            normalized = normalized.replace(",", " ")
+        tokens = [cand.lower()] + [p.strip().lower() for p in normalized.split() if p.strip()]
+        for tok in list(tokens):
+            for canonical, syns in synonyms.items():
+                syns_lower = [s.lower() for s in syns]
+                if tok == canonical.lower() or tok in syns_lower:
+                    tokens.extend(syns_lower)
+                    tokens.append(canonical.lower())
+        return tokens
+
+    @staticmethod
+    def _format_stop_label(name: str, alias: str, fallback: str = "") -> str:
+        if name and alias and alias not in name:
+            return f"{name}({alias})"
+        return name or alias or fallback
+
+    @classmethod
+    def _match_sections(
+        cls,
+        sections: List[Dict[str, Any]],
+        target_text: str,
+        synonyms: Dict[str, List[str]],
+        *,
+        include_tab: bool,
+        fuzzy: bool,
+    ) -> tuple[Optional[str], str, str, float]:
+        best_id, best_name, best_tab, best_score = None, "", "", 0.0
+        target_low = target_text.lower()
+        for sec in sections:
+            if not isinstance(sec, dict):
+                continue
+            s_name, s_alias, s_id, tab_name = (
+                sec.get("startBstopName") or "",
+                sec.get("startBstopAlias") or "",
+                sec.get("startBstopId"),
+                sec.get("tabName") or "",
+            )
+            cands = [s_alias, s_name, tab_name] if include_tab else [s_alias, s_name]
+            for cand in cands:
+                if not cand:
+                    continue
+                tokens = cls._expand_candidate_tokens(cand, synonyms)
+                if any(t in target_low for t in tokens):
+                    return s_id, cls._format_stop_label(s_name, s_alias), tab_name, 1.0
+                if fuzzy:
+                    ratio = difflib.SequenceMatcher(None, target_low, cand.lower()).ratio()
+                    if ratio > best_score and ratio > 0.4:
+                        best_score = ratio
+                        best_id, best_name, best_tab = s_id, cls._format_stop_label(s_name, s_alias), tab_name
+        return best_id, best_name, best_tab, best_score
+
+    @classmethod
+    def _match_aliases(
+        cls,
+        aliases: List[Dict[str, Any]],
+        target_text: str,
+        synonyms: Dict[str, List[str]],
+        initial_score: float,
+    ) -> tuple[Optional[str], str, float]:
+        best_id, best_name, best_score = None, "", initial_score
+        target_low = target_text.lower()
+        for a in aliases:
+            if not isinstance(a, dict):
+                continue
+            bstop_id, bstop_name, stop_alias, memo = (
+                a.get("bstopId"),
+                a.get("bstopName") or "",
+                a.get("stopAlias") or "",
+                a.get("memo") or "",
+            )
+            if "도착" in memo and best_score >= 0.5:
+                continue
+            for cand in (stop_alias, bstop_name, memo):
+                if not cand:
+                    continue
+                tokens = cls._expand_candidate_tokens(cand, synonyms, split_commas=True)
+                if any(t in target_low for t in tokens):
+                    return bstop_id, cls._format_stop_label(bstop_name, stop_alias), 1.0
+                ratio = difflib.SequenceMatcher(None, target_low, cand.lower()).ratio()
+                if ratio > best_score and ratio > 0.4:
+                    best_score = ratio
+                    best_id, best_name = bstop_id, cls._format_stop_label(bstop_name, stop_alias)
+        return best_id, best_name, best_score
+
     @classmethod
     async def resolve_stop_and_routes(
         cls, query: str, user_stop_param: Optional[str] = None
     ) -> tuple[Optional[str], str, str, List[str]]:
+        from app.tools.coercer import CAMPUS_SYNONYMS
+
         aliases, sections = await cls.get_live_metadata()
         target_text = (user_stop_param or query).strip()
-
         matched_bstop_id = None
         resolved_stop_name = "인천대입구역 2번출구"
         matched_tab_name = "인입런"
         valid_routes: List[str] = []
-
-        # 1. Match from live server route sections first (actual boarding/origin stops like 공대/자연대, 인입런, 지정단런)
         best_score = 0.0
-        from app.tools.coercer import CAMPUS_SYNONYMS
 
         if sections:
-            # Pass 1-A: Exact alias/name matching with synonyms (prioritize actual stop over tab name)
-            for sec in sections:
-                if not isinstance(sec, dict):
-                    continue
-                s_name = sec.get("startBstopName") or ""
-                s_alias = sec.get("startBstopAlias") or ""
-                s_id = sec.get("startBstopId")
-                tab_name = sec.get("tabName") or ""
+            matched_bstop_id, sec_label, sec_tab, best_score = cls._match_sections(
+                sections, target_text, CAMPUS_SYNONYMS, include_tab=False, fuzzy=False
+            )
+            if matched_bstop_id:
+                resolved_stop_name, matched_tab_name = sec_label, sec_tab
+            else:
+                matched_bstop_id, sec_label, sec_tab, best_score = cls._match_sections(
+                    sections, target_text, CAMPUS_SYNONYMS, include_tab=True, fuzzy=True
+                )
+                if matched_bstop_id:
+                    resolved_stop_name, matched_tab_name = sec_label, sec_tab
 
-                for cand in [s_alias, s_name]:
-                    if not cand:
-                        continue
-                    cand_tokens = [cand.lower()] + [p.strip().lower() for p in cand.replace("/", " ").split() if p.strip()]
-                    for tok in list(cand_tokens):
-                        for canonical, syns in CAMPUS_SYNONYMS.items():
-                            if tok == canonical.lower() or tok in [s.lower() for s in syns]:
-                                cand_tokens.extend([s.lower() for s in syns])
-                                cand_tokens.append(canonical.lower())
-
-                    if any(t in target_text.lower() for t in cand_tokens):
-                        matched_bstop_id = s_id
-                        resolved_stop_name = f"{s_name}({s_alias})" if s_name and s_alias and s_alias not in s_name else (s_name or s_alias)
-                        matched_tab_name = tab_name
-                        best_score = 1.0
-                        break
-                if best_score == 1.0:
-                    break
-
-            # Pass 1-B: Fallback to tabName and fuzzy matching if exact stop alias/name not matched
-            if not matched_bstop_id:
-                for sec in sections:
-                    if not isinstance(sec, dict):
-                        continue
-                    s_name = sec.get("startBstopName") or ""
-                    s_alias = sec.get("startBstopAlias") or ""
-                    s_id = sec.get("startBstopId")
-                    tab_name = sec.get("tabName") or ""
-
-                    for cand in [s_alias, s_name, tab_name]:
-                        if not cand:
-                            continue
-                        cand_tokens = [cand.lower()] + [p.strip().lower() for p in cand.replace("/", " ").split() if p.strip()]
-                        for tok in list(cand_tokens):
-                            for canonical, syns in CAMPUS_SYNONYMS.items():
-                                if tok == canonical.lower() or tok in [s.lower() for s in syns]:
-                                    cand_tokens.extend([s.lower() for s in syns])
-                                    cand_tokens.append(canonical.lower())
-
-                        if any(t in target_text.lower() for t in cand_tokens):
-                            matched_bstop_id = s_id
-                            resolved_stop_name = f"{s_name}({s_alias})" if s_name and s_alias and s_alias not in s_name else (s_name or s_alias)
-                            matched_tab_name = tab_name
-                            best_score = 1.0
-                            break
-                        ratio = difflib.SequenceMatcher(None, target_text.lower(), cand.lower()).ratio()
-                        if ratio > best_score and ratio > 0.4:
-                            best_score = ratio
-                            matched_bstop_id = s_id
-                            resolved_stop_name = f"{s_name}({s_alias})" if s_name and s_alias and s_alias not in s_name else (s_name or s_alias)
-                            matched_tab_name = tab_name
-                    if best_score == 1.0:
-                        break
-
-        # 2. Match from live server stop aliases if not matched with high confidence from route sections
         if not matched_bstop_id or best_score < 0.8:
-            for a in aliases:
-                if not isinstance(a, dict):
-                    continue
-                bstop_id = a.get("bstopId")
-                bstop_name = a.get("bstopName") or ""
-                stop_alias = a.get("stopAlias") or ""
-                memo = a.get("memo") or ""
+            alias_id, alias_label, alias_score = cls._match_aliases(aliases, target_text, CAMPUS_SYNONYMS, best_score)
+            if alias_id:
+                matched_bstop_id, resolved_stop_name, best_score = alias_id, alias_label, alias_score
 
-                # Skip destination-only drop-off stops if possible
-                if "도착" in memo and best_score >= 0.5:
-                    continue
-
-                candidates = [stop_alias, bstop_name, memo]
-                for cand in candidates:
-                    if not cand:
-                        continue
-                    cand_tokens = [cand.lower()] + [p.strip().lower() for p in cand.replace("/", " ").replace(",", " ").split() if p.strip()]
-                    for tok in list(cand_tokens):
-                        for canonical, syns in CAMPUS_SYNONYMS.items():
-                            if tok == canonical.lower() or tok in [s.lower() for s in syns]:
-                                cand_tokens.extend([s.lower() for s in syns])
-                                cand_tokens.append(canonical.lower())
-
-                    if any(t in target_text.lower() for t in cand_tokens):
-                        matched_bstop_id = bstop_id
-                        resolved_stop_name = f"{bstop_name}({stop_alias})" if bstop_name and stop_alias and stop_alias not in bstop_name else (bstop_name or stop_alias)
-                        best_score = 1.0
-                        break
-                    ratio = difflib.SequenceMatcher(None, target_text.lower(), cand.lower()).ratio()
-                    if ratio > best_score and ratio > 0.4:
-                        best_score = ratio
-                        matched_bstop_id = bstop_id
-                        resolved_stop_name = f"{bstop_name}({stop_alias})" if bstop_name and stop_alias and stop_alias not in bstop_name else (bstop_name or stop_alias)
-                if best_score == 1.0:
-                    break
-
-        # 3. Default to first route section if not found
         if not matched_bstop_id and sections:
             first_sec = sections[0]
             matched_bstop_id = first_sec.get("startBstopId")
-            first_alias = first_sec.get("startBstopAlias") or ""
-            first_name = first_sec.get("startBstopName") or ""
-            resolved_stop_name = f"{first_name}({first_alias})" if first_name and first_alias and first_alias not in first_name else (first_name or first_alias or "인천대입구역 2번출구")
+            resolved_stop_name = cls._format_stop_label(
+                first_sec.get("startBstopName") or "", first_sec.get("startBstopAlias") or "", "인천대입구역 2번출구"
+            )
             matched_tab_name = first_sec.get("tabName") or "인입런"
 
-        # 4. Extract valid serviced route numbers for this stop
         if matched_bstop_id and sections:
-            matched_sec_list = [
+            matched_secs = [
                 s for s in sections
                 if s.get("startBstopId") and (s.get("startBstopId") == matched_bstop_id or str(s.get("startBstopId")) in str(matched_bstop_id))
             ]
-            if matched_sec_list:
-                matched_tab_name = matched_sec_list[0].get("tabName") or matched_tab_name
-                sec_alias = matched_sec_list[0].get("startBstopAlias") or ""
-                sec_name = matched_sec_list[0].get("startBstopName") or ""
-                if sec_name and sec_alias and sec_alias not in sec_name:
-                    resolved_stop_name = f"{sec_name}({sec_alias})"
-                elif sec_name:
-                    resolved_stop_name = sec_name
-                elif sec_alias:
-                    resolved_stop_name = sec_alias
-                for s in matched_sec_list:
+            if matched_secs:
+                matched_tab_name = matched_secs[0].get("tabName") or matched_tab_name
+                resolved_stop_name = cls._format_stop_label(
+                    matched_secs[0].get("startBstopName") or "", matched_secs[0].get("startBstopAlias") or "", resolved_stop_name
+                )
+                for s in matched_secs:
                     r_no = s.get("routeNo")
                     if r_no and r_no not in valid_routes:
                         valid_routes.append(r_no)
@@ -423,7 +416,7 @@ class AgentRouter:
 
         return {
             "thought": f"'{query[:20]}...' 질문을 해결하기 위해 필요한 캠퍼스 시스템을 확인하고 있습니다.",
-            "tools": [t.category for t in candidate_tools[:2]],
+            "tools": list(dict.fromkeys(t.category for t in candidate_tools))[:2],
         }
 
     @classmethod
@@ -515,6 +508,39 @@ class AgentRouter:
 
         return {"thought": "", "tools": []}
 
+    @staticmethod
+    def _resolve_fallback_entity_query(
+        history: Optional[List[Any]],
+        client_context: Optional[Dict[str, Any]],
+        academic_context: Optional[Dict[str, Any]],
+    ) -> Optional[str]:
+        if academic_context and isinstance(academic_context, dict):
+            found = academic_context.get("advisor") or academic_context.get("advisorProfessorName") or academic_context.get("departmentName")
+            if found:
+                return found
+        if client_context:
+            for key in ("academicDisplay", "academic"):
+                sec = client_context.get(key)
+                if isinstance(sec, dict):
+                    found = sec.get("advisorProfessorName") or sec.get("profNm") or sec.get("departmentName") or sec.get("deptName")
+                    if found:
+                        return found
+        if history:
+            name_pattern = re.compile(r"([가-힣]{2,4})\s*(?:교수님|교수|선생님)")
+            dept_pattern = re.compile(r"([가-힣]+(?:학부|학과|과))")
+            non_names = {"지도", "담임", "전담", "학과", "학부", "담당", "우리", "해당", "어떤", "무슨", "소속", "모든", "학생", "학우"}
+            for h in reversed(history[-6:]):
+                content = getattr(h, "content", None) or (h.get("content") if isinstance(h, dict) else "")
+                if not content:
+                    continue
+                for m in reversed(name_pattern.findall(content)):
+                    if m not in non_names:
+                        return m
+                dept_matches = dept_pattern.findall(content)
+                if dept_matches:
+                    return dept_matches[-1]
+        return None
+
     @classmethod
     async def extract_tool_arguments(
         cls,
@@ -602,56 +628,17 @@ class AgentRouter:
         except Exception as e:
             logger.warning(f"LLM parameter extraction failed for {tool.name}: {e}")
 
-        # Post-Processing: Entity Context Fallback & Normalization for search queries
         if "query" in properties:
             curr_query = str(extracted_args.get("query") or "").strip()
             is_generic = cls._is_generic_contact_term(curr_query)
-
             if not curr_query or is_generic:
-                resolved_name = None
-
-                # 1. Fallback from academic_context (from 1st-hop PORTAL execution in ReAct chain)
-                if academic_context and isinstance(academic_context, dict):
-                    resolved_name = academic_context.get("advisor") or academic_context.get("advisorProfessorName") or academic_context.get("departmentName")
-
-                # 2. Fallback from client_context (Academic advisor / department)
-                if not resolved_name and client_context:
-                    acad_disp = client_context.get("academicDisplay")
-                    if isinstance(acad_disp, dict):
-                        resolved_name = acad_disp.get("advisorProfessorName") or acad_disp.get("profNm") or acad_disp.get("departmentName") or acad_disp.get("deptName")
-                    if not resolved_name:
-                        acad = client_context.get("academic")
-                        if isinstance(acad, dict):
-                            resolved_name = acad.get("advisorProfessorName") or acad.get("profNm") or acad.get("departmentName") or acad.get("deptName")
-
-                # 3. Fallback from history (Search for professor names / department names in recent turns)
-                if not resolved_name and history:
-                    name_pattern = re.compile(r"([가-힣]{2,4})\s*(?:교수님|교수|선생님)")
-                    dept_pattern = re.compile(r"([가-힣]+(?:학부|학과|과))")
-                    non_names = {"지도", "담임", "전담", "학과", "학부", "담당", "우리", "해당", "어떤", "무슨", "소속", "모든", "학생", "학우"}
-
-                    for h in reversed(history[-6:]):
-                        content = getattr(h, "content", None) or (h.get("content") if isinstance(h, dict) else "")
-                        if content:
-                            matches = name_pattern.findall(content)
-                            for m in reversed(matches):
-                                if m not in non_names:
-                                    resolved_name = m
-                                    break
-                            if resolved_name:
-                                break
-                            dept_matches = dept_pattern.findall(content)
-                            if dept_matches:
-                                resolved_name = dept_matches[-1]
-                                break
-
+                resolved_name = cls._resolve_fallback_entity_query(history, client_context, academic_context)
                 if resolved_name:
                     logger.info(f"Resolved empty/generic query fallback to '{resolved_name}' from conversation/client/academic context")
                     extracted_args["query"] = resolved_name
                 elif is_generic:
                     extracted_args["query"] = ""
 
-            # Clean query suffixes
             if extracted_args.get("query"):
                 cleaned = cls._clean_entity_query(str(extracted_args["query"]))
                 if len(cleaned) >= 2:

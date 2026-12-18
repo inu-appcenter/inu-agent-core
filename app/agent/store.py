@@ -125,8 +125,8 @@ class AgentTaskStore:
                 if acquired:
                     self._record_owner_token(task_id, token)
                 return acquired
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"[AgentTaskStore] Redis acquire_lock failed, falling back to memory: {exc}")
         self._prune()
         if key in self._memory_locks:
             return False
@@ -144,8 +144,8 @@ class AgentTaskStore:
                     await r.eval(_RELEASE_LUA, 1, key, token)
                 else:
                     await r.delete(key)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"[AgentTaskStore] Redis release_lock failed, falling back to memory: {exc}")
         existing = self._memory_locks.get(key)
         if existing is not None and (token is None or existing[1] == token):
             self._memory_locks.pop(key, None)

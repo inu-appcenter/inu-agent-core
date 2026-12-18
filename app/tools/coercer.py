@@ -4,7 +4,7 @@ Generic, schema-driven parameter validation, type coercion, and semantic synonym
 for MCP and native tools, eliminating brittle domain-specific hardcodings in the orchestrator.
 """
 import re
-from typing import Dict, Any, Optional
+from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone, timedelta
 from app.core.logging import logger
 
@@ -109,11 +109,181 @@ class SchemaCoercer:
     Ensures LLM inputs comply with tool definitions without hardcoded engine branches.
     """
 
+    @staticmethod
+    def _coerce_aliases_and_defaults(properties: Dict[str, Any], coerced: Dict[str, Any]) -> None:
+        for target_key in ("q", "query", "keyword"):
+            if target_key in properties and not coerced.get(target_key):
+                for alias in ("q", "query", "keyword", "searchWord", "searchTerm", "search"):
+                    if alias != target_key and coerced.get(alias):
+                        coerced[target_key] = coerced.pop(alias)
+                        break
+                break
+
+        for param in ("keyword", "courseTitle", "q", "query"):
+            if param in coerced and coerced[param]:
+                val = str(coerced[param]).strip()
+                if val in COMMON_COURSE_ALIASES:
+                    coerced[param] = COMMON_COURSE_ALIASES[val]
+
+        kst_now = datetime.now(timezone(timedelta(hours=9)))
+        if "year" in properties and coerced.get("year") in (None, ""):
+            coerced["year"] = kst_now.year
+        if "term" in properties:
+            raw_term = coerced.get("term")
+            if raw_term is not None:
+                term_str = str(raw_term).strip().upper()
+                if term_str in ("1", "1학기", "FIRST", "1ST", "10"):
+                    coerced["term"] = "FIRST"
+                elif term_str in ("2", "2학기", "SECOND", "2ND", "20"):
+                    coerced["term"] = "SECOND"
+                elif term_str in ("SUMMER", "여름", "여름학기", "계절학기"):
+                    coerced["term"] = "SUMMER"
+                elif term_str in ("WINTER", "겨울", "겨울학기"):
+                    coerced["term"] = "WINTER"
+            else:
+                coerced["term"] = "SECOND" if kst_now.month >= 7 else "FIRST"
+
+        if "month" in properties and coerced.get("month") in (None, ""):
+            coerced["month"] = kst_now.month
+        if "day" in properties and coerced.get("day") in (None, ""):
+            coerced["day"] = kst_now.weekday() + 1
+        if "cafeteria" in properties and coerced.get("cafeteria") in (None, ""):
+            coerced["cafeteria"] = "학생식당"
+
+    @staticmethod
+    def _normalize_department_args(properties: Dict[str, Any], coerced: Dict[str, Any]) -> None:
+        if "deptName" not in properties:
+            return
+        if coerced.get("keyword") and not coerced.get("deptName"):
+            raw_kw = str(coerced["keyword"]).strip()
+            for canon_dept, aliases in KOREAN_DEPARTMENTS.items():
+                if raw_kw == canon_dept or raw_kw in aliases:
+                    coerced["deptName"] = canon_dept
+                    coerced.pop("keyword", None)
+                    break
+
+        if not coerced.get("deptName"):
+            return
+        raw_dept = str(coerced["deptName"]).strip()
+        grade_match = re.search(r"([1-4])\s*학년", raw_dept)
+        if grade_match:
+            extracted_grade = grade_match.group(1)
+            raw_dept = re.sub(r"([1-4])\s*학년", "", raw_dept).strip()
+            if "hyNames" in properties and not coerced.get("hyNames"):
+                coerced["hyNames"] = [extracted_grade]
+
+        for canon_dept, aliases in KOREAN_DEPARTMENTS.items():
+            if raw_dept == canon_dept or raw_dept in aliases or raw_dept.startswith(canon_dept):
+                coerced["deptName"] = canon_dept
+                break
+
+        if coerced.get("keyword") and (
+            coerced["keyword"] == coerced["deptName"]
+            or coerced["keyword"] in KOREAN_DEPARTMENTS.get(coerced["deptName"], [])
+        ):
+            coerced.pop("keyword", None)
+
+    @staticmethod
+    def _coerce_scalar_type(param: str, prop: Dict[str, Any], val: Any) -> Any:
+        p_type = prop.get("type")
+        p_desc = str(prop.get("description", "")).lower()
+        if val is None:
+            return val
+
+        if p_type == "integer":
+            if str(val).strip().upper() in ("TODAY", "오늘", "NOW", "지금"):
+                kst_now = datetime.now(timezone(timedelta(hours=9)))
+                out: Any = kst_now.weekday() + 1 if any(kw in p_desc for kw in ("요일", "day", "week")) else kst_now.day
+            else:
+                try:
+                    out = int(val)
+                except (ValueError, TypeError):
+                    logger.debug(f"SchemaCoercer: could not coerce {param}={val} to integer")
+                    return val
+            if prop.get("minimum") is not None and out < int(prop["minimum"]):
+                out = int(prop["minimum"])
+            if prop.get("maximum") is not None and out > int(prop["maximum"]):
+                out = int(prop["maximum"])
+            return out
+
+        if p_type == "number":
+            try:
+                out_f = float(val)
+                if prop.get("minimum") is not None and out_f < float(prop["minimum"]):
+                    out_f = float(prop["minimum"])
+                if prop.get("maximum") is not None and out_f > float(prop["maximum"]):
+                    out_f = float(prop["maximum"])
+                return out_f
+            except (ValueError, TypeError):
+                logger.debug(f"SchemaCoercer: could not coerce {param}={val} to number")
+                return val
+
+        if p_type == "boolean" and isinstance(val, str):
+            clean = val.strip().lower()
+            if clean in ("true", "1", "yes", "y", "t"):
+                return True
+            if clean in ("false", "0", "no", "n", "f"):
+                return False
+            return val
+
+        if p_type == "array":
+            if not isinstance(val, list):
+                val_str = str(val).strip()
+                digits = "".join(filter(str.isdigit, val_str))
+                if digits and "hy" in param.lower():
+                    return [digits]
+                if "," in val_str:
+                    return [item.strip() for item in val_str.split(",") if item.strip()]
+                return [val_str] if val_str else []
+            if "hy" in param.lower():
+                return [
+                    "".join(filter(str.isdigit, str(item))) or str(item).strip()
+                    for item in val
+                ]
+            return [str(x) for x in val]
+
+        return val
+
+    @staticmethod
+    def _coerce_enum_value(p_enum: List[Any], val: Any) -> Any:
+        if not isinstance(val, str) or any("\ufffd" in str(e) for e in p_enum):
+            return val
+        val_clean = val.strip()
+        if val_clean in p_enum:
+            return val_clean
+        for e in p_enum:
+            if str(e).lower() == val_clean.lower():
+                return e
+        upper_val = val_clean.upper()
+        if upper_val + "S" in p_enum:
+            return upper_val + "S"
+        if upper_val.endswith("S") and upper_val[:-1] in p_enum:
+            return upper_val[:-1]
+        for target_val, syn_list in CAMPUS_SYNONYMS.items():
+            if target_val in p_enum and (
+                val_clean in syn_list
+                or any(len(syn) >= 2 and not syn.isdigit() and syn in val_clean for syn in syn_list)
+            ):
+                return target_val
+        for fallback in ("AUTO", "전체", "ALL"):
+            if fallback in p_enum:
+                return fallback
+        return val
+
+    @staticmethod
+    def _coerce_sort_param(prop: Dict[str, Any], p_enum: Optional[List[Any]], val: Any) -> Any:
+        if not isinstance(val, str) or not (prop.get("default") == "date" or (p_enum and "date" in p_enum)):
+            return val
+        sort_clean = val.strip().lower()
+        if sort_clean in ("latest", "recent", "newest", "desc", "date", "최신", "최신순", "날짜", "날짜순"):
+            return "date"
+        if sort_clean in ("views", "view", "popular", "view_count", "조회", "조회수", "조회순", "인기순"):
+            return "view"
+        return val
+
     @classmethod
     def coerce(cls, schema: Optional[Dict[str, Any]], args: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        """
-        Dynamically coerces argument types and enum values based on the tool's inputSchema.
-        """
+        """Dynamically coerces argument types and enum values based on the tool's inputSchema."""
         if not schema or not isinstance(args, dict):
             return dict(args or {})
 
@@ -122,219 +292,17 @@ class SchemaCoercer:
             return dict(args)
 
         coerced = dict(args)
-
-        # 0. Parameter Alias Coercion (e.g. query <-> q <-> keyword)
-        if "q" in properties and (not coerced.get("q")):
-            for alias in ["query", "keyword", "searchWord", "searchTerm", "search"]:
-                if coerced.get(alias):
-                    coerced["q"] = coerced.pop(alias)
-                    break
-        elif "query" in properties and (not coerced.get("query")):
-            for alias in ["q", "keyword", "searchWord", "searchTerm", "search"]:
-                if coerced.get(alias):
-                    coerced["query"] = coerced.pop(alias)
-                    break
-        elif "keyword" in properties and (not coerced.get("keyword")):
-            for alias in ["q", "query", "searchWord", "searchTerm", "search"]:
-                if coerced.get(alias):
-                    coerced["keyword"] = coerced.pop(alias)
-                    break
-
-        # Resolve course abbreviations in search parameters (e.g. 모소 -> 모바일소프트웨어)
-        for param in ["keyword", "courseTitle", "q", "query"]:
-            if param in coerced and coerced[param]:
-                val = str(coerced[param]).strip()
-                if val in COMMON_COURSE_ALIASES:
-                    coerced[param] = COMMON_COURSE_ALIASES[val]
-
-        # Academic Year, Term, Month, Day Auto-Defaults (Korean KST timezone)
-        kst_now = datetime.now(timezone(timedelta(hours=9)))
-        if "year" in properties and (not coerced.get("year")):
-            coerced["year"] = kst_now.year
-        if "term" in properties:
-            raw_term = coerced.get("term")
-            if raw_term is not None:
-                term_str = str(raw_term).strip().upper()
-                if term_str in ["1", "1학기", "FIRST", "1ST", "10"]:
-                    coerced["term"] = "FIRST"
-                elif term_str in ["2", "2학기", "SECOND", "2ND", "20"]:
-                    coerced["term"] = "SECOND"
-                elif term_str in ["SUMMER", "여름", "여름학기", "계절학기"]:
-                    coerced["term"] = "SUMMER"
-                elif term_str in ["WINTER", "겨울", "겨울학기"]:
-                    coerced["term"] = "WINTER"
-            else:
-                curr_month = kst_now.month
-                coerced["term"] = "SECOND" if curr_month >= 7 else "FIRST"
-
-        if "month" in properties and (not coerced.get("month")):
-            coerced["month"] = kst_now.month
-        if "day" in properties and (not coerced.get("day")):
-            coerced["day"] = kst_now.weekday() + 1
-        if "cafeteria" in properties and (not coerced.get("cafeteria")):
-            coerced["cafeteria"] = "학생식당"
-
-        # Course offerings parameter resilience:
-        # 1) If keyword was erroneously passed as a department alias (e.g. 컴공) and deptName is empty,
-        # promote keyword to deptName and clear keyword so backend doesn't filter courseTitle!
-        if "deptName" in properties and coerced.get("keyword") and not coerced.get("deptName"):
-            raw_kw = str(coerced["keyword"]).strip()
-            for canon_dept, aliases in KOREAN_DEPARTMENTS.items():
-                if raw_kw == canon_dept or raw_kw in aliases:
-                    coerced["deptName"] = canon_dept
-                    coerced.pop("keyword", None)
-                    break
-
-        # 2) Normalize deptName aliases (e.g. 컴공 -> 컴퓨터공학부, 데사 -> 데이터과학과)
-        # And extract embedded grade (e.g. '컴퓨터공학부 2학년' -> deptName='컴퓨터공학부', hyNames=['2'])
-        if "deptName" in properties and coerced.get("deptName"):
-            raw_dept = str(coerced["deptName"]).strip()
-            
-            # Extract embedded grade from deptName if hyNames not already set
-            grade_match = re.search(r"([1-4])\s*학년", raw_dept)
-            if grade_match:
-                extracted_grade = grade_match.group(1)
-                raw_dept = re.sub(r"([1-4])\s*학년", "", raw_dept).strip()
-                if "hyNames" in properties and not coerced.get("hyNames"):
-                    coerced["hyNames"] = [extracted_grade]
-
-            for canon_dept, aliases in KOREAN_DEPARTMENTS.items():
-                if raw_dept == canon_dept or raw_dept in aliases:
-                    coerced["deptName"] = canon_dept
-                    break
-                # Partial match fallback (e.g. raw_dept starts with canonical name)
-                elif raw_dept.startswith(canon_dept):
-                    coerced["deptName"] = canon_dept
-                    break
-
-            # Guard against keyword duplication: if keyword was erroneously set to deptName, remove keyword
-            # so the backend does not filter courseTitle by department name!
-            if coerced.get("keyword") and (coerced["keyword"] == coerced["deptName"] or coerced["keyword"] in KOREAN_DEPARTMENTS.get(coerced["deptName"], [])):
-                coerced.pop("keyword", None)
+        cls._coerce_aliases_and_defaults(properties, coerced)
+        cls._normalize_department_args(properties, coerced)
 
         for param, prop in properties.items():
             if param not in coerced:
                 continue
-
-            val = coerced[param]
-            p_type = prop.get("type")
+            coerced[param] = cls._coerce_scalar_type(param, prop, coerced[param])
             p_enum = prop.get("enum")
-            p_desc = str(prop.get("description", "")).lower()
+            if p_enum:
+                coerced[param] = cls._coerce_enum_value(p_enum, coerced[param])
+            if param == "sort":
+                coerced[param] = cls._coerce_sort_param(prop, p_enum, coerced[param])
 
-            # 1. Type Coercion: Integer / Number + JSON Schema bounds
-            if p_type == "integer" and val is not None:
-                if str(val).strip().upper() in ["TODAY", "오늘", "NOW", "지금"]:
-                    # If parameter is related to day of week, coerce to KST weekday (1=Mon ... 7=Sun)
-                    if any(kw in p_desc for kw in ["요일", "day", "week"]):
-                        coerced[param] = datetime.now(timezone(timedelta(hours=9))).weekday() + 1
-                    else:
-                        coerced[param] = datetime.now(timezone(timedelta(hours=9))).day
-                else:
-                    try:
-                        coerced[param] = int(val)
-                    except (ValueError, TypeError):
-                        logger.debug(f"SchemaCoercer: could not coerce {param}={val} to integer")
-                if isinstance(coerced[param], int):
-                    if prop.get("minimum") is not None and coerced[param] < int(prop["minimum"]):
-                        coerced[param] = int(prop["minimum"])
-                    if prop.get("maximum") is not None and coerced[param] > int(prop["maximum"]):
-                        coerced[param] = int(prop["maximum"])
-            elif p_type == "number" and val is not None:
-                try:
-                    coerced[param] = float(val)
-                    if prop.get("minimum") is not None and coerced[param] < float(prop["minimum"]):
-                        coerced[param] = float(prop["minimum"])
-                    if prop.get("maximum") is not None and coerced[param] > float(prop["maximum"]):
-                        coerced[param] = float(prop["maximum"])
-                except (ValueError, TypeError):
-                    logger.debug(f"SchemaCoercer: could not coerce {param}={val} to number")
-
-            # 2. Type Coercion: Boolean
-            elif p_type == "boolean" and val is not None:
-                if isinstance(val, str):
-                    clean = val.strip().lower()
-                    if clean in ["true", "1", "yes", "y", "t"]:
-                        coerced[param] = True
-                    elif clean in ["false", "0", "no", "n", "f"]:
-                        coerced[param] = False
-
-            # 3. Type Coercion: Array (e.g. hyNames, credits, isuNames)
-            elif p_type == "array" and val is not None:
-                if not isinstance(val, list):
-                    val_str = str(val).strip()
-                    digits = "".join(filter(str.isdigit, val_str))
-                    if digits and "hy" in param.lower():
-                        coerced[param] = [digits]
-                    elif "," in val_str:
-                        coerced[param] = [item.strip() for item in val_str.split(",") if item.strip()]
-                    else:
-                        coerced[param] = [val_str]
-                else:
-                    if "hy" in param.lower():
-                        cleaned_list = []
-                        for item in val:
-                            digits = "".join(filter(str.isdigit, str(item)))
-                            cleaned_list.append(digits if digits else str(item).strip())
-                        coerced[param] = cleaned_list
-                    else:
-                        coerced[param] = [str(x) for x in val]
-
-            # 4. Enum Coercion (Case-insensitivity & Semantic Synonyms)
-            if p_enum and isinstance(val, str):
-                # If enum is corrupted with replacement characters from OpenAPI spec, skip enum rejection
-                if any("\ufffd" in str(e) for e in p_enum):
-                    continue
-
-                val_clean = val.strip()
-
-                # Exact match
-                if val_clean in p_enum:
-                    continue
-
-                # Case-insensitive match
-                ci_matched = False
-                for e in p_enum:
-                    if str(e).lower() == val_clean.lower():
-                        coerced[param] = e
-                        ci_matched = True
-                        break
-                if ci_matched:
-                    continue
-
-                # English Plural / Singular matching (e.g. STUDY_ROOM -> STUDY_ROOMS)
-                upper_val = val_clean.upper()
-                plural_candidate = upper_val + "S"
-                if plural_candidate in p_enum:
-                    coerced[param] = plural_candidate
-                    continue
-                if upper_val.endswith("S") and upper_val[:-1] in p_enum:
-                    coerced[param] = upper_val[:-1]
-                    continue
-
-                # Synonym matching
-                syn_matched = False
-                for target_val, syn_list in CAMPUS_SYNONYMS.items():
-                    if target_val in p_enum and (val_clean in syn_list or any(syn in val_clean for syn in syn_list)):
-                        coerced[param] = target_val
-                        syn_matched = True
-                        break
-
-                if not syn_matched:
-                    # If value still invalid and "AUTO" or "전체" exists in enum, fallback gracefully
-                    for fallback in ["AUTO", "전체", "ALL"]:
-                        if fallback in p_enum:
-                            coerced[param] = fallback
-                            break
-
-            # 5. Generic sort parameter normalization (when default or enum expects date/view)
-            if param == "sort" and isinstance(coerced.get(param), str) and (
-                prop.get("default") == "date" or (p_enum and "date" in p_enum)
-            ):
-                sort_clean = coerced[param].strip().lower()
-                if sort_clean in ("latest", "recent", "newest", "desc", "date", "최신", "최신순", "날짜", "날짜순"):
-                    coerced[param] = "date"
-                elif sort_clean in ("views", "view", "popular", "view_count", "조회", "조회수", "조회순", "인기순"):
-                    coerced[param] = "view"
-
-        # Strip undeclared parameters when schema defines explicit properties
         return {k: v for k, v in coerced.items() if k in properties}
