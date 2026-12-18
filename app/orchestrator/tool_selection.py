@@ -3,6 +3,7 @@
 """
 import asyncio
 from typing import Any, Dict, List, Optional, Tuple
+import weakref
 
 from app.core.auth_token import extract_token
 from app.core.logging import logger
@@ -13,7 +14,16 @@ from app.tools.action_tool import ClientActionTool
 from app.tools.base import BaseTool
 from app.tools.registry import tool_registry
 
-_INIT_LOCK = asyncio.Lock()
+_INIT_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _get_init_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _INIT_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _INIT_LOCKS[loop] = lock
+    return lock
 
 CORE_CATEGORIES = (
     "SEARCH", "PORTAL", "LMS", "DIRECTORY", "INU_AI_KNOWLEDGE", "LIBRARY",
@@ -76,7 +86,7 @@ def build_exec_context(request: ChatRequest) -> Tuple[Dict[str, Any], str, bool,
 async def _ensure_tools_indexed() -> None:
     if tool_registry.list_tools() and tool_retriever.is_indexed:
         return
-    async with _INIT_LOCK:
+    async with _get_init_lock():
         if not tool_registry.list_tools():
             await tool_registry.initialize_all_tools()
         if not tool_retriever.is_indexed:
