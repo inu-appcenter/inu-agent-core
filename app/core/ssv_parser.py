@@ -197,8 +197,8 @@ def _extract_ssv_envelope(data: Any) -> Tuple[Optional[str], str, Dict[str, str]
                 parsed_json = json.loads(stripped)
                 if isinstance(parsed_json, dict):
                     return _extract_ssv_envelope(parsed_json)
-            except Exception:
-                pass
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return (data, "", {}) if ("SSV:" in data or "Dataset:" in data) else (None, "", {})
         if "SSV:" in data or "Dataset:" in data:
             return data, "", {}
         return None, "", {}
@@ -549,8 +549,8 @@ def parse_scholarship_records(data: Any) -> Optional[Dict[str, Any]]:
         if stripped.startswith("{"):
             try:
                 data = json.loads(stripped)
-            except Exception:
-                pass
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return None
     ssv = ""
     if isinstance(data, dict):
         ssv = (
@@ -604,8 +604,8 @@ def parse_tuition_records(data: Any) -> Optional[Dict[str, Any]]:
         if stripped.startswith("{"):
             try:
                 data = json.loads(stripped)
-            except Exception:
-                pass
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return None
     ssv = ""
     if isinstance(data, dict):
         ssv = (
@@ -682,8 +682,8 @@ def _has_ssv_payload(data: Any) -> bool:
                 parsed = json.loads(stripped)
                 if isinstance(parsed, dict):
                     return _has_ssv_payload(parsed)
-            except Exception:
-                pass
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return True
         return True
     if isinstance(data, dict):
         return any(

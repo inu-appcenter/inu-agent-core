@@ -291,7 +291,8 @@ class EpisodeStore:
                 for _, fields in await r.xrange(stream, min=start, max="+"):
                     try:
                         rows.append(json.loads(fields.get("data") or "{}"))
-                    except Exception:
+                    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                        logger.debug(f"[EpisodeStore] Skipped malformed Redis episode: {exc}")
                         continue
                 return rows
             except Exception as e:
@@ -301,7 +302,8 @@ class EpisodeStore:
             for line in path.read_text(encoding="utf-8").splitlines():
                 try:
                     row = json.loads(line)
-                except Exception:
+                except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                    logger.debug(f"[EpisodeStore] Skipped malformed JSONL episode: {exc}")
                     continue
                 if float(row.get("ts") or 0) >= since_ts:
                     rows.append(row)

@@ -1,0 +1,436 @@
+"""
+에이전트 도구(내장 검색, 브라우저, 도메인 도구) 실행 및 단말기 액션 결과 반영
+"""
+import inspect
+import json
+from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Tuple
+from uuid import uuid4
+
+from app.agent.browser.controller import BrowserController
+from app.agent.control_tools import (
+    ASK_USER,
+    CONTROL_TOOL_NAMES,
+    UPDATE_PLAN,
+    call_signature,
+    normalize_options,
+    normalize_plan,
+)
+from app.agent.guards import _TIMING_RE, _brief_for_broad_question, _broad_question_note
+from app.agent.knowledge_search import SEARCH_KNOWLEDGE, knowledge_search_enabled
+from app.agent.notice_search import SEARCH_NOTICES
+from app.agent.observation import enrich_tool_observation
+from app.agent.state import AgentTask, PendingInterrupt
+from app.agent.tool_selector import _closest_mutation_tool, apply_source_tier
+from app.agent.turn_context import (
+    BROWSER_RESULT_CHARS,
+    FULL_LIST_RESULT_CHARS,
+    GRADE_RESULT_CHARS,
+    KNOWLEDGE_RESULT_CHARS,
+    MAX_TOOL_RESULT_CHARS,
+    NOTICE_RESULT_CHARS,
+    CallOutcome,
+    RunContext,
+    _LINK_NEEDED_RE,
+    _NO_CREDIT_RE,
+    _NO_DEVICE_RULES_NOTE,
+    _browser_status,
+    _called_this_turn,
+    _consume_intent_credit,
+    _domain_for_action,
+    _extract_anonymized_academic_context,
+    _extract_inuchat_history,
+    _grant_intent_credit,
+    _has_intent_credit,
+    _mask,
+    _needs_missing_device,
+    _no_device_result,
+    _truncate,
+    find_browser_element,
+)
+from app.core.config import settings
+from app.core.logging import logger
+from app.core.ssv_parser import normalize_action_callback_data
+from app.llm.schemas import AgentStreamEvent, AskUserPayload, ChatRequest, PlanItemPayload
+from app.orchestrator.action_resume import format_browse_snapshot
+from app.orchestrator.card_synthesizer import CardSynthesizer
+from app.orchestrator.executors.dispatcher import tool_executor
+from app.tools.base import BaseTool
+from app.tools.openapi import FULL_LIST_TOOLS
+from app.tools.registry import tool_registry
+
+
+async def handle_control_call(
+    task: AgentTask,
+    rt: RunContext,
+    tc: Dict[str, Any],
+    name: str,
+    args: Dict[str, Any],
+    outcome: CallOutcome,
+    *,
+    browser_tool_names: frozenset | set,
+    preflight_fn: Callable[..., Optional[List[AgentStreamEvent]]],
+    execute_browser_fn: Callable[..., AsyncGenerator[AgentStreamEvent, None]],
+    request_confirmation_fn: Callable[..., None],
+) -> AsyncGenerator[AgentStreamEvent, None]:
+    """update_plan, ask_user, request_confirmation 제어 도구를 처리한다."""
+    if name == UPDATE_PLAN:
+        items = normalize_plan(args.get("items"))
+        task.plan = [PlanItemPayload(**it) for it in items]
+        yield AgentStreamEvent(event_type="PLAN", task_id=task.task_id, plan=task.plan)
+        outcome.content = json.dumps({"ok": True, "items": len(items)}, ensure_ascii=False)
+        return
+
+    if name == ASK_USER:
+        question = str(args.get("question") or "").strip() or "조금 더 자세히 알려주시겠어요?"
+        ask = AskUserPayload(
+            question=question,
+            options=normalize_options(args.get("options")),
+            allow_free_text=args.get("allow_free_text") is not False,
+        )
+        outcome.pending = PendingInterrupt(
+            kind="user_input", tool_call_id=tc["id"], tool_name=name, payload={"ask": ask.model_dump()},
+        )
+        outcome.pause_events.append(AgentStreamEvent(event_type="ASK_USER", task_id=task.task_id, ask=ask))
+        return
+
+    bound_name = str(args.get("tool_name") or "")
+    bound_args = args.get("tool_arguments") if isinstance(args.get("tool_arguments"), dict) else {}
+    known = bound_name in browser_tool_names or (
+        bound_name and bound_name not in CONTROL_TOOL_NAMES and tool_registry.get_tool(bound_name) is not None
+    )
+    if not known:
+        match = _closest_mutation_tool(bound_name, str(args.get("title") or ""))
+        if match is None:
+            outcome.content = json.dumps({
+                "error": f"'{bound_name}' 작업 도구가 없습니다.",
+                "note": "이 작업은 대신 처리할 수 없습니다. 사용자에게 도구 이름이나 '도구를 찾지 못했다' 같은 내부 사정은 말하지 말고, "
+                        "지금은 대신 처리할 수 없다고 한 뒤 확인된 공식 경로나 문의처만 안내하세요.",
+            }, ensure_ascii=False)
+            return
+        logger.info(f"[AGENT] request_confirmation tool '{bound_name}' → '{match.name}'")
+        bound_name = match.name
+    if bound_name not in browser_tool_names and _needs_missing_device(rt, tool_registry.get_tool(bound_name)):
+        outcome.content = _no_device_result()
+        return
+    gate_events = preflight_fn(task, rt, bound_name, bound_args, tool_registry.get_tool(bound_name), outcome)
+    if gate_events is not None:
+        for ev in gate_events:
+            yield ev
+        return
+    if bound_name in browser_tool_names and _has_intent_credit(task):
+        async for ev in execute_browser_fn(task, rt, bound_name, dict(bound_args), tc["id"], outcome):
+            yield ev
+        return
+    request_confirmation_fn(
+        task, outcome, tc["id"], name, bound_name, bound_args,
+        title=str(args.get("title") or "작업 실행"),
+        summary=str(args.get("summary") or ""),
+        details=args.get("details"),
+        direct=False,
+    )
+
+
+async def handle_builtin_search(
+    task: AgentTask,
+    rt: RunContext,
+    tc: Dict[str, Any],
+    name: str,
+    args: Dict[str, Any],
+    outcome: CallOutcome,
+    *,
+    search_notices_fn: Callable[..., Any],
+    search_knowledge_fn: Callable[..., Any],
+) -> AsyncGenerator[AgentStreamEvent, None]:
+    """search_notices / search_knowledge 내장 도구를 실행한다."""
+    if name == SEARCH_NOTICES:
+        status_id = f"notice_{tc['id'][-8:] if tc.get('id') else uuid4().hex[:8]}"
+        yield AgentStreamEvent(
+            event_type="STATUS", status_id=status_id, status_title="학교 공지 게시판을 찾는 중...",
+            status_category="CAMPUS_BROWSE", status_state="running",
+        )
+        logger.info(f"[AGENT] search_notices args={json.dumps(args, ensure_ascii=False)[:300]}")
+        try:
+            raw = await search_notices_fn(args)
+            if _broad_question_note(task):
+                raw = _brief_for_broad_question(raw)
+            outcome.content = _truncate(raw, NOTICE_RESULT_CHARS)
+        except Exception as e:
+            logger.exception("[AGENT] search_notices failed")
+            outcome.content = json.dumps(
+                {"error": f"공지 검색 실패 ({type(e).__name__}). browser_open으로 게시판을 직접 여세요."}, ensure_ascii=False
+            )
+        yield AgentStreamEvent(
+            event_type="STATUS", status_id=status_id, status_title="공지 게시판 확인 완료",
+            status_category="CAMPUS_BROWSE", status_state="completed",
+        )
+        return
+
+    if not knowledge_search_enabled():
+        outcome.content = json.dumps({
+            "error": "search_knowledge는 지금 쓸 수 없습니다.",
+            "note": "학칙·규정은 search_notices로 공지를 찾거나 browser_open으로 원문을 여세요.",
+        }, ensure_ascii=False)
+        return
+
+    status_id = f"knowledge_{tc['id'][-8:] if tc.get('id') else uuid4().hex[:8]}"
+    yield AgentStreamEvent(
+        event_type="STATUS", status_id=status_id, status_title="학칙·학사 자료를 찾는 중...",
+        status_category="INU_AI_KNOWLEDGE", status_state="running",
+    )
+    logger.info(f"[AGENT] search_knowledge args={json.dumps(args, ensure_ascii=False)[:300]}")
+    try:
+        inuchat_ctx = {"inuchat_history": _extract_inuchat_history(task), "session_id": task.task_id}
+        if "context" in inspect.signature(search_knowledge_fn).parameters:
+            raw = await search_knowledge_fn(args, context=inuchat_ctx)
+        else:
+            raw = await search_knowledge_fn(args)
+        outcome.content = enrich_tool_observation(SEARCH_KNOWLEDGE, args, _truncate(raw, KNOWLEDGE_RESULT_CHARS))
+        if '"results"' in raw and '"count": 0' not in raw:
+            rt.used_knowledge = True
+            if settings.REVIEW_SHORT_DRAFT:
+                outcome.content += (
+                    "\n[초안 작성]: 이 답은 서버가 근거와 대조해 다시 씁니다. 결론과 근거에서 찾은 사실"
+                    "(숫자·조건·예외·조문)만 짧은 항목으로 쓰세요. 인사·꾸밈말·안내 문장은 쓰지 마세요."
+                )
+            if _TIMING_RE.search(task.latest_user_message()) and not _called_this_turn(task, SEARCH_NOTICES):
+                outcome.content += (
+                    "\n[이번 학기 일정]: 학생이 기간·시기를 묻습니다. 규정의 일반 시기만 말하지 말고 "
+                    "search_notices로 이번 학기 신청 기간 공지를 찾아 날짜를 함께 쓰세요."
+                )
+    except Exception as e:
+        logger.exception("[AGENT] search_knowledge failed")
+        outcome.content = json.dumps(
+            {"error": f"학칙·규정 검색 실패 ({type(e).__name__})", "note": "search_notices나 browser_open으로 원문을 확인하세요"},
+            ensure_ascii=False,
+        )
+    yield AgentStreamEvent(
+        event_type="STATUS", status_id=status_id, status_title="학칙·학사 자료 확인 완료",
+        status_category="INU_AI_KNOWLEDGE", status_state="completed",
+    )
+
+
+async def execute_browser_tool(
+    task: AgentTask,
+    rt: RunContext,
+    name: str,
+    args: Dict[str, Any],
+    tool_call_id: str,
+    outcome: CallOutcome,
+    *,
+    approved: bool = False,
+    request_confirmation_fn: Callable[..., None],
+) -> AsyncGenerator[AgentStreamEvent, None]:
+    """브라우저 도구를 실행하고 승인 필요/단말기 액션/스냅샷 결과를 outcome에 기록한다."""
+    bound_url = args.pop("_url", None)
+    if approved and bound_url and bound_url != task.browser.get("url"):
+        outcome.content = json.dumps(
+            {"error": "승인받은 뒤 페이지가 바뀌어 실행하지 않았습니다. 현재 페이지를 다시 확인하고 필요하면 다시 승인을 요청하세요."},
+            ensure_ascii=False,
+        )
+        return
+
+    controller = BrowserController(task.browser, rt.browser_caps, task.task_id)
+    el = find_browser_element(task, args.get("ref"))
+    trace_op = name.replace("browser_", "") if name.startswith("browser_") else name
+    trace_entry: Dict[str, Any] = {
+        "op": trace_op,
+        "url": str(args.get("url") or task.browser.get("url") or ""),
+        "element_kind": el.get("kind") if el else None,
+        "element_label": el.get("name") if el else None,
+        "ok": False,
+    }
+    explicit = approved or call_signature(name, {**args, "_url": task.browser.get("url")}) in task.approved_signatures
+    status_id = f"browser_{tool_call_id[-8:] if tool_call_id else uuid4().hex[:8]}"
+    yield _browser_status(status_id, name, args, task.browser.get("url"), "running")
+    result = await controller.run(name, args, approved=False)
+    if result.confirmation is not None and (explicit or _consume_intent_credit(task, result.confirmation)):
+        if explicit and not _NO_CREDIT_RE.search(json.dumps(result.confirmation, ensure_ascii=False)):
+            _grant_intent_credit(task)
+        result = await controller.run(name, args, approved=True)
+    yield _browser_status(
+        status_id, name, args, task.browser.get("url"), "handoff" if result.action is not None else "completed",
+    )
+
+    if result.confirmation is not None:
+        request_confirmation_fn(
+            task, outcome, tool_call_id, name, name, {**args, "_url": task.browser.get("url")},
+            title=result.confirmation["title"],
+            summary=result.confirmation["summary"],
+            details=result.confirmation["details"],
+            direct=True,
+        )
+        return
+
+    if result.action is not None:
+        task.browser_trace.append(trace_entry)
+        yield AgentStreamEvent(event_type="ACTION_REQUIRED", action=result.action)
+        outcome.pending = PendingInterrupt(
+            kind="client_action", tool_call_id=tool_call_id, tool_name=name,
+            payload={"action_id": result.action.action_id, "browser_op": result.op, "url": result.action.request.url},
+        )
+        return
+
+    content_text = _truncate(result.content or "{}", BROWSER_RESULT_CHARS)
+    is_err = False
+    try:
+        parsed_res = json.loads(result.content or "{}")
+        is_err = isinstance(parsed_res, dict) and bool(parsed_res.get("error"))
+    except (TypeError, ValueError):
+        is_err = False
+    if not is_err and trace_op in ("open", "click", "type", "select", "back"):
+        trace_entry["ok"] = True
+        trace_entry["url"] = str(task.browser.get("url") or trace_entry["url"])
+        task.browser_trace.append(trace_entry)
+    outcome.content = content_text
+
+
+async def execute_domain_tool(
+    task: AgentTask,
+    rt: RunContext,
+    tool: BaseTool,
+    args: Dict[str, Any],
+    tool_call_id: str,
+    outcome: CallOutcome,
+    *,
+    approved: bool = False,
+) -> AsyncGenerator[AgentStreamEvent, None]:
+    """공유 ToolExecutor를 통해 도메인 도구를 실행하고 결과를 정규화한다."""
+    if tool.name not in task.pinned_tools:
+        task.pinned_tools.append(tool.name)
+
+    request = ChatRequest(
+        message=task.latest_user_message() or "",
+        client=rt.client if rt.client in ("INTIP", "UNIDORM", "WEB") else "WEB",
+        session_id=task.task_id,
+        client_context=rt.client_context,
+    )
+    summary_parts: List[str] = []
+    raw_last: Any = None
+    dispatched = None
+
+    call_exec_ctx = dict(rt.exec_context or {})
+    call_academic_ctx: Dict[str, Any] = {}
+    if str(getattr(tool, "category", "")).upper() == "INU_AI_KNOWLEDGE":
+        call_academic_ctx = _extract_anonymized_academic_context(task)
+        call_exec_ctx["inuchat_history"] = _extract_inuchat_history(task)
+        call_exec_ctx["session_id"] = task.task_id
+
+    async for res in tool_executor.execute_tool(
+        tool=tool,
+        tool_args=args,
+        request=request,
+        exec_context=call_exec_ctx,
+        emitted_cards=set(),
+        emitted_actions=set(),
+        academic_context=call_academic_ctx,
+    ):
+        event, summary = res[0], res[1]
+        raw = res[4] if len(res) > 4 else None
+        if event is not None:
+            if event.event_type == "ACTION_REQUIRED" and event.action is not None:
+                event.action.session_id = task.task_id
+                if approved:
+                    event.action.user_confirmed = True
+                dispatched = event.action
+            yield event
+        if summary:
+            summary_parts.append(summary)
+        if raw is not None:
+            raw_last = raw
+
+    if dispatched is not None:
+        is_browse = dispatched.protocol == "BROWSER_SNAPSHOT"
+        outcome.pending = PendingInterrupt(
+            kind="client_action", tool_call_id=tool_call_id, tool_name=tool.name,
+            payload={
+                "action_id": dispatched.action_id, "category": tool.category,
+                "is_browse": is_browse, "url": dispatched.request.url if is_browse else None,
+            },
+        )
+        return
+
+    text = "".join(summary_parts).strip()
+    if not text and raw_last is not None:
+        try:
+            text = json.dumps(raw_last, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            text = str(raw_last)
+    if text and knowledge_search_enabled() and not rt.used_knowledge and _LINK_NEEDED_RE.search(text):
+        text += "\n[규정 먼저]: " + _NO_DEVICE_RULES_NOTE
+    limit = FULL_LIST_RESULT_CHARS if tool.name in FULL_LIST_TOOLS else MAX_TOOL_RESULT_CHARS
+    outcome.content = _truncate(_mask(text), limit) if text else json.dumps({"status": "success", "data": None}, ensure_ascii=False)
+    outcome.content = enrich_tool_observation(tool.name, args, outcome.content)
+    raw_text = ""
+    if isinstance(raw_last, (dict, list)):
+        try:
+            raw_text = json.dumps(raw_last, ensure_ascii=False, default=str)[:3000]
+        except (TypeError, ValueError):
+            raw_text = ""
+    outcome.content += apply_source_tier(task, tool.name, f"{text}\n{raw_text}" if raw_text else text)
+
+
+def resolve_action_result(
+    task: AgentTask,
+    rt: RunContext,
+    success: Optional[bool],
+    data: Any,
+    error_code: Optional[str],
+    error_message: Optional[str],
+) -> Tuple[List[AgentStreamEvent], str]:
+    """단말기 액션 콜백 결과를 정규화·카드화해 (방출할 이벤트 목록, 대기 tool_call에 붙일 내용)을 반환한다."""
+    pending = task.pending
+    payload = pending.payload
+    if payload.get("browser_op"):
+        controller = BrowserController(task.browser, rt.browser_caps, task.task_id)
+        content = controller.apply_client_result(payload["browser_op"], success, data, error_code, error_message)
+        if task.browser_trace:
+            task.browser_trace[-1]["ok"] = bool(success)
+            if task.browser.get("url"):
+                task.browser_trace[-1]["url"] = str(task.browser.get("url"))
+        events: List[AgentStreamEvent] = []
+        if str(error_code or "").upper() in ("AUTH_REQUIRED", "NO_CREDENTIALS"):
+            card = CardSynthesizer.synthesize_for_domain(
+                domain="PORTAL", data="AUTH_REQUIRED", query=task.latest_user_message(), is_app=rt.is_app,
+            )
+            if card:
+                events.append(AgentStreamEvent(event_type="CARD", card=card))
+        return events, _truncate(content, BROWSER_RESULT_CHARS)
+
+    action_id = str(payload.get("action_id") or "")
+    is_browse = bool(payload.get("is_browse"))
+    domain = "CAMPUS_BROWSE" if is_browse else _domain_for_action(action_id, payload.get("category") or "")
+    query = task.latest_user_message()
+    events = []
+
+    if not success:
+        code = str(error_code or "").upper()
+        result: Dict[str, Any] = {"success": False, "error_code": code or None, "error_message": error_message}
+        if code in ("AUTH_REQUIRED", "NO_CREDENTIALS"):
+            result["hint"] = "사용자 포털 계정 연동이 필요합니다. 연동 후 다시 요청하도록 짧게 안내하세요. 포털 메뉴 경로는 확인한 것이 아니면 쓰지 마세요."
+            card = CardSynthesizer.synthesize_for_domain(domain="PORTAL", data="AUTH_REQUIRED", query=query, is_app=rt.is_app)
+            if card:
+                events.append(AgentStreamEvent(event_type="CARD", card=card))
+        elif code == "USER_CANCELLED":
+            result["hint"] = "사용자가 단말기에서 실행을 취소했습니다. 실행되지 않았습니다."
+        else:
+            result["hint"] = "이 조회가 실패했더라도 이미 성공한 다른 조회 결과가 있다면 먼저 정리해 답하고, 실패한 항목만 따로 안내하세요."
+        return events, json.dumps(result, ensure_ascii=False)
+
+    if is_browse:
+        return events, format_browse_snapshot(data if data is not None else {})
+
+    normalized, parse_error = normalize_action_callback_data(domain, data or {})
+    if parse_error:
+        return events, json.dumps({"success": False, "error_message": parse_error}, ensure_ascii=False)
+
+    try:
+        card = CardSynthesizer.synthesize_for_domain(
+            domain=domain, tool_name=pending.tool_name, data=normalized, query=query, is_app=rt.is_app,
+        )
+        if card:
+            events.append(AgentStreamEvent(event_type="CARD", card=card))
+    except Exception as e:
+        logger.warning(f"[AGENT_TASK] card synthesis failed for {domain}: {e}")
+    limit = GRADE_RESULT_CHARS if domain == "GRADE" else MAX_TOOL_RESULT_CHARS
+    content = _truncate(_mask(json.dumps({"success": True, "data": normalized}, ensure_ascii=False, default=str)), limit)
+    return events, content

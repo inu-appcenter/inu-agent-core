@@ -95,7 +95,8 @@ async def default_executor(name: str, args: Dict[str, Any], route: Optional[List
 def _parse(raw: str) -> Any:
     try:
         return json.loads(raw)
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        logger.debug(f"[JobRunner] JSON parse fallback: {exc}")
         return None
 
 
@@ -139,7 +140,8 @@ _TITLE_URL_RE = re.compile(r'"title"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"url"\s*:\s
 def _unescape(v: str) -> str:
     try:
         return json.loads(f'"{v}"')
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        logger.debug(f"[JobRunner] String unescape fallback: {exc}")
         return v
 
 
@@ -150,9 +152,9 @@ def parse_tool_items(content: str) -> Optional[List[Dict[str, Any]]]:
         text = text[: -len(_TRUNC_TAIL)]
     try:
         return extract_items(json.loads(text))
-    except Exception:
-        pass
-    pairs = _TITLE_URL_RE.findall(text)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        # 길이 제한으로 잘린 JSON이면 정규식 폴백으로 title/url 쌍을 복구한다
+        pairs = _TITLE_URL_RE.findall(text)
     if not pairs:
         return None
     return [{"title": _unescape(t), "url": _unescape(u)} for t, u in pairs]

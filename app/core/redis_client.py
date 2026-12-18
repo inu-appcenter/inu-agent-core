@@ -68,8 +68,8 @@ class RedisManager:
                     )
                 try:
                     await client.aclose()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    logger.debug(f"[RedisManager] client.aclose ignored during connect failure: {close_exc}")
                 return None
 
     async def mark_unavailable(self) -> None:
@@ -79,8 +79,8 @@ class RedisManager:
         if client is not None:
             try:
                 await client.aclose()
-            except Exception:
-                pass
+            except Exception as close_exc:
+                logger.debug(f"[RedisManager] client.aclose ignored in mark_unavailable: {close_exc}")
 
     async def ping(self) -> Tuple[bool, Optional[str]]:
         client = await self.get_client()

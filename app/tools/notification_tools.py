@@ -12,7 +12,7 @@ from datetime import date
 from typing import Any, Dict, List, Optional
 import httpx
 
-from app.agent import dates as agent_dates
+from app.core import dates as agent_dates
 from app.core.config import settings
 from app.tools.base import BaseTool
 
@@ -268,8 +268,8 @@ class DailyBriefTool(BaseTool):
                         if get_resp.status_code == 200:
                             curr_data = get_resp.json()
                             curr_settings = curr_data.get("data", {}) if isinstance(curr_data, dict) else {}
-                    except Exception:
-                        pass
+                    except (httpx.HTTPError, ValueError) as exc:
+                        logger.debug(f"[DailyBriefTool] Prefetch current settings failed: {exc}")
 
                     target_time = str(arguments.get("time") or arguments.get("targetTime") or curr_settings.get("timetableDailyBriefTime") or "08:30").strip()
                     enabled = arguments.get("enabled", True)
