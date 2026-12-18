@@ -14,7 +14,9 @@ def isolated_memory(tmp_path, monkeypatch):
         from app.llm.embeddings import MockEmbeddingBackend
         return MockEmbeddingBackend().embed(texts)
 
-    # 로컬 .env의 시크릿이 기존 단위 테스트에 유입되지 않도록 격리한다(보안 테스트는 개별적으로 설정)
+    # 로컬 .env의 운영 설정·시크릿이 기존 단위 테스트에 유입되지 않도록 격리한다(보안 테스트는 개별적으로 설정)
+    monkeypatch.setattr(settings, "APP_ENV", "development")
+    monkeypatch.setattr(settings, "DEBUG", False)
     monkeypatch.setattr(settings, "AGENT_ADMIN_API_KEY", "")
     monkeypatch.setattr(settings, "INU_INTERNAL_S2S_SECRET", "")
 
