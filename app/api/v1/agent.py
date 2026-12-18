@@ -12,11 +12,9 @@ DELETE /api/v1/agent/memory/{id}   경로 기억 삭제 (운영자 키 필요)
 """
 import hmac
 import time
-import json
-from typing import Any, AsyncGenerator, Dict, Literal, Optional
+from typing import Any, Dict, Literal, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Request
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent.integrations import check_intip_account
@@ -24,15 +22,17 @@ from app.agent.playbook import playbook_store
 from app.agent.route_memory import route_memory, submit_signal
 from app.agent.runtime import agent_runtime, task_source
 from app.agent.store import agent_task_store
-from app.core.auth_token import extract_token, first_token
+from app.api.v1.streaming import (
+    create_sse_response,
+    merge_auth_context,
+    resolve_client_header,
+)
+from app.core.auth_token import first_token
 from app.core.config import settings
 from app.core.logging import logger
-from app.llm.schemas import AgentStreamEvent, ChatRequest
+from app.llm.schemas import ChatRequest
 
 router = APIRouter()
-
-SSE_HEADERS = {"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
-_ALLOWED_CLIENTS = frozenset({"INTIP", "UNIDORM", "WEB"})
 
 
 class AgentStreamRequest(ChatRequest):
@@ -59,42 +59,6 @@ class AgentResumeRequest(BaseModel):
     model_config = {"populate_by_name": True, "extra": "ignore"}
 
 
-def _merge_auth(ctx: Optional[Dict[str, Any]], *headers: str) -> Dict[str, Any]:
-    """헤더로 받은 토큰을 이번 요청의 실행 컨텍스트에만 넣는다 (Task 저장소에는 남지 않음)."""
-    ctx = dict(ctx or {})
-    token = first_token(*headers) or extract_token(ctx)
-    if token:
-        ctx["auth"] = token
-        ctx["authorization"] = f"Bearer {token}"
-        ctx["accessToken"] = token
-    return ctx
-
-
-def _sse(events: AsyncGenerator[AgentStreamEvent, None], req: Request) -> StreamingResponse:
-    async def gen():
-        try:
-            async for event in events:
-                if await req.is_disconnected():
-                    logger.warning("[AGENT_API] client disconnected")
-                    break
-                yield f"data: {json.dumps(event.model_dump(exclude_none=True), ensure_ascii=False)}\n\n"
-        except Exception as e:
-            logger.error(f"[AGENT_API] stream error: {e}", exc_info=True)
-            err_msg = (
-                "일시적인 처리 오류가 발생했습니다."
-                if (settings.APP_ENV == "production" and not settings.DEBUG)
-                else str(e)
-            )
-            yield f"data: {json.dumps({'event_type': 'ERROR', 'error': err_msg}, ensure_ascii=False)}\n\n"
-        finally:
-            try:
-                await events.aclose()
-            except Exception:
-                pass
-
-    return StreamingResponse(gen(), media_type="text/event-stream", headers=SSE_HEADERS)
-
-
 @router.post("/agent/stream", summary="에이전트 작업 시작/이어가기 (SSE)")
 async def agent_stream(
     body: AgentStreamRequest,
@@ -104,16 +68,12 @@ async def agent_stream(
     x_appcenter_client: str = Header(default="", alias="X-AppCenter-Client"),
     x_agent_source: str = Header(default="", alias="X-Agent-Source"),
 ):
-    if x_appcenter_client:
-        candidate = x_appcenter_client.strip().upper()
-        if candidate not in _ALLOWED_CLIENTS:
-            raise HTTPException(status_code=400, detail="지원하지 않는 X-AppCenter-Client 값입니다.")
-        body.client = candidate
-    body.client_context = _merge_auth(body.client_context, auth, authorization)
+    body.client = resolve_client_header(x_appcenter_client, body.client)
+    body.client_context, _ = merge_auth_context(body.client_context, auth, authorization)
     if x_agent_source:
         body.client_context["source"] = x_agent_source.lower()
     logger.info(f"[AGENT_API] stream task={body.task_id} client={body.client} msg_len={len(body.message)}")
-    return _sse(agent_runtime.start(body, task_id=body.task_id), req)
+    return create_sse_response(agent_runtime.start(body, task_id=body.task_id), req, log_prefix="[AGENT_API]")
 
 
 @router.post("/agent/resume", summary="대기 중인 작업 재개 (SSE)")
@@ -124,16 +84,10 @@ async def agent_resume(
     auth: str = Header(default="", alias="Auth"),
     x_appcenter_client: str = Header(default="", alias="X-AppCenter-Client"),
 ):
-    if x_appcenter_client:
-        candidate = x_appcenter_client.strip().upper()
-        if candidate not in _ALLOWED_CLIENTS:
-            raise HTTPException(status_code=400, detail="지원하지 않는 X-AppCenter-Client 값입니다.")
-        client = candidate
-    else:
-        client = body.client
-    ctx = _merge_auth(body.client_context, auth, authorization)
+    client = resolve_client_header(x_appcenter_client, body.client)
+    ctx, _ = merge_auth_context(body.client_context, auth, authorization)
     logger.info(f"[AGENT_API] resume task={body.task_id} kind={body.kind}")
-    return _sse(
+    return create_sse_response(
         agent_runtime.resume(
             body.task_id,
             body.kind,
@@ -148,6 +102,7 @@ async def agent_resume(
             error_message=body.error_message,
         ),
         req,
+        log_prefix="[AGENT_API]",
     )
 
 
