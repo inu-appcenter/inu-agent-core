@@ -107,6 +107,7 @@ from app.agent.turn_context import (
     _turn_auth_blocked,
     _turn_evidence,
     _user_turn,
+    assign_call_ids,
     build_run_context,
     task_source,
 )
@@ -395,13 +396,13 @@ class AgentRuntime:
             ls.steps += 1
             task.step_count += 1
             content = str(response.get("content") or "")
-            tool_calls = self._assign_call_ids(response)
+            tool_calls = assign_call_ids(response)
             if not tool_calls and "call:" in content:
                 valid = {t["function"]["name"] for t in tool_schemas if t.get("function")}
                 leaked, prefix = _parse_leaked_calls(content, valid)
                 if leaked:
                     logger.warning(f"[AGENT_TASK] recovered {len(leaked)} tool call(s) written as text in task={task.task_id}")
-                    tool_calls = self._assign_call_ids({"tool_calls": leaked})
+                    tool_calls = assign_call_ids({"tool_calls": leaked})
                     content = prefix
 
             logger.info(
@@ -414,7 +415,7 @@ class AgentRuntime:
                     task, ls, content, held, streamed_content,
                     followup_hold=followup_hold, absence_hold=absence_hold,
                     declined_pending=declined_pending, zero_tool_hold=zero_tool_hold, date_hold=date_hold,
-                    assign_call_ids_fn=self._assign_call_ids,
+                    assign_call_ids_fn=assign_call_ids,
                 )
                 if should_retry:
                     continue
@@ -742,27 +743,6 @@ class AgentRuntime:
     @staticmethod
     def _retrieval_query(task: AgentTask) -> str:
         return retrieval_query(task)
-
-    @staticmethod
-    def _assign_call_ids(response: Dict[str, Any]) -> List[Dict[str, Any]]:
-        calls = []
-        for tc in response.get("tool_calls") or []:
-            fn = tc.get("function") or {}
-            name = str(fn.get("name") or "").strip()
-            if not name:
-                continue
-            args = fn.get("arguments")
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args) if args.strip() else {}
-                except (TypeError, ValueError):
-                    args = {"query": args}
-            calls.append({
-                "id": f"call_{uuid4().hex[:12]}",
-                "type": "function",
-                "function": {"name": name, "arguments": args if isinstance(args, dict) else {}},
-            })
-        return calls
 
     @staticmethod
     def _trim_to_user_boundary(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

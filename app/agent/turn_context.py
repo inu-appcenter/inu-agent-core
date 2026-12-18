@@ -7,6 +7,7 @@ import re
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from app.agent.browser.controller import BrowserCapabilities
 from app.agent.control_tools import CONTROL_TOOL_NAMES
@@ -365,3 +366,24 @@ def _domain_for_action(action_id: str, category: str) -> str:
     if any(k in a for k in ("library", "lib", "seat")):
         return "LIBRARY"
     return (category or "PORTAL").upper()
+
+
+def assign_call_ids(response: Dict[str, Any]) -> List[Dict[str, Any]]:
+    calls = []
+    for tc in response.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args) if args.strip() else {}
+            except (TypeError, ValueError):
+                args = {"query": args}
+        calls.append({
+            "id": f"call_{uuid4().hex[:12]}",
+            "type": "function",
+            "function": {"name": name, "arguments": args if isinstance(args, dict) else {}},
+        })
+    return calls
