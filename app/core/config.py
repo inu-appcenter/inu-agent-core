@@ -97,6 +97,8 @@ class Settings(BaseSettings):
     CRAWLER_REQUEST_DELAY_SEC: float = 0.7
     CRAWLER_BATCH_SIZE: int = 20
     CRAWLER_IDLE_SLEEP_SEC: int = 30
+    CRAWLER_RSS_INTERVAL_MINUTES: int = 20
+    CAMPUS_SEARCH_PIGGYBACK_ENABLED: bool = True
 
     # Internal Service Endpoints
     INU_PORTAL_SERVER_URL: str = "http://localhost:8080"
