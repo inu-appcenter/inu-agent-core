@@ -12,7 +12,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.jwt_auth import get_current_agent_user_id
 from app.db.base import get_db_session
-from app.db.models import AgentMemory, AgentMessage, AgentProfile, AgentUser, utcnow
+from app.db.models import (
+    AgentDeliveryChannel,
+    AgentDeviceToken,
+    AgentMemory,
+    AgentMessage,
+    AgentProfile,
+    AgentUser,
+    utcnow,
+)
 
 router = APIRouter(prefix="/me")
 
@@ -283,3 +291,91 @@ async def delete_my_account(
     await session.delete(user)
     await session.commit()
     return {"ok": True}
+
+
+class DeviceRegisterRequest(BaseModel):
+    deviceId: str = Field(..., min_length=4, max_length=64)
+    platform: Literal["ios", "android"]
+    fcmToken: str = Field(..., min_length=10, max_length=512)
+
+    model_config = {"extra": "ignore"}
+
+
+@router.post("/devices", summary="단독 앱 기기 FCM 푸시 토큰 등록")
+async def register_my_device(
+    body: DeviceRegisterRequest,
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    await _ensure_profile(session, user_id)
+    now = utcnow()
+    device_id = body.deviceId.strip()
+
+    existing = (
+        await session.execute(
+            select(AgentDeviceToken).where(
+                AgentDeviceToken.user_id == user_id,
+                AgentDeviceToken.device_id == device_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        session.add(
+            AgentDeviceToken(
+                user_id=user_id,
+                device_id=device_id,
+                platform=body.platform,
+                fcm_token=body.fcmToken.strip(),
+                enabled=True,
+                updated_at=now,
+            )
+        )
+    else:
+        existing.platform = body.platform
+        existing.fcm_token = body.fcmToken.strip()
+        existing.enabled = True
+        existing.updated_at = now
+
+    ch = (
+        await session.execute(
+            select(AgentDeliveryChannel).where(
+                AgentDeliveryChannel.user_id == user_id,
+                AgentDeliveryChannel.channel_type == "AGENT_APP_PUSH",
+            )
+        )
+    ).scalar_one_or_none()
+    if ch is None:
+        session.add(
+            AgentDeliveryChannel(
+                user_id=user_id,
+                channel_type="AGENT_APP_PUSH",
+                external_target_id=user_id,
+                enabled=True,
+                updated_at=now,
+            )
+        )
+    else:
+        ch.external_target_id = user_id
+        ch.enabled = True
+        ch.updated_at = now
+
+    await session.commit()
+    return {"ok": True, "deviceId": device_id, "channel": "AGENT_APP_PUSH"}
+
+
+@router.delete("/devices/{device_id}", summary="단독 앱 기기 FCM 푸시 토큰 해제")
+async def unregister_my_device(
+    device_id: str,
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    res = await session.execute(
+        delete(AgentDeviceToken).where(
+            AgentDeviceToken.user_id == user_id,
+            AgentDeviceToken.device_id == device_id.strip(),
+        )
+    )
+    if (res.rowcount or 0) == 0:
+        raise HTTPException(status_code=404, detail="등록된 기기를 찾을 수 없습니다.")
+    await session.commit()
+    return {"ok": True, "deleted": 1}

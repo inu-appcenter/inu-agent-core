@@ -6,12 +6,13 @@ POST /api/v1/auth/exchange
 """
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any, Dict, Literal, Optional, Tuple
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.integrations import _member_payload
@@ -19,14 +20,19 @@ from app.core.auth_token import first_token
 from app.core.config import settings
 from app.core.jwt_auth import (
     compute_identity_hash,
+    generate_refresh_token,
+    hash_refresh_token,
     issue_agent_jwt,
     parse_admission_year,
 )
 from app.core.logging import logger
+from app.core.portal_auth import login_rate_limiter, verify_portal_credentials
 from app.db.base import get_db_session
 from app.db.models import (
     AgentDeliveryChannel,
+    AgentDeviceToken,
     AgentProfile,
+    AgentRefreshToken,
     AgentUser,
     AgentUserIdentity,
     utcnow,
@@ -171,27 +177,28 @@ async def _find_or_create_user(
         if verified.admission_year and not profile.admission_year:
             profile.admission_year = verified.admission_year
 
-    # 전달 채널 자동 등록/갱신
-    channel_type = "INTIP_PUSH" if verified.provider == "INTIP" else "UNIDORM_PUSH"
-    ch_res = await session.execute(
-        select(AgentDeliveryChannel).where(
-            AgentDeliveryChannel.user_id == user.id,
-            AgentDeliveryChannel.channel_type == channel_type,
-        )
-    )
-    channel = ch_res.scalar_one_or_none()
-    if channel is None:
-        session.add(
-            AgentDeliveryChannel(
-                user_id=user.id,
-                channel_type=channel_type,
-                external_target_id=verified.external_subject,
-                enabled=True,
+    # 전달 채널 자동 등록/갱신 (PORTAL 직접 로그인은 기기 FCM 등록 시 AGENT_APP_PUSH가 추가됨)
+    if verified.provider in ("INTIP", "UNIDORM"):
+        channel_type = "INTIP_PUSH" if verified.provider == "INTIP" else "UNIDORM_PUSH"
+        ch_res = await session.execute(
+            select(AgentDeliveryChannel).where(
+                AgentDeliveryChannel.user_id == user.id,
+                AgentDeliveryChannel.channel_type == channel_type,
             )
         )
-    else:
-        channel.external_target_id = verified.external_subject
-        channel.updated_at = utcnow()
+        channel = ch_res.scalar_one_or_none()
+        if channel is None:
+            session.add(
+                AgentDeliveryChannel(
+                    user_id=user.id,
+                    channel_type=channel_type,
+                    external_target_id=verified.external_subject,
+                    enabled=True,
+                )
+            )
+        else:
+            channel.external_target_id = verified.external_subject
+            channel.updated_at = utcnow()
 
     await session.commit()
     await session.refresh(profile)
@@ -222,3 +229,165 @@ async def exchange_auth_token(
         "isNewUser": is_new,
         "profile": profile.to_public_dict(),
     }
+
+
+class PortalLoginRequest(BaseModel):
+    studentId: str = Field(..., min_length=4, max_length=32)
+    password: str = Field(..., min_length=1, max_length=128)
+    deviceId: str = Field(..., min_length=4, max_length=64)
+    department: Optional[str] = Field(default=None, max_length=80)
+
+    model_config = {"extra": "ignore"}
+
+
+class RefreshRequest(BaseModel):
+    refreshToken: str = Field(..., min_length=16, max_length=256)
+    deviceId: str = Field(..., min_length=4, max_length=64)
+
+    model_config = {"extra": "ignore"}
+
+
+class LogoutRequest(BaseModel):
+    refreshToken: Optional[str] = Field(default=None, max_length=256)
+    deviceId: Optional[str] = Field(default=None, max_length=64)
+
+    model_config = {"extra": "ignore"}
+
+
+@router.post("/auth/portal-login", summary="단독 앱용 인천대 포털 직접 로그인 (Access + Refresh 발급)")
+async def portal_login(
+    body: PortalLoginRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    if not (settings.AGENT_JWT_SECRET or "").strip():
+        raise HTTPException(status_code=503, detail="AGENT_JWT_SECRET이 설정되지 않았습니다.")
+
+    client_ip = request.client.host if request.client else "unknown"
+    identity_hash = compute_identity_hash(body.studentId)
+    rate_keys = (f"ip:{client_ip}", f"id:{identity_hash}" if identity_hash else "")
+    login_rate_limiter.check_allowed(*rate_keys)
+
+    if not verify_portal_credentials(body.studentId, body.password):
+        login_rate_limiter.record_failure(*rate_keys)
+        raise HTTPException(status_code=401, detail="학번 또는 비밀번호를 다시 확인해 주세요.")
+
+    login_rate_limiter.reset(*rate_keys)
+
+    # 원문 학번·비밀번호는 즉시 폐기하고 해시·입학년도 4자리만 사용
+    if not identity_hash:
+        raise HTTPException(status_code=503, detail="AGENT_IDENTITY_PEPPER가 설정되지 않았습니다.")
+
+    verified = VerifiedExternalMember(
+        provider="PORTAL",
+        external_subject=identity_hash,
+        identity_hash=identity_hash,
+        department=body.department.strip()[:80] if body.department and body.department.strip() else None,
+        admission_year=parse_admission_year(body.studentId),
+    )
+    user, profile, is_new = await _find_or_create_user(session, verified)
+
+    access_token, expires_in = issue_agent_jwt(user.id, expire_minutes=settings.AGENT_ACCESS_JWT_EXPIRE_MINUTES)
+    raw_refresh, refresh_hash = generate_refresh_token()
+    session.add(
+        AgentRefreshToken(
+            user_id=user.id,
+            device_id=body.deviceId.strip(),
+            token_hash=refresh_hash,
+            expires_at=utcnow() + timedelta(days=max(1, int(settings.AGENT_REFRESH_TOKEN_EXPIRE_DAYS))),
+        )
+    )
+    await session.commit()
+
+    logger.info(f"[AUTH] portal login user={user.id} is_new={is_new}")
+    return {
+        "accessToken": access_token,
+        "refreshToken": raw_refresh,
+        "tokenType": "Bearer",
+        "expiresIn": expires_in,
+        "userId": user.id,
+        "isNewUser": is_new,
+        "profile": profile.to_public_dict(),
+    }
+
+
+@router.post("/auth/refresh", summary="Refresh Token 회전 (재사용 탐지 시 전체 세션 폐기)")
+async def refresh_auth_token(
+    body: RefreshRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    if not (settings.AGENT_JWT_SECRET or "").strip():
+        raise HTTPException(status_code=503, detail="AGENT_JWT_SECRET이 설정되지 않았습니다.")
+
+    token_hash = hash_refresh_token(body.refreshToken.strip())
+    rec = (
+        await session.execute(select(AgentRefreshToken).where(AgentRefreshToken.token_hash == token_hash))
+    ).scalar_one_or_none()
+    if rec is None:
+        raise HTTPException(status_code=401, detail="세션이 만료되었어요. 다시 로그인해 주세요.")
+
+    now = utcnow()
+    # Replay Defense: 이미 폐기된 Refresh Token이 재사용되면 탈취로 간주하고 해당 유저 전체 세션을 폐기
+    if rec.revoked_at is not None:
+        await session.execute(
+            update(AgentRefreshToken)
+            .where(AgentRefreshToken.user_id == rec.user_id, AgentRefreshToken.revoked_at.is_(None))
+            .values(revoked_at=now)
+        )
+        await session.commit()
+        logger.warning(f"[AUTH] refresh token replay detected! revoked all sessions user={rec.user_id}")
+        raise HTTPException(status_code=401, detail="보안을 위해 로그아웃되었어요. 다시 로그인해 주세요.")
+
+    exp = rec.expires_at if rec.expires_at.tzinfo else rec.expires_at.replace(tzinfo=now.tzinfo)
+    if exp <= now or rec.device_id != body.deviceId.strip():
+        rec.revoked_at = now
+        await session.commit()
+        raise HTTPException(status_code=401, detail="세션이 만료되었어요. 다시 로그인해 주세요.")
+
+    rec.revoked_at = now
+    new_raw, new_hash = generate_refresh_token()
+    session.add(
+        AgentRefreshToken(
+            user_id=rec.user_id,
+            device_id=rec.device_id,
+            token_hash=new_hash,
+            expires_at=now + timedelta(days=max(1, int(settings.AGENT_REFRESH_TOKEN_EXPIRE_DAYS))),
+        )
+    )
+    await session.commit()
+
+    access_token, expires_in = issue_agent_jwt(rec.user_id, expire_minutes=settings.AGENT_ACCESS_JWT_EXPIRE_MINUTES)
+    return {
+        "accessToken": access_token,
+        "refreshToken": new_raw,
+        "tokenType": "Bearer",
+        "expiresIn": expires_in,
+        "userId": rec.user_id,
+    }
+
+
+@router.post("/auth/logout", summary="로그아웃 (Refresh Token 폐기 및 기기 푸시 비활성화)")
+async def logout_auth(
+    body: LogoutRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    now = utcnow()
+    user_id: Optional[str] = None
+    if body.refreshToken:
+        token_hash = hash_refresh_token(body.refreshToken.strip())
+        rec = (
+            await session.execute(select(AgentRefreshToken).where(AgentRefreshToken.token_hash == token_hash))
+        ).scalar_one_or_none()
+        if rec is not None:
+            user_id = rec.user_id
+            if rec.revoked_at is None:
+                rec.revoked_at = now
+
+    if user_id and body.deviceId:
+        await session.execute(
+            update(AgentDeviceToken)
+            .where(AgentDeviceToken.user_id == user_id, AgentDeviceToken.device_id == body.deviceId.strip())
+            .values(enabled=False, updated_at=now)
+        )
+    await session.commit()
+    return {"ok": True}

@@ -55,3 +55,56 @@ class IntipPushAdapter:
         except httpx.HTTPError as exc:
             logger.warning(f"[PROACTIVE] IntipPushAdapter error ({type(exc).__name__})")
             return False
+
+
+class DirectFcmAdapter:
+    """단독 앱(inu-agent-app) 직접 FCM 푸시 발송 어댑터 (AGENT_APP_PUSH)."""
+
+    channel_type = "AGENT_APP_PUSH"
+
+    def __init__(self, service_account_json: str | None = None) -> None:
+        self._sa_json = service_account_json if service_account_json is not None else settings.FIREBASE_SERVICE_ACCOUNT_JSON
+
+    async def send(self, external_target_id: str, title: str, body: str, message_id: int) -> bool:
+        if not (self._sa_json or "").strip():
+            logger.info(f"[PROACTIVE] DirectFcmAdapter 미설정 (FIREBASE_SERVICE_ACCOUNT_JSON 비어 있음) user={external_target_id}")
+            return False
+        # firebase_admin 초기화·전송은 운영 환경에서 서비스 계정 주입 시 활성화
+        try:
+            import firebase_admin  # type: ignore[import-not-found]
+            from firebase_admin import messaging  # type: ignore[import-not-found]
+            import json as _json
+            from firebase_admin import credentials  # type: ignore[import-not-found]
+            from sqlalchemy import select
+            from app.db.base import get_sessionmaker
+            from app.db.models import AgentDeviceToken
+
+            if not firebase_admin._apps:
+                cred = credentials.Certificate(_json.loads(self._sa_json))
+                firebase_admin.initialize_app(cred)
+
+            sm = get_sessionmaker()
+            if sm is None:
+                return False
+            async with sm() as session:
+                tokens = (
+                    await session.execute(
+                        select(AgentDeviceToken.fcm_token).where(
+                            AgentDeviceToken.user_id == external_target_id,
+                            AgentDeviceToken.enabled.is_(True),
+                        )
+                    )
+                ).scalars().all()
+            if not tokens:
+                return False
+
+            msg = messaging.MulticastMessage(
+                notification=messaging.Notification(title=title[:120], body=body[:500]),
+                data={"type": "AGENT_PROACTIVE", "messageId": str(message_id)},
+                tokens=list(tokens),
+            )
+            res = messaging.send_each_for_multicast(msg)
+            return res.success_count > 0
+        except Exception as exc:
+            logger.warning(f"[PROACTIVE] DirectFcmAdapter error ({type(exc).__name__})")
+            return False
