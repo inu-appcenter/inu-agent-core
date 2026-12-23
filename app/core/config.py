@@ -48,6 +48,23 @@ class Settings(BaseSettings):
     REDIS_PASSWORD: str = ""
     REDIS_DB: int = 0
 
+    # Persistent Database (PostgreSQL+pgvector in prod, SQLite supported for local/tests)
+    DATABASE_URL: str = Field(
+        default="",
+        description="Async SQLAlchemy database URL (e.g. postgresql+asyncpg://... or sqlite+aiosqlite:///...)",
+    )
+
+    # Agent Self-Auth (JWT & HMAC Identity Hash)
+    AGENT_JWT_SECRET: str = Field(
+        default="",
+        description="Secret key used to sign/verify agent-owned JWTs (HS256)",
+    )
+    AGENT_JWT_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7일
+    AGENT_IDENTITY_PEPPER: str = Field(
+        default="",
+        description="Server-side pepper for HMAC-SHA256 student ID hashing (raw student ID is never stored)",
+    )
+
     # Internal Service Endpoints
     INU_PORTAL_SERVER_URL: str = "http://localhost:8080"
     INUCHAT_BASE_URL: str = "https://ai-server.inuappcenter.kr"

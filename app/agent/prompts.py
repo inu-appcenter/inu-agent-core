@@ -59,6 +59,7 @@ def build_agent_system_prompt(
     has_action_runner: bool,
     browser_mode: str = "server",
     current_url: Optional[str] = None,
+    profile_summary: Optional[str] = None,
 ) -> str:
     now = datetime.now(KST)
     semester = get_current_semester(now.replace(tzinfo=None))
@@ -81,6 +82,9 @@ def build_agent_system_prompt(
     browser_line = BROWSER_MODE_LINES.get(browser_mode, BROWSER_MODE_LINES["server"])
     if current_url:
         browser_line += f"\n- 브라우저에 열려 있는 페이지: {current_url}"
+    profile_block = ""
+    if profile_summary and profile_summary.strip():
+        profile_block = f"\n[사용자 개인화 맥락 (참고용)]\n{profile_summary.strip()}\n"
     guides = guide_index_text() or "- (없음)"
     knowledge_enabled = knowledge_search_enabled()
     knowledge_rules = KNOWLEDGE_RULES if knowledge_enabled else ""
@@ -106,6 +110,7 @@ def build_agent_system_prompt(
 - 클라이언트: {client}
 - {runner_line}
 - {browser_line}
+{profile_block}
 
 [일하는 방식]
 1. 사실은 도구로 확인합니다. 학식, 버스, 공지, 일정, 연락처, 학적·성적 같은 정보를 기억이나 추측으로 답하지 마세요.

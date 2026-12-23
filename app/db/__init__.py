@@ -1,0 +1,27 @@
+"""PostgreSQL(운영) / SQLite(로컬·테스트) 영속 저장소 계층."""
+from app.db.base import Base, close_db, get_db_session, get_sessionmaker, init_db, is_db_enabled
+from app.db.models import (
+    AgentDeliveryChannel,
+    AgentDeliveryLog,
+    AgentMemory,
+    AgentMessage,
+    AgentProfile,
+    AgentUser,
+    AgentUserIdentity,
+)
+
+__all__ = [
+    "Base",
+    "init_db",
+    "close_db",
+    "is_db_enabled",
+    "get_db_session",
+    "get_sessionmaker",
+    "AgentUser",
+    "AgentUserIdentity",
+    "AgentProfile",
+    "AgentMessage",
+    "AgentMemory",
+    "AgentDeliveryChannel",
+    "AgentDeliveryLog",
+]

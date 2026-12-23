@@ -1,0 +1,285 @@
+"""에이전트 유저 본인 API (/api/v1/me/*): 영속 메시지 · 읽음 · 피드백 · 프로필 · 장기 기억 · 탈퇴."""
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.jwt_auth import get_current_agent_user_id
+from app.db.base import get_db_session
+from app.db.models import AgentMemory, AgentMessage, AgentProfile, AgentUser, utcnow
+
+router = APIRouter(prefix="/me")
+
+_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def _normalize_string_list(items: List[str], max_items: int = 20, max_len: int = 40) -> List[str]:
+    seen = set()
+    out: List[str] = []
+    for raw in items:
+        val = str(raw or "").strip()[:max_len]
+        if not val or val in seen:
+            continue
+        seen.add(val)
+        out.append(val)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+class MessageFeedbackRequest(BaseModel):
+    feedback: Literal["HELPFUL", "DISMISSED", "MUTE_TOPIC"]
+    topic: Optional[str] = Field(default=None, max_length=40)
+
+    model_config = {"extra": "ignore"}
+
+
+class ProfileUpdateRequest(BaseModel):
+    proactiveOptIn: Optional[bool] = None
+    briefingEnabled: Optional[bool] = None
+    briefingTime: Optional[str] = None
+    quietStart: Optional[str] = None
+    quietEnd: Optional[str] = None
+    maxDailyProactive: Optional[int] = Field(default=None, ge=0, le=5)
+    department: Optional[str] = Field(default=None, max_length=80)
+    admissionYear: Optional[int] = Field(default=None, ge=1990, le=2100)
+    interestTags: Optional[List[str]] = None
+    mutedTopics: Optional[List[str]] = None
+
+    model_config = {"extra": "ignore"}
+
+    @field_validator("briefingTime", "quietStart", "quietEnd")
+    @classmethod
+    def _check_hhmm(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        s = v.strip()
+        if not _HHMM_RE.match(s):
+            raise ValueError("시간 형식은 HH:MM 이어야 합니다.")
+        return s
+
+
+class MemoryCreateRequest(BaseModel):
+    factText: str = Field(..., min_length=1, max_length=200)
+    category: str = Field(default="general", max_length=40)
+    expiresAt: Optional[datetime] = None
+
+    model_config = {"extra": "ignore"}
+
+
+async def _ensure_profile(session: AsyncSession, user_id: str) -> AgentProfile:
+    user_res = await session.execute(select(AgentUser).where(AgentUser.id == user_id))
+    user = user_res.scalar_one_or_none()
+    if user is None:
+        raise HTTPException(status_code=404, detail="존재하지 않는 사용자입니다.")
+    prof_res = await session.execute(select(AgentProfile).where(AgentProfile.user_id == user_id))
+    profile = prof_res.scalar_one_or_none()
+    if profile is None:
+        profile = AgentProfile(user_id=user_id, interest_tags=[], muted_topics=[])
+        session.add(profile)
+        await session.flush()
+    return profile
+
+
+@router.get("/messages", summary="영속 대화 타임라인 커서 조회")
+async def list_my_messages(
+    beforeId: Optional[int] = Query(default=None, ge=1),
+    limit: int = Query(default=30, ge=1, le=100),
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    stmt = select(AgentMessage).where(AgentMessage.user_id == user_id)
+    if beforeId is not None:
+        stmt = stmt.where(AgentMessage.id < beforeId)
+    stmt = stmt.order_by(AgentMessage.id.desc()).limit(limit + 1)
+
+    rows = list((await session.execute(stmt)).scalars().all())
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    page.reverse()  # 화면 표시용 시간 오름차순
+    next_cursor = page[0].id if (has_more and page) else None
+    return {
+        "messages": [m.to_public_dict() for m in page],
+        "hasMore": has_more,
+        "nextCursor": next_cursor,
+    }
+
+
+@router.post("/messages/{message_id}/read", summary="메시지 읽음 처리")
+async def mark_message_read(
+    message_id: int,
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    res = await session.execute(
+        select(AgentMessage).where(AgentMessage.id == message_id, AgentMessage.user_id == user_id)
+    )
+    msg = res.scalar_one_or_none()
+    if msg is None:
+        raise HTTPException(status_code=404, detail="메시지를 찾을 수 없습니다.")
+    if msg.read_at is None:
+        msg.read_at = utcnow()
+        await session.commit()
+    return {"ok": True, "id": msg.id, "readAt": msg.read_at.isoformat()}
+
+
+@router.post("/messages/{message_id}/feedback", summary="선톡·메시지 피드백")
+async def submit_message_feedback(
+    message_id: int,
+    body: MessageFeedbackRequest,
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    res = await session.execute(
+        select(AgentMessage).where(AgentMessage.id == message_id, AgentMessage.user_id == user_id)
+    )
+    msg = res.scalar_one_or_none()
+    if msg is None:
+        raise HTTPException(status_code=404, detail="메시지를 찾을 수 없습니다.")
+
+    msg.feedback = body.feedback
+    muted_added: Optional[str] = None
+    if body.feedback == "MUTE_TOPIC":
+        topic = (body.topic or msg.source_type or "").strip()[:40]
+        if topic:
+            profile = await _ensure_profile(session, user_id)
+            current = list(profile.muted_topics or [])
+            if topic not in current:
+                current.append(topic)
+                profile.muted_topics = current
+                muted_added = topic
+
+    await session.commit()
+    return {"ok": True, "id": msg.id, "feedback": msg.feedback, "mutedTopic": muted_added}
+
+
+@router.get("/profile", summary="내 개인화 프로필 조회")
+async def get_my_profile(
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    profile = await _ensure_profile(session, user_id)
+    await session.commit()
+    await session.refresh(profile)
+    return {"profile": profile.to_public_dict()}
+
+
+@router.put("/profile", summary="내 개인화 프로필 및 Opt-in 설정 수정")
+async def update_my_profile(
+    body: ProfileUpdateRequest,
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    profile = await _ensure_profile(session, user_id)
+
+    if body.proactiveOptIn is not None:
+        if body.proactiveOptIn and not profile.proactive_opt_in and profile.consented_at is None:
+            profile.consented_at = utcnow()
+        profile.proactive_opt_in = body.proactiveOptIn
+    if body.briefingEnabled is not None:
+        profile.briefing_enabled = body.briefingEnabled
+    if body.briefingTime is not None:
+        profile.briefing_time = body.briefingTime
+    if body.quietStart is not None:
+        profile.quiet_start = body.quietStart
+    if body.quietEnd is not None:
+        profile.quiet_end = body.quietEnd
+    if body.maxDailyProactive is not None:
+        profile.max_daily_proactive = body.maxDailyProactive
+    if body.department is not None:
+        profile.department = body.department.strip() or None
+    if body.admissionYear is not None:
+        profile.admission_year = body.admissionYear
+    if body.interestTags is not None:
+        profile.interest_tags = _normalize_string_list(body.interestTags)
+    if body.mutedTopics is not None:
+        profile.muted_topics = _normalize_string_list(body.mutedTopics)
+
+    profile.updated_at = utcnow()
+    await session.commit()
+    await session.refresh(profile)
+    return {"profile": profile.to_public_dict()}
+
+
+@router.get("/memories", summary="내 장기 기억 목록 조회")
+async def list_my_memories(
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    res = await session.execute(
+        select(AgentMemory)
+        .where(AgentMemory.user_id == user_id)
+        .order_by(AgentMemory.id.desc())
+        .limit(50)
+    )
+    items = [
+        m.to_public_dict()
+        for m in res.scalars().all()
+        if m.expires_at is None or (m.expires_at if m.expires_at.tzinfo else m.expires_at.replace(tzinfo=timezone.utc)) > now
+    ]
+    return {"memories": items}
+
+
+@router.post("/memories", summary="장기 기억 추가")
+async def create_my_memory(
+    body: MemoryCreateRequest,
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    await _ensure_profile(session, user_id)
+    mem = AgentMemory(
+        user_id=user_id,
+        fact_text=body.factText.strip(),
+        category=(body.category or "general").strip()[:40],
+        expires_at=body.expiresAt,
+    )
+    session.add(mem)
+    await session.commit()
+    await session.refresh(mem)
+    return {"memory": mem.to_public_dict()}
+
+
+@router.delete("/memories/{memory_id}", summary="장기 기억 개별 삭제")
+async def delete_my_memory(
+    memory_id: int,
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    res = await session.execute(
+        delete(AgentMemory).where(AgentMemory.id == memory_id, AgentMemory.user_id == user_id)
+    )
+    if (res.rowcount or 0) == 0:
+        raise HTTPException(status_code=404, detail="기억을 찾을 수 없습니다.")
+    await session.commit()
+    return {"ok": True, "deleted": 1}
+
+
+@router.delete("/memories", summary="장기 기억 전체 삭제")
+async def clear_my_memories(
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    res = await session.execute(delete(AgentMemory).where(AgentMemory.user_id == user_id))
+    await session.commit()
+    return {"ok": True, "deleted": int(res.rowcount or 0)}
+
+
+@router.delete("", summary="에이전트 계정 및 모든 개인화 데이터 일괄 삭제")
+async def delete_my_account(
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    res = await session.execute(select(AgentUser).where(AgentUser.id == user_id))
+    user = res.scalar_one_or_none()
+    if user is None:
+        raise HTTPException(status_code=404, detail="존재하지 않는 사용자입니다.")
+    await session.delete(user)
+    await session.commit()
+    return {"ok": True}

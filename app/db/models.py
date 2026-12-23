@@ -1,0 +1,223 @@
+"""에이전트 자체 유저 · 계정 연결 · 프로필 · 영속 대화 스레드 · 장기 기억 · 채널 · 발송 로그."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+from uuid import uuid4
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def new_uuid() -> str:
+    return str(uuid4())
+
+
+class AgentUser(Base):
+    """inu-agent-core가 소유하는 에이전트 자체 유저. 원문 학번·실명·비밀번호는 저장하지 않는다."""
+
+    __tablename__ = "agent_users"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    # HMAC-SHA256(AGENT_IDENTITY_PEPPER, student_id). 서로 다른 클라이언트(INTIP·UNIDORM)를 같은 학생으로 묶을 때만 사용.
+    identity_hash: Mapped[Optional[str]] = mapped_column(String(64), unique=True, index=True, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="ACTIVE")  # ACTIVE | DELETED
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+    identities: Mapped[List["AgentUserIdentity"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
+    profile: Mapped[Optional["AgentProfile"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True, uselist=False
+    )
+    messages: Mapped[List["AgentMessage"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
+    memories: Mapped[List["AgentMemory"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
+    channels: Mapped[List["AgentDeliveryChannel"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
+    delivery_logs: Mapped[List["AgentDeliveryLog"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class AgentUserIdentity(Base):
+    """외부 인증 수단(INTIP, UNIDORM, GOOGLE_INU 등)과 AgentUser의 1:N 매핑."""
+
+    __tablename__ = "agent_user_identities"
+    __table_args__ = (
+        UniqueConstraint("provider", "external_subject", name="uq_agent_identity_provider_subject"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)  # INTIP | UNIDORM | GOOGLE_INU
+    external_subject: Mapped[str] = mapped_column(String(128), nullable=False)
+    linked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    user: Mapped["AgentUser"] = relationship(back_populates="identities")
+
+
+class AgentProfile(Base):
+    """유저별 개인화 설정 및 Opt-in 동의 상태."""
+
+    __tablename__ = "agent_profiles"
+
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_users.id", ondelete="CASCADE"), primary_key=True
+    )
+    proactive_opt_in: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    briefing_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    briefing_time: Mapped[str] = mapped_column(String(5), nullable=False, default="08:00")
+    quiet_start: Mapped[str] = mapped_column(String(5), nullable=False, default="22:00")
+    quiet_end: Mapped[str] = mapped_column(String(5), nullable=False, default="07:30")
+    max_daily_proactive: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    department: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    admission_year: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    interest_tags: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    muted_topics: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    consented_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+    user: Mapped["AgentUser"] = relationship(back_populates="profile")
+
+    def to_public_dict(self) -> Dict[str, Any]:
+        return {
+            "userId": self.user_id,
+            "proactiveOptIn": bool(self.proactive_opt_in),
+            "briefingEnabled": bool(self.briefing_enabled),
+            "briefingTime": self.briefing_time,
+            "quietStart": self.quiet_start,
+            "quietEnd": self.quiet_end,
+            "maxDailyProactive": int(self.max_daily_proactive),
+            "department": self.department,
+            "admissionYear": self.admission_year,
+            "interestTags": list(self.interest_tags or []),
+            "mutedTopics": list(self.muted_topics or []),
+            "consentedAt": self.consented_at.isoformat() if self.consented_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class AgentMessage(Base):
+    """유저별 단일 연속 대화 타임라인 (일반 대화 + 선톡)."""
+
+    __tablename__ = "agent_messages"
+    __table_args__ = (
+        Index("ix_agent_messages_user_id_id", "user_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    role: Mapped[str] = mapped_column(String(16), nullable=False)  # USER | ASSISTANT | PROACTIVE
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False, default="CHAT")  # CHAT | MORNING_BRIEF | NOTICE_ALERT | RECIPE
+    content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    cards_json: Mapped[Optional[List[Dict[str, Any]]]] = mapped_column(JSON, nullable=True)
+    actions_json: Mapped[Optional[List[Dict[str, Any]]]] = mapped_column(JSON, nullable=True)
+    feedback: Mapped[str] = mapped_column(String(20), nullable=False, default="NONE")  # NONE | HELPFUL | DISMISSED | MUTE_TOPIC
+    read_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
+
+    user: Mapped["AgentUser"] = relationship(back_populates="messages")
+
+    def to_public_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "role": self.role,
+            "sourceType": self.source_type,
+            "content": self.content,
+            "cards": self.cards_json if self.cards_json is not None else [],
+            "actions": self.actions_json if self.actions_json is not None else [],
+            "feedback": self.feedback,
+            "readAt": self.read_at.isoformat() if self.read_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class AgentMemory(Base):
+    """에이전트가 기억하는 짧은 장기 사실(Fact) 단위 메모리. 사용자가 직접 조회·삭제 가능."""
+
+    __tablename__ = "agent_memories"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    fact_text: Mapped[str] = mapped_column(String(200), nullable=False)
+    category: Mapped[str] = mapped_column(String(40), nullable=False, default="general")
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    user: Mapped["AgentUser"] = relationship(back_populates="memories")
+
+    def to_public_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "factText": self.fact_text,
+            "category": self.category,
+            "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class AgentDeliveryChannel(Base):
+    """선톡 알림 전달 채널 어댑터 매핑 (INTIP_PUSH, UNIDORM_PUSH, WEB_PUSH 등)."""
+
+    __tablename__ = "agent_delivery_channels"
+    __table_args__ = (
+        UniqueConstraint("user_id", "channel_type", name="uq_agent_channel_user_type"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    channel_type: Mapped[str] = mapped_column(String(32), nullable=False)  # INTIP_PUSH | UNIDORM_PUSH | WEB_PUSH
+    external_target_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+    user: Mapped["AgentUser"] = relationship(back_populates="channels")
+
+
+class AgentDeliveryLog(Base):
+    """Quiet Nudge 중복 방지 및 일일 발송 상한 집계용 로그."""
+
+    __tablename__ = "agent_delivery_logs"
+    __table_args__ = (
+        UniqueConstraint("user_id", "event_key", name="uq_agent_delivery_user_event"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    event_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    channel_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
+
+    user: Mapped["AgentUser"] = relationship(back_populates="delivery_logs")

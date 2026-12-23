@@ -18,6 +18,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.agent.integrations import check_intip_account
+from app.agent.persistence import build_profile_summary, wrap_stream_with_persistence
 from app.agent.playbook import playbook_store
 from app.agent.route_memory import route_memory, submit_signal
 from app.agent.runtime import agent_runtime, task_source
@@ -29,6 +30,7 @@ from app.api.v1.streaming import (
 )
 from app.core.auth_token import first_token
 from app.core.config import settings
+from app.core.jwt_auth import verify_agent_jwt
 from app.core.logging import logger
 from app.llm.schemas import ChatRequest
 
@@ -65,6 +67,7 @@ async def agent_stream(
     req: Request,
     authorization: str = Header(default="", alias="Authorization"),
     auth: str = Header(default="", alias="Auth"),
+    x_agent_auth: str = Header(default="", alias="X-Agent-Auth"),
     x_appcenter_client: str = Header(default="", alias="X-AppCenter-Client"),
     x_agent_source: str = Header(default="", alias="X-Agent-Source"),
 ):
@@ -72,8 +75,22 @@ async def agent_stream(
     body.client_context, _ = merge_auth_context(body.client_context, auth, authorization)
     if x_agent_source:
         body.client_context["source"] = x_agent_source.lower()
-    logger.info(f"[AGENT_API] stream task={body.task_id} client={body.client} msg_len={len(body.message)}")
-    return create_sse_response(agent_runtime.start(body, task_id=body.task_id), req, log_prefix="[AGENT_API]")
+
+    # 에이전트 자체 JWT가 있으면 프로필·기억 요약을 주입하고 대화를 영속화(없어도 기존 INTIP 토큰 흐름 유지)
+    agent_user_id = verify_agent_jwt(x_agent_auth)
+    if agent_user_id:
+        profile_summary = await build_profile_summary(agent_user_id)
+        if profile_summary:
+            body.client_context["agentProfileSummary"] = profile_summary
+
+    logger.info(
+        f"[AGENT_API] stream task={body.task_id} client={body.client} "
+        f"agent_user={bool(agent_user_id)} msg_len={len(body.message)}"
+    )
+    stream = agent_runtime.start(body, task_id=body.task_id)
+    if agent_user_id:
+        stream = wrap_stream_with_persistence(stream, agent_user_id, body.message)
+    return create_sse_response(stream, req, log_prefix="[AGENT_API]")
 
 
 @router.post("/agent/resume", summary="대기 중인 작업 재개 (SSE)")
