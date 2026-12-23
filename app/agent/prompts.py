@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from app.agent.dates import WEEKDAYS
+from app.agent.campus_search import campus_search_enabled
 from app.agent.knowledge_search import knowledge_search_enabled
 from app.agent.skills import guide_index_text
 from app.orchestrator.prompts import get_current_semester, get_korean_weekday
@@ -88,6 +89,11 @@ def build_agent_system_prompt(
     guides = guide_index_text() or "- (없음)"
     knowledge_enabled = knowledge_search_enabled()
     knowledge_rules = KNOWLEDGE_RULES if knowledge_enabled else ""
+    campus_web_route = (
+        "\n     · 학과 홈페이지(졸업요건·교육과정·교수진·연락처) 및 패밀리 사이트(생활원·국제교류과·정보전산원·교육혁신본부·현장실습·생협·그레이트북스센터 등) 안내 → `search_campus_web` 우선, 세부 원문이나 첨부 확인이 필요하면 해당 URL을 `browser_open`."
+        if campus_search_enabled()
+        else ""
+    )
     starinu_route = (
         '     · STARinU 비교과·유니포인트·6C 역량 → `read_site_guide("starinu")` + `search_knowledge` 또는 `browser_open("https://starinu.inu.ac.kr")`.\n'
         '     · 학칙·졸업·휴복학·재수강·장학 기준 → `search_knowledge` 우선(이번 학기 신청 기간이 필요하면 `search_notices` 병행).'
@@ -134,7 +140,7 @@ def build_agent_system_prompt(
 6. 정형 도구가 없거나 결과가 부족하면 브라우저로 사이트를 직접 다루세요. 사람이 웹사이트를 쓰듯이 일합니다:
    - 어느 사이트인지 모르면 lookup_campus_sites로 찾고, 가이드가 있는 사이트는 read_site_guide로 메뉴 구조를 먼저 읽으세요.
    - 질문 주제별 데이터 소스는 아래 기준을 따르세요(다른 곳만 보고 "없다"고 단정하지 마세요):
-     · 일반 공지·학사일정·장학·근로·생활원·도서관 공지 → `search_notices`(동의어 2~4개, 학과 질문이면 학과 사이트 포함).
+     · 일반 공지·학사일정·장학·근로·생활원·도서관 공지 → `search_notices`(동의어 2~4개, 학과 질문이면 학과 사이트 포함).{campus_web_route}
      · 채용공고·추천채용·진로취업프로그램·취업상담 → `read_site_guide("job")` 후 `browser_open("https://job.inu.ac.kr/job/11789/subview.do")` 등 취업경력개발원 직접 조회(`search_notices`만 보고 "없다" 금지).
 {starinu_route}
    - browser_open으로 페이지를 열면 본문과 [e12] 같은 번호가 붙은 요소 목록을 받습니다. browser_click/type/select로 조작하고, 긴 페이지는 browser_read(find=...)로 찾으세요. 번호는 최신 스냅샷 기준입니다.

@@ -58,6 +58,7 @@ from app.agent.interrupts import (
     pause_task,
     resolve_pending_with_message,
 )
+from app.agent.campus_search import SEARCH_CAMPUS_WEB, search_campus_web
 from app.agent.knowledge_search import SEARCH_KNOWLEDGE, search_knowledge
 from app.agent.loop_step import (
     LoopState,
@@ -522,10 +523,12 @@ class AgentRuntime:
                 yield ev
             return
 
-        if name in (SEARCH_NOTICES, SEARCH_KNOWLEDGE):
+        if name in (SEARCH_NOTICES, SEARCH_KNOWLEDGE, SEARCH_CAMPUS_WEB):
             async for ev in handle_builtin_search(
                 task, rt, tc, name, args, outcome,
-                search_notices_fn=search_notices, search_knowledge_fn=search_knowledge,
+                search_notices_fn=search_notices,
+                search_knowledge_fn=search_knowledge,
+                search_campus_web_fn=search_campus_web,
             ):
                 yield ev
             return

@@ -16,6 +16,7 @@ from app.agent.control_tools import (
     normalize_plan,
 )
 from app.agent.guards import _TIMING_RE, _brief_for_broad_question, _broad_question_note
+from app.agent.campus_search import SEARCH_CAMPUS_WEB, campus_search_enabled
 from app.agent.knowledge_search import SEARCH_KNOWLEDGE, knowledge_search_enabled
 from app.agent.notice_search import SEARCH_NOTICES
 from app.agent.observation import enrich_tool_observation
@@ -140,8 +141,37 @@ async def handle_builtin_search(
     *,
     search_notices_fn: Callable[..., Any],
     search_knowledge_fn: Callable[..., Any],
+    search_campus_web_fn: Optional[Callable[..., Any]] = None,
 ) -> AsyncGenerator[AgentStreamEvent, None]:
-    """search_notices / search_knowledge 내장 도구를 실행한다."""
+    """search_notices / search_knowledge / search_campus_web 내장 도구를 실행한다."""
+    if name == SEARCH_CAMPUS_WEB:
+        if not campus_search_enabled() or search_campus_web_fn is None:
+            outcome.content = json.dumps({
+                "error": "search_campus_web은 지금 쓸 수 없습니다.",
+                "note": "search_notices나 browser_open으로 원문을 확인하세요.",
+            }, ensure_ascii=False)
+            return
+        status_id = f"campus_{tc['id'][-8:] if tc.get('id') else uuid4().hex[:8]}"
+        yield AgentStreamEvent(
+            event_type="STATUS", status_id=status_id, status_title="인천대 사이트 통합 검색 중...",
+            status_category="CAMPUS_BROWSE", status_state="running",
+        )
+        logger.info(f"[AGENT] search_campus_web args={json.dumps(args, ensure_ascii=False)[:300]}")
+        try:
+            raw = await search_campus_web_fn(args)
+            outcome.content = _truncate(raw, KNOWLEDGE_RESULT_CHARS)
+        except Exception as e:
+            logger.exception("[AGENT] search_campus_web failed")
+            outcome.content = json.dumps(
+                {"error": f"인천대 사이트 통합 검색 실패 ({type(e).__name__}). browser_open으로 직접 여세요."},
+                ensure_ascii=False,
+            )
+        yield AgentStreamEvent(
+            event_type="STATUS", status_id=status_id, status_title="인천대 사이트 검색 완료",
+            status_category="CAMPUS_BROWSE", status_state="completed",
+        )
+        return
+
     if name == SEARCH_NOTICES:
         status_id = f"notice_{tc['id'][-8:] if tc.get('id') else uuid4().hex[:8]}"
         yield AgentStreamEvent(
