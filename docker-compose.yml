@@ -14,7 +14,7 @@ services:
     environment:
       - REDIS_HOST=agent-redis
       - REDIS_PORT=6379
-      - DATABASE_URL=${DATABASE_URL:-postgresql+asyncpg://agent:${POSTGRES_PASSWORD:-agentpass}@agent-postgres:5432/inu_agent}
+      - DATABASE_URL=postgresql+asyncpg://agent:${POSTGRES_PASSWORD:-agentpass}@agent-postgres:5432/inu_agent
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
@@ -47,7 +47,7 @@ services:
     environment:
       - REDIS_HOST=agent-redis
       - REDIS_PORT=6379
-      - DATABASE_URL=${DATABASE_URL:-postgresql+asyncpg://agent:${POSTGRES_PASSWORD:-agentpass}@agent-postgres:5432/inu_agent}
+      - DATABASE_URL=postgresql+asyncpg://agent:${POSTGRES_PASSWORD:-agentpass}@agent-postgres:5432/inu_agent
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
