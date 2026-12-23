@@ -41,6 +41,8 @@ def test_is_globally_denied_blocks_login_opac_main_bbs_and_binary():
     assert is_globally_denied("https://www.inu.ac.kr/bbs/inu/246/1234/artclView.do") is True
     assert is_globally_denied("https://lib.inu.ac.kr/search/tot/result") is True
     assert is_globally_denied("https://cse.inu.ac.kr/files/guide.pdf") is True
+    assert is_globally_denied("https://sports.inu.ac.kr/bbs/view_image.php?fn=test.jpg") is True
+    assert is_globally_denied("https://cse.inu.ac.kr/bbs/cse/412/download.do?file=1") is True
     assert is_globally_denied("https://cse.inu.ac.kr/bbs/cse/101/123/artclView.do") is False
 
 

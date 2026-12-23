@@ -36,6 +36,10 @@ _DENIED_PATH_MARKERS = (
     "/user/login",
     "/search/tot",
     "/pyxis-api/",
+    "/view_image.php",
+    "/download.php",
+    "/download.do",
+    "/filedown.do",
     "/bbs/inu/",  # 본교 대표 공지는 AppCenter-AI-Server 코어 RAG(search_knowledge) 담당
 )
 
