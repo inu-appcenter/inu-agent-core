@@ -30,6 +30,12 @@ _CATEGORY_KEYWORDS = (
     ("ACADEMIC", ("학사", "수강", "계절학기", "졸업", "휴학", "복학", "전과", "복수전공", "성적")),
 )
 _HIGH_URGENCY_KEYWORDS = ("마감", "긴급", "필독", "필수", "연장", "최종", "변경", "취소")
+_ACTIONABLE_KEYWORDS = (
+    "신청", "제출", "납부", "수강", "등록", "변경", "취소", "필독", "긴급", "모집", "접수", "선발", "예약",
+)
+_NON_ACTIONABLE_KEYWORDS = (
+    "설문", "만족도", "결과발표", "결과 발표", "선발결과", "선발 결과", "합격자 발표", "행사 후기", "포토갤러리",
+)
 _GRADE_RE = re.compile(r"([1-4])\s*학년")
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.S)
 
@@ -86,7 +92,19 @@ def _heuristic_extract(raw: RawNotice) -> Dict[str, Any]:
     except Exception:
         deadline_dt = None
 
-    urgency = "HIGH" if any(k in raw.title for k in _HIGH_URGENCY_KEYWORDS) or category == "SCHOLARSHIP" else "MEDIUM"
+    is_noise = any(k in raw.title for k in _NON_ACTIONABLE_KEYWORDS)
+    actionable = (not is_noise) and (
+        any(k in raw.title for k in _ACTIONABLE_KEYWORDS)
+        or (category == "SCHOLARSHIP" and not is_noise)
+    )
+    if is_noise:
+        urgency = "LOW"
+    else:
+        urgency = (
+            "HIGH"
+            if any(k in raw.title for k in _HIGH_URGENCY_KEYWORDS) or (category == "SCHOLARSHIP" and actionable)
+            else "MEDIUM"
+        )
     summary_body = re.sub(r"\s+", " ", sanitize_text(raw.title)).strip()[:240]
     return {
         "category": category,
@@ -95,6 +113,7 @@ def _heuristic_extract(raw: RawNotice) -> Dict[str, Any]:
         "deadline_at": deadline_dt,
         "required_docs": [],
         "urgency": urgency,
+        "actionable": actionable,
         "summary": summary_body,
     }
 
@@ -126,6 +145,8 @@ def _normalize_llm_payload(data: Dict[str, Any], fallback: Dict[str, Any]) -> Di
         else []
     )
     deadline_at = _parse_iso_dt(data.get("deadlineAt") or data.get("deadline_at")) or fallback["deadline_at"]
+    raw_actionable = data.get("actionable")
+    actionable = bool(raw_actionable) if isinstance(raw_actionable, bool) else fallback["actionable"]
     summary = str(data.get("summary") or "").strip()
     summary = sanitize_text(summary)[:300] if summary else fallback["summary"]
 
@@ -136,6 +157,7 @@ def _normalize_llm_payload(data: Dict[str, Any], fallback: Dict[str, Any]) -> Di
         "deadline_at": deadline_at,
         "required_docs": norm_docs,
         "urgency": urg,
+        "actionable": actionable,
         "summary": summary,
     }
 
@@ -152,7 +174,7 @@ async def default_llm_extract(prompt: str) -> str:
                     "대학 공지사항을 아래 JSON 형식으로만 추출하세요. 설명 문장은 쓰지 마세요.\n"
                     '{"category":"SCHOLARSHIP|ACADEMIC|EXTRACURRICULAR|JOB|DORM|GENERAL",'
                     '"targetDepartments":[],"targetGrades":[],"deadlineAt":"ISO8601 또는 null",'
-                    '"requiredDocs":[],"urgency":"HIGH|MEDIUM|LOW","summary":"한 줄 요약"}'
+                    '"requiredDocs":[],"urgency":"HIGH|MEDIUM|LOW","actionable":true,"summary":"한 줄 요약"}'
                 ),
             },
             {"role": "user", "content": prompt[:6000]},
@@ -205,6 +227,7 @@ async def extract_and_cache_notice(
         deadline_at=extracted["deadline_at"],
         required_docs=extracted["required_docs"],
         urgency=extracted["urgency"],
+        actionable=bool(extracted.get("actionable", False)),
         summary=extracted["summary"],
     )
     session.add(row)

@@ -50,11 +50,34 @@ class ProactiveScheduler:
                             res = await run_briefings_for_time(session, now_kst=now)
                             if res.get("sent", 0) > 0:
                                 logger.info(f"[PROACTIVE_SCHED] briefings {res}")
+                        await self._run_due_jobs(sm, now)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning(f"[PROACTIVE_SCHED] tick error ({type(exc).__name__})")
             await asyncio.sleep(30)
+
+    @staticmethod
+    async def _run_due_jobs(sm, now_kst: datetime) -> None:
+        from sqlalchemy import select
+        from app.api.v1.jobs import execute_and_record_job
+        from app.db.models import AgentJob
+
+        hhmm = now_kst.strftime("%H:%M")
+        is_weekday = now_kst.weekday() < 5
+        async with sm() as session:
+            jobs = (
+                await session.execute(
+                    select(AgentJob).where(AgentJob.enabled.is_(True), AgentJob.target_time == hhmm)
+                )
+            ).scalars().all()
+            for job in jobs:
+                if job.repeat_type == "WEEKDAYS" and not is_weekday:
+                    continue
+                try:
+                    await execute_and_record_job(session, job, manual=False)
+                except Exception as exc:
+                    logger.warning(f"[PROACTIVE_SCHED] job={job.id} error ({type(exc).__name__})")
 
 
 proactive_scheduler = ProactiveScheduler()

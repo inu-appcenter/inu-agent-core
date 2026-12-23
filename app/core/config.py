@@ -83,6 +83,8 @@ class Settings(BaseSettings):
     # Proactive Personal Agent Scheduler (Phase 2)
     PROACTIVE_SCHEDULER_ENABLED: bool = False
     PROACTIVE_NOTICE_POLL_MINUTES: int = 30
+    # 크롤러가 신규 게시글 감지 시 선톡 엔진을 자동 호출할지 여부 (초기 대량 색인 완료 후 true 권장)
+    PROACTIVE_CRAWLER_HOOK_ENABLED: bool = False
 
     # Campus Web Unified Search & Crawler
     CAMPUS_SEARCH_ENABLED: bool = False

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -47,35 +47,62 @@ def _dept_matches(target_depts: List[str], user_dept: Optional[str]) -> bool:
     return any(t.strip().lower().replace(" ", "") in u or u in t.strip().lower().replace(" ", "") for t in target_depts if t.strip())
 
 
-def matches_profile(notice: NoticeStructuredCache, profile: AgentProfile, now_kst: datetime) -> bool:
-    """공지가 해당 학생에게 선톡할 만한 관련성이 있는지 판정한다."""
+DeliveryTier = Literal["immediate", "briefing", "ignore"]
+
+
+def classify_delivery_tier(
+    notice: NoticeStructuredCache,
+    profile: AgentProfile,
+    now_kst: datetime,
+) -> DeliveryTier:
+    """공지를 3단계 엄격 기준으로 분류한다: immediate(즉시 선톡) | briefing(아침 브리핑 합산) | ignore(미발송)."""
     local = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
 
     if notice.deadline_at is not None:
         dl = notice.deadline_at if notice.deadline_at.tzinfo else notice.deadline_at.replace(tzinfo=KST)
         if dl < local:
-            return False
+            return "ignore"
 
-    if not _dept_matches(list(notice.target_departments or []), profile.department):
-        return False
+    target_depts = list(notice.target_departments or [])
+    if not _dept_matches(target_depts, profile.department):
+        return "ignore"
 
     grades = list(notice.target_grades or [])
     if grades:
         est = estimate_grade(profile.admission_year, local.year)
         if est is None or est not in grades:
-            return False
+            return "ignore"
 
+    dept_targeted = bool(target_depts)
     cat_ko = _CATEGORY_KO.get(notice.category, "일반")
     interests = {t.strip().lower() for t in (profile.interest_tags or []) if t.strip()}
     interest_hit = (cat_ko.lower() in interests) or (notice.category.lower() in interests)
-
-    if notice.urgency == "HIGH":
-        return True
+    near_deadline = False
     if notice.deadline_at is not None:
         dl = notice.deadline_at if notice.deadline_at.tzinfo else notice.deadline_at.replace(tzinfo=KST)
-        if dl <= local + timedelta(days=7):
-            return True
-    return interest_hit
+        near_deadline = dl <= local + timedelta(days=7)
+
+    # 1) 즉시 선톡: 학생 행동이 필요하고(actionable), 긴급 또는 7일 내 마감이며, 개인 타깃이 정밀 일치할 때만
+    if (
+        bool(getattr(notice, "actionable", False))
+        and (notice.urgency == "HIGH" or near_deadline)
+        and (dept_targeted or interest_hit or (notice.category == "ACADEMIC" and notice.urgency == "HIGH"))
+    ):
+        return "immediate"
+
+    # 2) 아침 브리핑 합산: 즉시 푸시는 생략하고 캐시해 아침 브리핑에 묶어 전달
+    if dept_targeted or interest_hit or (
+        notice.category in ("ACADEMIC", "SCHOLARSHIP") and bool(getattr(notice, "actionable", False))
+    ):
+        return "briefing"
+
+    # 3) 전교생 일반 홍보·설문·비관련 공지 -> 미발송(검색 인덱스에 저장만)
+    return "ignore"
+
+
+def matches_profile(notice: NoticeStructuredCache, profile: AgentProfile, now_kst: datetime) -> bool:
+    """하위 호환 헬퍼: 즉시 선톡 또는 아침 브리핑 대상이면 True."""
+    return classify_delivery_tier(notice, profile, now_kst) != "ignore"
 
 
 async def compose_notice_alert(

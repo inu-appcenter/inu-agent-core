@@ -4,6 +4,7 @@ from app.db.models import (
     AgentDeliveryChannel,
     AgentDeliveryLog,
     AgentDeviceToken,
+    AgentJob,
     AgentMemory,
     AgentMessage,
     AgentProfile,
@@ -28,6 +29,7 @@ __all__ = [
     "AgentDeliveryChannel",
     "AgentDeliveryLog",
     "AgentDeviceToken",
+    "AgentJob",
     "AgentRefreshToken",
     "NoticeStructuredCache",
 ]
