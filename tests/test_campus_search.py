@@ -1,0 +1,193 @@
+"""하이브리드 검색(search_campus_web) 및 운영자 내부 크롤러 API 테스트."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from app.agent.campus_search import SEARCH_CAMPUS_WEB, campus_search_enabled, search_campus_web
+from app.agent.output_guard import sanitize_user_facing_text
+from app.api.internal.crawler import router as crawler_router
+from app.core.config import settings
+from app.crawler.embedder import CrawlerEmbedder, MockCrawlerEmbedder
+from app.crawler.search import hybrid_search
+from app.db.base import Base, get_db_session
+from app.db.crawl_models import CrawlChunk, CrawlFrontier, CrawlPage, CrawlSite
+
+
+class _FailingEmbedder(CrawlerEmbedder):
+    def __init__(self) -> None:
+        pass
+
+    async def embed(self, texts):
+        raise RuntimeError("AI server down")
+
+
+async def _seed_search_db():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sessionmaker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    embedder = MockCrawlerEmbedder()
+    now = datetime.now(timezone.utc)
+
+    async with sessionmaker() as s:
+        s.add_all([
+            CrawlSite(
+                site_id="dept_cse",
+                site_name="컴퓨터공학부",
+                host="cse.inu.ac.kr",
+                path_prefix="",
+                seed_url="https://cse.inu.ac.kr/",
+                category="dept",
+                enabled=True,
+                approved=True,
+            ),
+            CrawlSite(
+                site_id="family_dorm",
+                site_name="생활원(기숙사)",
+                host="www.inu.ac.kr",
+                path_prefix="/sites/dorm",
+                seed_url="https://www.inu.ac.kr/sites/dorm/index.do",
+                category="family",
+                enabled=True,
+                approved=True,
+            ),
+            CrawlSite(
+                site_id="disc_pending",
+                site_name="pending.inu.ac.kr",
+                host="pending.inu.ac.kr",
+                path_prefix="",
+                seed_url="https://pending.inu.ac.kr/",
+                category="discovered",
+                enabled=False,
+                approved=False,
+            ),
+        ])
+        s.add_all([
+            CrawlFrontier(
+                url_hash="h1", canonical_url="https://cse.inu.ac.kr/grad", site_id="dept_cse",
+                host="cse.inu.ac.kr", status="fetched", next_crawl_at=now + timedelta(days=2),
+            ),
+            CrawlFrontier(
+                url_hash="h2", canonical_url="https://www.inu.ac.kr/sites/dorm/parcel", site_id="family_dorm",
+                host="www.inu.ac.kr", status="fetched", next_crawl_at=now + timedelta(days=2),
+            ),
+        ])
+        await s.flush()
+
+        p1 = CrawlPage(
+            url_hash="h1", site_id="dept_cse", canonical_url="https://cse.inu.ac.kr/grad",
+            host="cse.inu.ac.kr", title="컴퓨터공학부 졸업요건 안내",
+            body_text="최소 130학점 이수, 캡스톤디자인 필수.", content_hash="c1",
+            published_at=now - timedelta(days=10),
+        )
+        p2 = CrawlPage(
+            url_hash="h2", site_id="family_dorm", canonical_url="https://www.inu.ac.kr/sites/dorm/parcel",
+            host="www.inu.ac.kr", title="생활원 택배실 운영 안내",
+            body_text="평일 오전 9시부터 오후 6시까지 제1기숙사 택배실 운영.", content_hash="c2",
+            published_at=now - timedelta(days=30),
+        )
+        s.add_all([p1, p2])
+        await s.flush()
+
+        t1 = "[컴퓨터공학부] 컴퓨터공학부 졸업요건 안내\n최소 130학점 이수, 캡스톤디자인 필수."
+        t2 = "[생활원(기숙사)] 생활원 택배실 운영 안내\n평일 오전 9시부터 오후 6시까지 제1기숙사 택배실 운영."
+        vecs = await embedder.embed([t1, t2])
+        s.add_all([
+            CrawlChunk(page_id=p1.id, chunk_index=0, chunk_text=t1, embedding=vecs[0]),
+            CrawlChunk(page_id=p2.id, chunk_index=0, chunk_text=t2, embedding=vecs[1]),
+        ])
+        await s.commit()
+
+    return engine, sessionmaker, embedder
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_rrf_and_site_hint_and_fallback():
+    engine, sessionmaker, embedder = await _seed_search_db()
+    async with sessionmaker() as s:
+        res = await hybrid_search(s, ["컴공 졸업요건"], site_hint="컴공", limit=5, embedder=embedder)
+        assert res["degraded_keyword_only"] is False
+        assert res["count"] >= 1
+        assert res["results"][0]["site_id"] == "dept_cse"
+
+        # AI 서버 임베딩 실패 시 키워드 검색으로 자동 폴백
+        fb = await hybrid_search(s, ["택배실 운영"], limit=5, embedder=_FailingEmbedder())
+        assert fb["degraded_keyword_only"] is True
+        assert fb["count"] >= 1
+        assert fb["results"][0]["site_id"] == "family_dorm"
+
+    await engine.dispose()
+
+
+def test_campus_search_flag_and_output_guard(monkeypatch):
+    monkeypatch.setattr(settings, "CAMPUS_SEARCH_ENABLED", False)
+    monkeypatch.setattr(settings, "DATABASE_URL", "")
+    assert campus_search_enabled() is False
+
+    monkeypatch.setattr(settings, "CAMPUS_SEARCH_ENABLED", True)
+    monkeypatch.setattr(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+    assert campus_search_enabled() is True
+
+    cleaned = sanitize_user_facing_text(f"{SEARCH_CAMPUS_WEB} 도구로 찾았어요.")
+    assert SEARCH_CAMPUS_WEB not in cleaned
+
+
+@pytest.mark.asyncio
+async def test_search_campus_web_wrapper_returns_json(monkeypatch):
+    engine, sessionmaker, embedder = await _seed_search_db()
+    monkeypatch.setattr("app.agent.campus_search.get_sessionmaker", lambda: sessionmaker)
+    raw = await search_campus_web({"queries": ["졸업요건"], "site_hint": "컴퓨터공학부"}, embedder=embedder)
+    parsed = json.loads(raw)
+    assert parsed["count"] >= 1
+    assert parsed["results"][0]["url"] == "https://cse.inu.ac.kr/grad"
+    assert "browser_open" in parsed["hint"]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_internal_crawler_admin_api(monkeypatch):
+    engine, sessionmaker, _ = await _seed_search_db()
+    monkeypatch.setattr(settings, "AGENT_ADMIN_API_KEY", "test-admin-secret")
+
+    app = FastAPI()
+    app.include_router(crawler_router)
+
+    async def _override_session():
+        async with sessionmaker() as s:
+            yield s
+
+    app.dependency_overrides[get_db_session] = _override_session
+    client = TestClient(app)
+
+    # 인증 누락 → 401
+    assert client.get("/internal/crawler/stats").status_code == 401
+
+    headers = {"X-Admin-Key": "test-admin-secret"}
+    stats = client.get("/internal/crawler/stats", headers=headers)
+    assert stats.status_code == 200
+    body = stats.json()
+    assert body["total_sites"] == 3
+    assert body["total_pages"] == 2
+    assert body["total_chunks"] == 2
+
+    disc = client.get("/internal/crawler/discovered", headers=headers)
+    assert disc.status_code == 200
+    assert disc.json()["count"] == 1
+    assert disc.json()["hosts"][0]["site_id"] == "disc_pending"
+
+    toggled = client.post("/internal/crawler/sites/disc_pending/toggle", json={"enabled": True}, headers=headers)
+    assert toggled.status_code == 200
+    assert toggled.json()["enabled"] is True
+    assert toggled.json()["approved"] is True
+
+    recrawl = client.post("/internal/crawler/sites/dept_cse/recrawl", headers=headers)
+    assert recrawl.status_code == 200
+    assert recrawl.json()["queued_count"] == 1
+
+    await engine.dispose()

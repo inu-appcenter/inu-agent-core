@@ -1,0 +1,221 @@
+"""인천대학교 통합 검색 크롤러 단위·통합 테스트."""
+from __future__ import annotations
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from app.crawler.embedder import MockCrawlerEmbedder
+from app.crawler.extractor import chunk_page, discover_k2web_rss_urls, extract_page
+from app.crawler.fetcher import FetchResponse
+from app.crawler.seeds import build_default_seeds, sync_seeds
+from app.crawler.url_utils import (
+    canonicalize_url,
+    hash_url,
+    is_globally_denied,
+    match_site,
+)
+from app.crawler.worker import CrawlerWorker
+from app.db.base import Base
+from app.db.crawl_models import CrawlChunk, CrawlFrontier, CrawlPage, CrawlSite
+from app.tools.campus_web_fetch import validate_inu_url
+
+
+def test_canonicalize_url_normalizes_tracking_and_double_do():
+    url = "HTTPS://www.inu.ac.kr/sites/dorm/index..do;jsessionid=ABC123?utm_source=x&b=2&a=1&layout=unknown#top"
+    assert canonicalize_url(url) == "https://www.inu.ac.kr/sites/dorm/index.do?a=1&b=2"
+    assert canonicalize_url("javascript:void(0)") is None
+    assert canonicalize_url("#section") is None
+
+
+def test_validate_inu_url_allows_inugbcenter_and_inucoop():
+    assert validate_inu_url("https://www.inugbcenter.org/intro")[0] is True
+    assert validate_inu_url("https://inugbcenter.org/")[0] is True
+    assert validate_inu_url("https://inucoop.com/")[0] is True
+    assert validate_inu_url("https://evil.example.com/")[0] is False
+
+
+def test_is_globally_denied_blocks_login_opac_main_bbs_and_binary():
+    assert is_globally_denied("https://portal.inu.ac.kr/enview/") is True
+    assert is_globally_denied("https://lms.inu.ac.kr/login.do") is True
+    assert is_globally_denied("https://www.inu.ac.kr/bbs/inu/246/1234/artclView.do") is True
+    assert is_globally_denied("https://lib.inu.ac.kr/search/tot/result") is True
+    assert is_globally_denied("https://cse.inu.ac.kr/files/guide.pdf") is True
+    assert is_globally_denied("https://cse.inu.ac.kr/bbs/cse/101/123/artclView.do") is False
+
+
+def test_match_site_uses_longest_path_prefix():
+    sites = [
+        CrawlSite(site_id="www_root", site_name="본교", host="www.inu.ac.kr", path_prefix="", seed_url="https://www.inu.ac.kr/", enabled=True),
+        CrawlSite(site_id="family_dorm", site_name="생활원", host="www.inu.ac.kr", path_prefix="/sites/dorm", seed_url="https://www.inu.ac.kr/sites/dorm/index.do", enabled=True),
+        CrawlSite(site_id="family_global", site_name="국제교류과", host="www.inu.ac.kr", path_prefix="/sites/global", seed_url="https://www.inu.ac.kr/sites/global/index.do", enabled=True),
+    ]
+    assert match_site("https://www.inu.ac.kr/sites/dorm/notice.do", sites).site_id == "family_dorm"
+    assert match_site("https://www.inu.ac.kr/sites/global/exchange.do", sites).site_id == "family_global"
+    assert match_site("https://www.inu.ac.kr/other/page.do", sites).site_id == "www_root"
+
+
+def test_build_default_seeds_contains_unique_hosts_and_prefixes():
+    seeds = build_default_seeds()
+    assert len(seeds) >= 75
+    keys = [(s["host"], s["path_prefix"]) for s in seeds]
+    assert len(keys) == len(set(keys))
+    ids = {s["site_id"] for s in seeds}
+    assert {"family_dorm", "family_global", "family_inucoop", "family_inugbcenter", "grad_main", "dept_cse"}.issubset(ids)
+    assert all(s["enabled"] is True and s["approved"] is True for s in seeds)
+
+
+def test_extract_page_and_chunking_and_rss_discovery():
+    html = """
+    <html>
+      <head><title>컴퓨터공학부 졸업요건</title></head>
+      <body>
+        <nav><a href="/home">메뉴</a></nav>
+        <main>
+          <h1>2026학년도 졸업요건 안내</h1>
+          <p>게시일: 2026-03-10</p>
+          <p>컴퓨터공학부 졸업에 필요한 최소 이수학점은 130학점이며, 전공필수 및 캡스톤디자인을 이수해야 합니다.</p>
+          <a href="/bbs/cse/412/artclList.do">학과 공지사항</a>
+          <a href="/bbs/inu/246/artclList.do">본교 공지사항</a>
+          <a href="/files/grad_2026.pdf">졸업요건_2026.pdf</a>
+          <a href="https://newsub.inu.ac.kr/info">신규기관</a>
+        </main>
+      </body>
+    </html>
+    """
+    extracted = extract_page(html, "https://cse.inu.ac.kr/grad")
+    assert extracted.title == "컴퓨터공학부 졸업요건"
+    assert "130학점" in extracted.body_text
+    assert extracted.published_at is not None and extracted.published_at.year == 2026
+    assert len(extracted.attachments) == 1
+    assert extracted.attachments[0]["name"] == "졸업요건_2026.pdf"
+    assert extracted.is_login_wall is False
+
+    rss_urls = discover_k2web_rss_urls(html, "https://cse.inu.ac.kr/grad")
+    assert rss_urls == ["https://cse.inu.ac.kr/bbs/cse/412/rssList.do?row=100"]
+
+    chunks = chunk_page(
+        "컴퓨터공학부",
+        extracted.title,
+        extracted.headings,
+        extracted.body_text,
+        ["졸업 안내"],
+        extracted.attachments,
+    )
+    assert len(chunks) >= 1
+    assert "[컴퓨터공학부] 컴퓨터공학부 졸업요건" in chunks[0]
+    assert "졸업요건_2026.pdf" in chunks[0]
+
+
+def test_extract_page_detects_login_wall():
+    html = """
+    <html><head><title>통합로그인</title></head>
+    <body><form><input type="text" name="id"><input type="password" name="pw"></form></body></html>
+    """
+    assert extract_page(html, "https://job.inu.ac.kr/mypage").is_login_wall is True
+
+
+class _FakeFetcher:
+    def __init__(self, pages: dict[str, FetchResponse]) -> None:
+        self.pages = pages
+
+    async def fetch(self, client, url: str, *, etag=None, last_modified=None, max_bytes=1_000_000):
+        resp = self.pages.get(url)
+        if resp is None:
+            return FetchResponse(404, url, "text/html", None, None, "")
+        return resp
+
+
+@pytest.mark.asyncio
+async def test_worker_once_indexes_skips_unchanged_replaces_changed_and_records_discovered():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sessionmaker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    cse_url = "https://cse.inu.ac.kr/"
+    rss_url = "https://cse.inu.ac.kr/bbs/cse/412/rssList.do?row=100"
+    post_url = "https://cse.inu.ac.kr/bbs/cse/412/1001/artclView.do"
+
+    pages = {
+        cse_url: FetchResponse(
+            200,
+            cse_url,
+            "text/html",
+            "etag-1",
+            None,
+            """
+            <html><head><title>컴퓨터공학부 메인</title></head>
+            <body>
+              <p>컴퓨터공학부 홈페이지입니다. 2026-03-01</p>
+              <a href="/bbs/cse/412/artclList.do">공지</a>
+              <a href="https://mystery.inu.ac.kr/">미등록기관</a>
+            </body></html>
+            """,
+        ),
+        rss_url: FetchResponse(
+            200,
+            rss_url,
+            "application/xml",
+            None,
+            None,
+            f"""<rss><channel><item><title>졸업요건 변경 안내</title><link>{post_url}</link></item></channel></rss>""",
+        ),
+        post_url: FetchResponse(
+            200,
+            post_url,
+            "text/html",
+            None,
+            None,
+            "<html><head><title>졸업요건 변경 안내</title></head><body><p>졸업학점은 130학점입니다.</p></body></html>",
+        ),
+    }
+
+    worker = CrawlerWorker(sessionmaker, fetcher=_FakeFetcher(pages), embedder=MockCrawlerEmbedder(), batch_size=10)
+    await worker.bootstrap()
+    # 첫 실행: cse_url 수집 + RSS의 post_url 큐 적재 + mystery.inu.ac.kr discovered 기록
+    async with sessionmaker() as s:
+        assert await sync_seeds(s) == 0  # idempotent
+    import httpx
+    async with httpx.AsyncClient() as client:
+        n1 = await worker.process_batch(client, site_id="dept_cse", limit=10)
+        assert n1 == 1
+        n2 = await worker.process_batch(client, site_id="dept_cse", limit=10)
+        assert n2 == 2  # artclList.do + RSS post_url
+
+    async with sessionmaker() as s:
+        page = (await s.execute(select(CrawlPage).where(CrawlPage.url_hash == hash_url(post_url)))).scalar_one()
+        assert "130학점" in page.body_text
+        chunks_before = (await s.execute(select(CrawlChunk).where(CrawlChunk.page_id == page.id))).scalars().all()
+        assert len(chunks_before) == 1
+        assert len(chunks_before[0].embedding) == 1024
+
+        disc = await s.get(CrawlSite, "disc_mystery")
+        assert disc is not None
+        assert disc.enabled is False and disc.approved is False
+
+        # 강제 재수집 예약 후 본문 변경 → 기존 청크 교체 확인
+        fr = await s.get(CrawlFrontier, hash_url(post_url))
+        from datetime import datetime, timezone
+        fr.next_crawl_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        await s.commit()
+
+    pages[post_url] = FetchResponse(
+        200,
+        post_url,
+        "text/html",
+        None,
+        None,
+        "<html><head><title>졸업요건 변경 안내</title></head><body><p>졸업학점이 135학점으로 상향되었습니다.</p></body></html>",
+    )
+    async with httpx.AsyncClient() as client:
+        await worker.process_batch(client, site_id="dept_cse", limit=10)
+
+    async with sessionmaker() as s:
+        page = (await s.execute(select(CrawlPage).where(CrawlPage.url_hash == hash_url(post_url)))).scalar_one()
+        assert "135학점" in page.body_text
+        chunks_after = (await s.execute(select(CrawlChunk).where(CrawlChunk.page_id == page.id))).scalars().all()
+        assert len(chunks_after) == 1
+        assert "135학점" in chunks_after[0].chunk_text
+
+    await engine.dispose()
