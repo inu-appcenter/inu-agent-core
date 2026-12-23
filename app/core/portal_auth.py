@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import time
 from collections import defaultdict, deque
 from typing import Deque, Dict
@@ -117,14 +118,17 @@ def _verify_oracle(student_id: str, password: str) -> bool:
             user=settings.PORTAL_ORACLE_USER,
             password=settings.PORTAL_ORACLE_PASSWORD,
             dsn=settings.PORTAL_ORACLE_DSN,
+            tcp_connect_timeout=5.0,
         ) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT F_LOGIN_CHECK(:1, :2) FROM DUAL", [student_id, password])
                 row = cur.fetchone()
                 return bool(row and str(row[0]) == "Y")
     except Exception as exc:
-        logger.warning(f"[PORTAL_AUTH] Oracle login check failed ({type(exc).__name__})")
-        return False
+        match = re.search(r"\b(?:DPY|ORA)-\d{4,5}\b", str(exc))
+        code = match.group(0) if match else type(exc).__name__
+        logger.warning(f"[PORTAL_AUTH] Oracle login check failed (type={type(exc).__name__}, code={code})")
+        raise HTTPException(status_code=503, detail=f"포털 인증 서버 연결에 실패했어요. ({code})")
 
 
 def verify_portal_credentials(student_id: str, password: str) -> bool:
