@@ -77,8 +77,10 @@ async def agent_stream(
         body.client_context["source"] = x_agent_source.lower()
 
     # 에이전트 자체 JWT가 있으면 프로필·기억 요약을 주입하고 대화를 영속화(없어도 기존 INTIP 토큰 흐름 유지)
-    agent_user_id = verify_agent_jwt(x_agent_auth)
+    agent_user_id = verify_agent_jwt(x_agent_auth) or verify_agent_jwt(authorization)
     if agent_user_id:
+        body.client_context["agentUserId"] = agent_user_id
+        body.client_context["xAgentAuth"] = x_agent_auth or authorization
         profile_summary = await build_profile_summary(agent_user_id)
         if profile_summary:
             body.client_context["agentProfileSummary"] = profile_summary
@@ -106,6 +108,8 @@ async def agent_resume(
     ctx, _ = merge_auth_context(body.client_context, auth, authorization)
     agent_user_id = verify_agent_jwt(x_agent_auth) or verify_agent_jwt(authorization)
     if agent_user_id:
+        ctx["agentUserId"] = agent_user_id
+        ctx["xAgentAuth"] = x_agent_auth or authorization
         profile_summary = await build_profile_summary(agent_user_id)
         if profile_summary:
             ctx["agentProfileSummary"] = profile_summary

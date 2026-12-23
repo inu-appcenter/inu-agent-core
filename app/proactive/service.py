@@ -59,18 +59,19 @@ async def _deliver_to_user(
         if now_kst.tzinfo
         else now_kst.replace(tzinfo=KST).astimezone(timezone.utc)
     )
-    # 멀티 워커 중복 발송 방지를 위해 DeliveryLog를 먼저 선점(INSERT)한다.
+    # 멀티 워커 중복 발송 방지를 위해 DeliveryLog를 SAVEPOINT 안에서 먼저 선점(INSERT)한다.
+    # IntegrityError 시 전체 session.rollback() 대신 SAVEPOINT만 롤백해 같은 세션의 다른 ORM 객체를 보호한다.
     log_entry = AgentDeliveryLog(
         user_id=profile.user_id,
         event_key=event_key,
         channel_type="IN_APP",
         sent_at=sent_at_utc,
     )
-    session.add(log_entry)
     try:
-        await session.flush()
+        async with session.begin_nested():
+            session.add(log_entry)
+            await session.flush()
     except IntegrityError:
-        await session.rollback()
         return False, "duplicate_event"
 
     body_text = composed.body
@@ -145,6 +146,7 @@ async def ingest_and_dispatch_notice(
         used_adapters = adapters if adapters is not None else DEFAULT_ADAPTERS
         for p in immediate_users:
             await upsert_open_loop_from_notice(session, p.user_id, notice)
+            await session.commit()
             ok, reason = await _deliver_to_user(
                 session, p, event_key, "NOTICE_ALERT", composed, used_adapters, now
             )
@@ -202,16 +204,20 @@ async def run_briefings_for_time(
     for p in profiles:
         matched_notices = [n for n in recent_notices if classify_delivery_tier(n, p, now) in ("immediate", "briefing")]
         user_schedules = (schedules_by_user or {}).get(p.user_id, [])
-        user_memories = list(
-            (
-                await session.execute(
-                    select(AgentMemory.fact_text)
-                    .where(AgentMemory.user_id == p.user_id)
-                    .order_by(AgentMemory.id.desc())
-                    .limit(5)
-                )
-            ).scalars().all()
-        )
+        now_utc = now.astimezone(timezone.utc)
+        mem_rows = (
+            await session.execute(
+                select(AgentMemory)
+                .where(AgentMemory.user_id == p.user_id)
+                .order_by(AgentMemory.id.desc())
+                .limit(10)
+            )
+        ).scalars().all()
+        user_memories = [
+            m.fact_text
+            for m in mem_rows
+            if m.expires_at is None or (m.expires_at if m.expires_at.tzinfo else m.expires_at.replace(tzinfo=timezone.utc)) > now_utc
+        ][:5]
         open_loops = await list_upcoming_open_loops(session, p.user_id, now, limit=3)
         composed = compose_morning_briefing(
             p,

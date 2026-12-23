@@ -12,6 +12,7 @@ from alembic import op
 
 from app.db.base import Base
 import app.db.models  # noqa: F401
+import app.db.crawl_models  # noqa: F401
 
 revision: str = "0001_initial_schema"
 down_revision: Union[str, None] = None

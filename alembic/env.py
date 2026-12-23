@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 from app.core.config import settings
 from app.db.base import Base
 import app.db.models  # noqa: F401
+import app.db.crawl_models  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

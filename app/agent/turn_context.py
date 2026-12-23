@@ -108,6 +108,8 @@ def build_run_context(client: str, client_context: Optional[Dict[str, Any]], que
             "auth": token,
             "authorization": f"Bearer {token}" if token else "",
             "accessToken": token,
+            "agent_user_id": str(ctx.get("agentUserId") or ""),
+            "x_agent_auth": str(ctx.get("xAgentAuth") or ""),
             "client": client,
             "query": query,
             "agent_browser": True,
