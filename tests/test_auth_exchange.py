@@ -15,12 +15,15 @@ from app.db.models import AgentDeliveryChannel, AgentProfile, AgentUser, AgentUs
 
 @pytest.fixture
 def isolated_app(monkeypatch):
+    import asyncio
+
     monkeypatch.setattr(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:")
     monkeypatch.setattr(settings, "AGENT_JWT_SECRET", "test-secret-key-for-unit-tests-123456")
     monkeypatch.setattr(settings, "AGENT_IDENTITY_PEPPER", "test-pepper-for-hmac-123456")
     app = FastAPI()
     app.include_router(auth_mod.router, prefix="/api/v1")
-    return app
+    yield app
+    asyncio.run(close_db())
 
 
 def test_exchange_creates_user_and_masks_student_id(isolated_app, monkeypatch):
