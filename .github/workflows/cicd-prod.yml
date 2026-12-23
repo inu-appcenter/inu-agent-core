@@ -93,6 +93,17 @@ jobs:
             cat > .env <<'EOF'
             ${{ secrets.ENV_PROD }}
             EOF
+            # 기존 ENV_PROD에 없는 개별 시크릿만 안전하게 보완
+            append_if_missing() {
+              key="$1"
+              val="$2"
+              if [ -n "$val" ] && ! grep -qE "^${key}=.+" .env; then
+                printf '\n%s=%s\n' "$key" "$val" >> .env
+              fi
+            }
+            append_if_missing "AGENT_JWT_SECRET" '${{ secrets.AGENT_JWT_SECRET }}'
+            append_if_missing "AGENT_IDENTITY_PEPPER" '${{ secrets.AGENT_IDENTITY_PEPPER }}'
+            append_if_missing "INU_INTERNAL_S2S_SECRET" '${{ secrets.INU_INTERNAL_S2S_SECRET }}'
             chmod 600 .env
 
             export DOCKERHUB_USERNAME=${{ secrets.USERNAME }}

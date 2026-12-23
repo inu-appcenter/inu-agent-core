@@ -8,7 +8,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 35s
     ports:
-      - "${APP_BIND_HOST:-127.0.0.1}:${APP_PORT:-8000}:8000"
+      - "${APP_BIND_HOST:-0.0.0.0}:${APP_PORT:-8000}:8000"
     env_file:
       - .env
     environment:
