@@ -221,3 +221,39 @@ class AgentDeliveryLog(Base):
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
 
     user: Mapped["AgentUser"] = relationship(back_populates="delivery_logs")
+
+
+class NoticeStructuredCache(Base):
+    """공지 1건당 LLM 1회 구조화 추출 결과 캐시 (전교생 팬아웃 시 GPU 부하 통제용)."""
+
+    __tablename__ = "notice_structured_cache"
+
+    notice_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source: Mapped[str] = mapped_column(String(40), nullable=False, default="inu_main")
+    title: Mapped[str] = mapped_column(String(300), nullable=False)
+    url: Mapped[str] = mapped_column(String(600), nullable=False, default="")
+    category: Mapped[str] = mapped_column(String(32), nullable=False, default="GENERAL", index=True)
+    target_departments: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    target_grades: Mapped[List[int]] = mapped_column(JSON, nullable=False, default=list)
+    deadline_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    required_docs: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    urgency: Mapped[str] = mapped_column(String(16), nullable=False, default="MEDIUM", index=True)
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    extracted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    def to_public_dict(self) -> Dict[str, Any]:
+        return {
+            "noticeKey": self.notice_key,
+            "source": self.source,
+            "title": self.title,
+            "url": self.url,
+            "category": self.category,
+            "targetDepartments": list(self.target_departments or []),
+            "targetGrades": list(self.target_grades or []),
+            "deadlineAt": self.deadline_at.isoformat() if self.deadline_at else None,
+            "requiredDocs": list(self.required_docs or []),
+            "urgency": self.urgency,
+            "summary": self.summary,
+            "extractedAt": self.extracted_at.isoformat() if self.extracted_at else None,
+        }
+

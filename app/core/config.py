@@ -65,6 +65,10 @@ class Settings(BaseSettings):
         description="Server-side pepper for HMAC-SHA256 student ID hashing (raw student ID is never stored)",
     )
 
+    # Proactive Personal Agent Scheduler (Phase 2)
+    PROACTIVE_SCHEDULER_ENABLED: bool = False
+    PROACTIVE_NOTICE_POLL_MINUTES: int = 30
+
     # Internal Service Endpoints
     INU_PORTAL_SERVER_URL: str = "http://localhost:8080"
     INUCHAT_BASE_URL: str = "https://ai-server.inuappcenter.kr"

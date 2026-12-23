@@ -8,6 +8,7 @@ from app.db.models import (
     AgentProfile,
     AgentUser,
     AgentUserIdentity,
+    NoticeStructuredCache,
 )
 
 __all__ = [
@@ -24,4 +25,5 @@ __all__ = [
     "AgentMemory",
     "AgentDeliveryChannel",
     "AgentDeliveryLog",
+    "NoticeStructuredCache",
 ]
