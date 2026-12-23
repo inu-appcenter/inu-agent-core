@@ -18,6 +18,7 @@ from app.agent.guards import (
     _UNCHECKED_NO_RE,
     _broad_question_note,
 )
+from app.agent.campus_search import campus_search_enabled, search_campus_web_schema
 from app.agent.knowledge_search import knowledge_search_enabled, search_knowledge_schema
 from app.agent.notice_search import SEARCH_NOTICES, search_notices_schema
 from app.agent.output_guard import PROMPT_LEAK_REFUSAL, contains_prompt_leak
@@ -69,6 +70,7 @@ async def prepare_step_inputs(
         control_tool_schemas()
         + [search_notices_schema()]
         + ([search_knowledge_schema()] if knowledge_search_enabled() else [])
+        + ([search_campus_web_schema()] if campus_search_enabled() else [])
         + browser_tool_schemas()
         + [with_today_weekday_fn(t.get_schema()) for t in domain_tools]
     )

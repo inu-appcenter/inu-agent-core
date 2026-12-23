@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from app.agent.browser.controller import BrowserCapabilities
 from app.agent.control_tools import CONTROL_TOOL_NAMES
+from app.agent.campus_search import SEARCH_CAMPUS_WEB
 from app.agent.knowledge_search import SEARCH_KNOWLEDGE, knowledge_search_enabled
 from app.agent.notice_search import SEARCH_NOTICES
 from app.agent.state import AgentTask, PendingInterrupt
@@ -29,7 +30,7 @@ INTENT_CREDIT_STEPS = 2
 
 _STUDENT_ID_RE = re.compile(r"\b(?:19|20)\d{7}\b")
 _NO_CREDIT_RE = re.compile(r"삭제|취소|탈퇴|해지|반납|결제|delete|cancel", re.I)
-_PAGE_TOOLS = ("browser_open", "read_site_guide", SEARCH_NOTICES, SEARCH_KNOWLEDGE)
+_PAGE_TOOLS = ("browser_open", "read_site_guide", SEARCH_NOTICES, SEARCH_KNOWLEDGE, SEARCH_CAMPUS_WEB)
 _BROWSER_TARGET_TOOLS = {"browser_click", "browser_type", "browser_select"}
 _LINK_NEEDED_RE = re.compile(r"계정 연동|연동된 학생의 실제 학적 데이터가 없|AUTH_REQUIRED|NO_CREDENTIALS")
 

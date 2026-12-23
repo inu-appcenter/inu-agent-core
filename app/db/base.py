@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import AsyncGenerator, Optional
 
-from sqlalchemy import event
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -70,16 +70,33 @@ async def init_db(url: Optional[str] = None) -> bool:
         await close_db()
 
     # 모델이 Base.metadata에 등록되도록 여기서 import
-    from app.db import models  # noqa: F401
+    from app.db import crawl_models, models  # noqa: F401
 
     _engine = _create_engine(target)
     _sessionmaker = async_sessionmaker(_engine, class_=AsyncSession, expire_on_commit=False)
     _active_url = target
 
-    async with _engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
     dialect = "sqlite" if target.startswith("sqlite") else "postgresql"
+    async with _engine.begin() as conn:
+        if dialect == "postgresql":
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+        await conn.run_sync(Base.metadata.create_all)
+        if dialect == "postgresql":
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS idx_crawl_pages_title_trgm ON crawl_pages USING GIN (title gin_trgm_ops)")
+            )
+            await conn.execute(
+                text("CREATE INDEX IF NOT EXISTS idx_crawl_chunks_text_trgm ON crawl_chunks USING GIN (chunk_text gin_trgm_ops)")
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_crawl_chunks_embedding_hnsw "
+                    "ON crawl_chunks USING hnsw (embedding halfvec_cosine_ops) "
+                    "WITH (m = 16, ef_construction = 64)"
+                )
+            )
+
     logger.info(f"[DB] 영속 DB 초기화 완료 (dialect={dialect})")
     return True
 

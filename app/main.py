@@ -11,6 +11,7 @@ from app.core.redis_client import redis_manager
 from app.core.request_context import normalize_request_id, request_id_var
 from app.api.v1.router import api_v1_router
 from app.mcp.server import router as mcp_router
+from app.api.internal.crawler import router as internal_crawler_router
 from app.api.internal.jobs import router as internal_jobs_router
 from app.api.internal.proactive import router as internal_proactive_router
 from app.proactive.scheduler import proactive_scheduler
@@ -120,6 +121,7 @@ app.add_middleware(
 # Include API Routers
 app.include_router(api_v1_router, prefix="/api")
 app.include_router(mcp_router)
+app.include_router(internal_crawler_router)
 app.include_router(internal_jobs_router)
 app.include_router(internal_proactive_router)
 

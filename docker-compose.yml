@@ -36,6 +36,31 @@ services:
     networks:
       - agent-network
 
+  crawler-worker:
+    image: ${DOCKERHUB_USERNAME:-inuappcenter}/${PROJECT_NAME:-inu-agent-core}:${IMAGE_TAG:-latest}
+    container_name: ${CRAWLER_CONTAINER_NAME:-inu-agent-crawler}
+    restart: unless-stopped
+    stop_grace_period: 35s
+    command: ["python", "-m", "app.crawler.worker"]
+    env_file:
+      - .env
+    environment:
+      - REDIS_HOST=agent-redis
+      - REDIS_PORT=6379
+      - DATABASE_URL=${DATABASE_URL:-postgresql+asyncpg://agent:${POSTGRES_PASSWORD:-agentpass}@agent-postgres:5432/inu_agent}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      agent-postgres:
+        condition: service_healthy
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+    networks:
+      - agent-network
+
   agent-redis:
     image: redis:7-alpine
     container_name: ${REDIS_CONTAINER_NAME:-inu-agent-redis}
