@@ -69,6 +69,18 @@ class Settings(BaseSettings):
     PROACTIVE_SCHEDULER_ENABLED: bool = False
     PROACTIVE_NOTICE_POLL_MINUTES: int = 30
 
+    # Campus Web Unified Search & Crawler
+    CAMPUS_SEARCH_ENABLED: bool = False
+    CRAWLER_EMBEDDING_BASE_URL: str = ""
+    CRAWLER_EMBEDDING_API_KEY: str = ""
+    CRAWLER_EMBEDDING_MODEL: str = "nlpai-lab/KURE-v1"
+    CRAWLER_EMBEDDING_DIM: int = 1024
+    CRAWLER_EMBEDDING_TIMEOUT_SECONDS: float = 15.0
+    CRAWLER_HOST_CONCURRENCY: int = 2
+    CRAWLER_REQUEST_DELAY_SEC: float = 0.7
+    CRAWLER_BATCH_SIZE: int = 20
+    CRAWLER_IDLE_SLEEP_SEC: int = 30
+
     # Internal Service Endpoints
     INU_PORTAL_SERVER_URL: str = "http://localhost:8080"
     INUCHAT_BASE_URL: str = "https://ai-server.inuappcenter.kr"
