@@ -453,6 +453,10 @@ class BrowserController:
             html = raw.decode(encoding, errors="replace")
         except LookupError:
             html = raw.decode("utf-8", errors="replace")
+        if data is None and html:
+            from app.crawler.piggyback import piggyback_indexer
+
+            piggyback_indexer.schedule_html(final_url, html)
         return parse_html(html, final_url), ""
 
     async def _server_interact(self, name: str, args: Dict[str, Any], el: Dict[str, Any]) -> BrowserResult:
