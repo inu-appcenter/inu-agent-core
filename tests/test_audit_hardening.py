@@ -69,7 +69,7 @@ def test_verify_agent_jwt_rejects_wrong_typ(test_app):
 
 
 def test_no_credit_regex_blocks_high_risk_browser_actions():
-    for text in ("비교과 신청", "스터디룸 예약", "좌석 배정", "서류 제출", "apply program", "book room"):
+    for text in ("게시글 삭제", "예약 취소", "계정 탈퇴", "정기결제 해지", "좌석 반납", "결제 진행", "delete item", "cancel booking"):
         assert _NO_CREDIT_RE.search(text) is not None
 
 
