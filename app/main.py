@@ -15,6 +15,7 @@ from app.api.internal.jobs import router as internal_jobs_router
 from app.tools.registry import tool_registry
 from app.orchestrator.retriever import tool_retriever
 from app.agent.runtime import agent_runtime
+from app.db.base import close_db, init_db
 
 
 @asynccontextmanager
@@ -23,6 +24,12 @@ async def lifespan(app: FastAPI):
     setup_logging()
     logger.info(f"Starting {settings.APP_NAME} in [{settings.APP_ENV}] mode...")
     logger.info(f"Target LLM: {settings.LLM_MODEL_NAME} at {settings.LLM_BASE_URL}")
+
+    # Initialize persistent database (if DATABASE_URL is configured)
+    try:
+        await init_db()
+    except Exception as e:
+        logger.error(f"Error during persistent DB initialization: {e}", exc_info=True)
 
     # Initialize all tools (Client Action Rules + OpenAPI Tools)
     try:
@@ -42,6 +49,7 @@ async def lifespan(app: FastAPI):
     await agent_runtime.shutdown(timeout=10.0)
     await http_client_manager.close()
     await redis_manager.close()
+    await close_db()
 
 
 app = FastAPI(
@@ -101,7 +109,7 @@ app.add_middleware(
     allow_origins=_cors_origins if _cors_origins else ["*"],
     allow_credentials=not _cors_has_wildcard,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Auth", "Content-Type", "X-AppCenter-Client", "X-Agent-Source", "X-Admin-Key", "X-Internal-Secret", "X-Request-ID"],
+    allow_headers=["Authorization", "Auth", "Content-Type", "X-AppCenter-Client", "X-Agent-Source", "X-Agent-Auth", "X-Admin-Key", "X-Internal-Secret", "X-Request-ID"],
     expose_headers=["X-Request-ID"],
 )
 

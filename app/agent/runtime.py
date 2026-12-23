@@ -770,6 +770,7 @@ class AgentRuntime:
                 "client" if rt.browser_caps.client_actions else "snapshot" if rt.browser_caps.snapshot else "server"
             ),
             current_url=task.browser.get("url"),
+            profile_summary=rt.client_context.get("agentProfileSummary"),
         )
 
     @staticmethod
