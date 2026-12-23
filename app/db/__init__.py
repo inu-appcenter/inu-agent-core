@@ -3,9 +3,11 @@ from app.db.base import Base, close_db, get_db_session, get_sessionmaker, init_d
 from app.db.models import (
     AgentDeliveryChannel,
     AgentDeliveryLog,
+    AgentDeviceToken,
     AgentMemory,
     AgentMessage,
     AgentProfile,
+    AgentRefreshToken,
     AgentUser,
     AgentUserIdentity,
     NoticeStructuredCache,
@@ -25,5 +27,7 @@ __all__ = [
     "AgentMemory",
     "AgentDeliveryChannel",
     "AgentDeliveryLog",
+    "AgentDeviceToken",
+    "AgentRefreshToken",
     "NoticeStructuredCache",
 ]

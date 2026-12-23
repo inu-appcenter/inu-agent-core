@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 
@@ -26,21 +27,32 @@ def _strip_bearer(raw: str) -> str:
     return s
 
 
-def issue_agent_jwt(user_id: str) -> Tuple[str, int]:
+def issue_agent_jwt(user_id: str, expire_minutes: Optional[int] = None) -> Tuple[str, int]:
     secret = (settings.AGENT_JWT_SECRET or "").strip()
     if not secret:
         raise HTTPException(status_code=503, detail="AGENT_JWT_SECRET이 설정되지 않았습니다.")
-    expire_minutes = max(1, int(settings.AGENT_JWT_EXPIRE_MINUTES))
+    ttl_minutes = max(1, int(expire_minutes if expire_minutes is not None else settings.AGENT_JWT_EXPIRE_MINUTES))
     now = datetime.now(timezone.utc)
-    exp = now + timedelta(minutes=expire_minutes)
+    exp = now + timedelta(minutes=ttl_minutes)
     payload = {
         "sub": user_id,
         "iss": JWT_ISSUER,
+        "typ": "access",
         "iat": int(now.timestamp()),
         "exp": int(exp.timestamp()),
     }
     token = jwt.encode(payload, secret, algorithm=JWT_ALGORITHM)
-    return token, expire_minutes * 60
+    return token, ttl_minutes * 60
+
+
+def hash_refresh_token(raw_token: str) -> str:
+    return hashlib.sha256((raw_token or "").encode("utf-8")).hexdigest()
+
+
+def generate_refresh_token() -> Tuple[str, str]:
+    """(원문 Refresh Token, SHA-256 hex 해시) 쌍을 생성한다. DB에는 해시만 저장한다."""
+    raw = secrets.token_urlsafe(48)
+    return raw, hash_refresh_token(raw)
 
 
 def verify_agent_jwt(raw_token: str) -> Optional[str]:

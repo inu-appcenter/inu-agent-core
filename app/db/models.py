@@ -59,6 +59,12 @@ class AgentUser(Base):
     delivery_logs: Mapped[List["AgentDeliveryLog"]] = relationship(
         back_populates="user", cascade="all, delete-orphan", passive_deletes=True
     )
+    refresh_tokens: Mapped[List["AgentRefreshToken"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
+    device_tokens: Mapped[List["AgentDeviceToken"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
 
 
 class AgentUserIdentity(Base):
@@ -256,4 +262,43 @@ class NoticeStructuredCache(Base):
             "summary": self.summary,
             "extractedAt": self.extracted_at.isoformat() if self.extracted_at else None,
         }
+
+
+class AgentRefreshToken(Base):
+    """단독 앱 영속 세션용 Refresh Token 해시 저장소 (원문 절대 미저장, Rotation & Replay Defense)."""
+
+    __tablename__ = "agent_refresh_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    device_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    user: Mapped["AgentUser"] = relationship(back_populates="refresh_tokens")
+
+
+class AgentDeviceToken(Base):
+    """단독 앱 직접 FCM 푸시 발송용 기기 토큰 저장소."""
+
+    __tablename__ = "agent_device_tokens"
+    __table_args__ = (
+        UniqueConstraint("user_id", "device_id", name="uq_agent_device_user_device"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    device_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    platform: Mapped[str] = mapped_column(String(16), nullable=False)  # ios | android
+    fcm_token: Mapped[str] = mapped_column(String(512), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+    user: Mapped["AgentUser"] = relationship(back_populates="device_tokens")
 

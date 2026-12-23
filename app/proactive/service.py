@@ -14,7 +14,7 @@ from app.db.models import (
     AgentProfile,
     NoticeStructuredCache,
 )
-from app.proactive.channels import ChannelAdapter, IntipPushAdapter
+from app.proactive.channels import ChannelAdapter, DirectFcmAdapter, IntipPushAdapter
 from app.proactive.composer import (
     ComposedProactive,
     KnowledgeFn,
@@ -27,6 +27,7 @@ from app.proactive.nudge_guard import BRIEFING_EVENT_PREFIX, KST, evaluate_nudge
 
 DEFAULT_ADAPTERS: Dict[str, ChannelAdapter] = {
     "INTIP_PUSH": IntipPushAdapter(),
+    "AGENT_APP_PUSH": DirectFcmAdapter(),
 }
 
 

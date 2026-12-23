@@ -59,11 +59,26 @@ class Settings(BaseSettings):
         default="",
         description="Secret key used to sign/verify agent-owned JWTs (HS256)",
     )
-    AGENT_JWT_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7일
+    AGENT_JWT_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7일 (기존 교환 호환)
+    AGENT_ACCESS_JWT_EXPIRE_MINUTES: int = 30  # 단독 앱 단기 Access JWT (30분)
+    AGENT_REFRESH_TOKEN_EXPIRE_DAYS: int = 30  # 단독 앱 Refresh Token (30일)
     AGENT_IDENTITY_PEPPER: str = Field(
         default="",
         description="Server-side pepper for HMAC-SHA256 student ID hashing (raw student ID is never stored)",
     )
+
+    # Standalone App Direct Portal Auth
+    PORTAL_AUTH_MODE: str = Field(
+        default="oracle",
+        description="Direct portal auth mode: 'oracle' | 'dev_seed' (dev_seed blocked in production)",
+    )
+    PORTAL_ORACLE_DSN: str = ""
+    PORTAL_ORACLE_USER: str = ""
+    PORTAL_ORACLE_PASSWORD: str = ""
+    PORTAL_DEV_SEED_USERS: str = ""  # JSON dict {"studentId": "password"} — 개발/테스트 전용
+
+    # Direct FCM Push (Standalone App)
+    FIREBASE_SERVICE_ACCOUNT_JSON: str = ""
 
     # Proactive Personal Agent Scheduler (Phase 2)
     PROACTIVE_SCHEDULER_ENABLED: bool = False
