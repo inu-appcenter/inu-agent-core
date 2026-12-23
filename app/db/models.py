@@ -68,6 +68,9 @@ class AgentUser(Base):
     jobs: Mapped[List["AgentJob"]] = relationship(
         back_populates="user", cascade="all, delete-orphan", passive_deletes=True
     )
+    open_loops: Mapped[List["AgentOpenLoop"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
 
 
 class AgentUserIdentity(Base):
@@ -103,6 +106,7 @@ class AgentProfile(Base):
     quiet_start: Mapped[str] = mapped_column(String(5), nullable=False, default="22:00")
     quiet_end: Mapped[str] = mapped_column(String(5), nullable=False, default="07:30")
     max_daily_proactive: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
+    autonomy_level: Mapped[str] = mapped_column(String(24), nullable=False, default="confirm_all")  # confirm_all | auto_safe
     department: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     admission_year: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     interest_tags: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
@@ -121,6 +125,7 @@ class AgentProfile(Base):
             "quietStart": self.quiet_start,
             "quietEnd": self.quiet_end,
             "maxDailyProactive": int(self.max_daily_proactive),
+            "autonomyLevel": self.autonomy_level or "confirm_all",
             "department": self.department,
             "admissionYear": self.admission_year,
             "interestTags": list(self.interest_tags or []),
@@ -344,5 +349,42 @@ class AgentJob(Base):
             "lastStatus": self.last_status,
             "lastRunAt": self.last_run_at.isoformat() if self.last_run_at else None,
             "condition": (recipe.get("condition") or {}).get("type") if isinstance(recipe.get("condition"), dict) else None,
+        }
+
+
+class AgentOpenLoop(Base):
+    """마감일 있는 공지·할일을 해결될 때까지 D-day로 추적하는 Open-Loop 모델."""
+
+    __tablename__ = "agent_open_loops"
+    __table_args__ = (
+        UniqueConstraint("user_id", "source_key", name="uq_agent_open_loop_user_source"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    source_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False, default="GENERAL")
+    deadline_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    source_url: Mapped[Optional[str]] = mapped_column(String(600), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="OPEN", index=True)  # OPEN | DONE | DISMISSED
+    last_reminded_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    user: Mapped["AgentUser"] = relationship(back_populates="open_loops")
+
+    def to_public_dict(self) -> Dict[str, Any]:
+        return {
+            "id": self.id,
+            "sourceKey": self.source_key,
+            "title": self.title,
+            "category": self.category,
+            "deadlineAt": self.deadline_at.isoformat() if self.deadline_at else None,
+            "sourceUrl": self.source_url,
+            "status": self.status,
+            "lastRemindedAt": self.last_reminded_at.isoformat() if self.last_reminded_at else None,
+            "createdAt": self.created_at.isoformat() if self.created_at else None,
         }
 

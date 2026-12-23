@@ -1,6 +1,7 @@
 """전달 채널 어댑터 추상화 및 INTIP FCM 푸시 대행 어댑터."""
 from __future__ import annotations
 
+import asyncio
 from typing import Protocol
 
 import httpx
@@ -103,7 +104,7 @@ class DirectFcmAdapter:
                 data={"type": "AGENT_PROACTIVE", "messageId": str(message_id)},
                 tokens=list(tokens),
             )
-            res = messaging.send_each_for_multicast(msg)
+            res = await asyncio.to_thread(messaging.send_each_for_multicast, msg)
             return res.success_count > 0
         except Exception as exc:
             logger.warning(f"[PROACTIVE] DirectFcmAdapter error ({type(exc).__name__})")

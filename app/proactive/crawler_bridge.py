@@ -71,6 +71,21 @@ def is_proactive_candidate(
     return True
 
 
+async def _default_knowledge_lookup(query: str) -> Optional[str]:
+    """학칙 교차 조사를 수행한다. 검색 키가 없거나 실패해도 선톡을 막지 않는다."""
+    try:
+        from app.agent.knowledge_search import knowledge_search_enabled, search_knowledge
+
+        if not knowledge_search_enabled():
+            return None
+        raw = await search_knowledge(query, top_k=1)
+        if not raw:
+            return None
+        return str(raw)[:200]
+    except Exception:
+        return None
+
+
 async def dispatch_crawled_notices(
     sessionmaker: async_sessionmaker[AsyncSession],
     candidates: Sequence[RawNotice],
@@ -90,7 +105,12 @@ async def dispatch_crawled_notices(
     for raw in candidates:
         try:
             async with sessionmaker() as session:
-                res = await ingest_and_dispatch_notice(session, raw, llm_fn=used_llm)
+                res = await ingest_and_dispatch_notice(
+                    session,
+                    raw,
+                    llm_fn=used_llm,
+                    knowledge_fn=_default_knowledge_lookup,
+                )
                 processed += 1
                 sent += int(res.get("sent", 0))
         except Exception as exc:

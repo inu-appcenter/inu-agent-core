@@ -177,28 +177,8 @@ async def _find_or_create_user(
         if verified.admission_year and not profile.admission_year:
             profile.admission_year = verified.admission_year
 
-    # 전달 채널 자동 등록/갱신 (PORTAL 직접 로그인은 기기 FCM 등록 시 AGENT_APP_PUSH가 추가됨)
-    if verified.provider in ("INTIP", "UNIDORM"):
-        channel_type = "INTIP_PUSH" if verified.provider == "INTIP" else "UNIDORM_PUSH"
-        ch_res = await session.execute(
-            select(AgentDeliveryChannel).where(
-                AgentDeliveryChannel.user_id == user.id,
-                AgentDeliveryChannel.channel_type == channel_type,
-            )
-        )
-        channel = ch_res.scalar_one_or_none()
-        if channel is None:
-            session.add(
-                AgentDeliveryChannel(
-                    user_id=user.id,
-                    channel_type=channel_type,
-                    external_target_id=verified.external_subject,
-                    enabled=True,
-                )
-            )
-        else:
-            channel.external_target_id = verified.external_subject
-            channel.updated_at = utcnow()
+    # 단독 앱(inu-agent-app) 직접 FCM 푸시(AGENT_APP_PUSH)만 사용한다.
+    # INTIP·유니돔 앱 푸시 채널은 자동 등록하지 않는다.
 
     await session.commit()
     await session.refresh(profile)
@@ -262,8 +242,11 @@ async def portal_login(
 ) -> Dict[str, Any]:
     if not (settings.AGENT_JWT_SECRET or "").strip():
         raise HTTPException(status_code=503, detail="AGENT_JWT_SECRET이 설정되지 않았습니다.")
+    if not (settings.AGENT_IDENTITY_PEPPER or "").strip():
+        raise HTTPException(status_code=503, detail="AGENT_IDENTITY_PEPPER가 설정되지 않았습니다.")
 
-    client_ip = request.client.host if request.client else "unknown"
+    forwarded_for = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    client_ip = forwarded_for or (request.client.host if request.client else "unknown")
     identity_hash = compute_identity_hash(body.studentId)
     rate_keys = (f"ip:{client_ip}", f"id:{identity_hash}" if identity_hash else "")
     login_rate_limiter.check_allowed(*rate_keys)
@@ -274,7 +257,7 @@ async def portal_login(
 
     login_rate_limiter.reset(*rate_keys)
 
-    # 원문 학번·비밀번호는 즉시 폐기하고 해시·입학년도 4자리만 사용
+    # 원문 학번·비밀번호는 바로 폐기하고 해시·입학년도 4자리만 사용
     if not identity_hash:
         raise HTTPException(status_code=503, detail="AGENT_IDENTITY_PEPPER가 설정되지 않았습니다.")
 
@@ -340,11 +323,30 @@ async def refresh_auth_token(
 
     exp = rec.expires_at if rec.expires_at.tzinfo else rec.expires_at.replace(tzinfo=now.tzinfo)
     if exp <= now or rec.device_id != body.deviceId.strip():
-        rec.revoked_at = now
+        await session.execute(
+            update(AgentRefreshToken)
+            .where(AgentRefreshToken.id == rec.id, AgentRefreshToken.revoked_at.is_(None))
+            .values(revoked_at=now)
+        )
         await session.commit()
         raise HTTPException(status_code=401, detail="세션이 만료되었어요. 다시 로그인해 주세요.")
 
-    rec.revoked_at = now
+    # 원자적 조건부 UPDATE로 병렬 refresh 경쟁(TOCTOU)을 차단한다.
+    revoked_res = await session.execute(
+        update(AgentRefreshToken)
+        .where(AgentRefreshToken.id == rec.id, AgentRefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    if (revoked_res.rowcount or 0) == 0:
+        await session.execute(
+            update(AgentRefreshToken)
+            .where(AgentRefreshToken.user_id == rec.user_id, AgentRefreshToken.revoked_at.is_(None))
+            .values(revoked_at=now)
+        )
+        await session.commit()
+        logger.warning(f"[AUTH] concurrent refresh replay detected! revoked all sessions user={rec.user_id}")
+        raise HTTPException(status_code=401, detail="보안을 위해 로그아웃되었어요. 다시 로그인해 주세요.")
+
     new_raw, new_hash = generate_refresh_token()
     session.add(
         AgentRefreshToken(
@@ -378,10 +380,9 @@ async def logout_auth(
         rec = (
             await session.execute(select(AgentRefreshToken).where(AgentRefreshToken.token_hash == token_hash))
         ).scalar_one_or_none()
-        if rec is not None:
+        if rec is not None and rec.revoked_at is None:
             user_id = rec.user_id
-            if rec.revoked_at is None:
-                rec.revoked_at = now
+            rec.revoked_at = now
 
     if user_id and body.deviceId:
         await session.execute(

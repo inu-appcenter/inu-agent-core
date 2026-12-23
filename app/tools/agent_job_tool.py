@@ -140,6 +140,46 @@ class ScheduleAgentJobTool(BaseTool):
                 "note": "예약 작업은 '매일(EVERYDAY)'과 '평일(WEEKDAYS)'만 지원합니다. 특정 요일(예: 매주 월요일)이나 1회성 예약은 지원되지 않음을 솔직히 안내하고, 매일 또는 평일로 대신 설정할지 물어보세요.",
             }
 
+        # 자체 에이전트 유저 ID가 있으면 inu-portal-server 대신 자체 agent_jobs 테이블에 저장한다.
+        agent_user_id = str(context.get("agent_user_id") or "").strip()
+        if not agent_user_id:
+            from app.core.jwt_auth import verify_agent_jwt
+            agent_user_id = verify_agent_jwt(str(context.get("x_agent_auth") or "")) or ""
+        if agent_user_id:
+            from sqlalchemy import func, select
+            from app.db.base import get_sessionmaker, is_db_enabled
+            from app.db.models import AgentJob
+
+            if is_db_enabled():
+                sm = get_sessionmaker()
+                if sm is not None:
+                    async with sm() as session:
+                        cnt = (
+                            await session.execute(
+                                select(func.count(AgentJob.id)).where(AgentJob.user_id == agent_user_id)
+                            )
+                        ).scalar_one()
+                        if int(cnt or 0) >= 15:
+                            return {"error": "예약 작업은 최대 15개까지 만들 수 있어요. 안 쓰는 작업을 먼저 지워 주세요."}
+                        job = AgentJob(
+                            user_id=agent_user_id,
+                            title=recipe.goal[:120],
+                            goal=recipe.goal[:300],
+                            recipe_json=recipe.model_dump(),
+                            target_time=target_time,
+                            repeat_type=repeat,
+                            enabled=True,
+                        )
+                        session.add(job)
+                        await session.commit()
+                        await session.refresh(job)
+                        await _seed_seen(job.to_public_dict(), recipe, arguments.get("seen_keys"))
+                        return {
+                            "ok": True,
+                            "saved": job.to_public_dict(),
+                            "note": "예약 작업을 저장했습니다. 일정과 알림 조건을 짧게 알려 주세요.",
+                        }
+
         token = _extract_clean_token(context)
         if not token:
             return {"error": "예약 작업은 INTIP 계정 로그인이 필요합니다. (Status: 401)", "auth_required": True}

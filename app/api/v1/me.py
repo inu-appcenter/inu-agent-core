@@ -17,6 +17,7 @@ from app.db.models import (
     AgentDeviceToken,
     AgentMemory,
     AgentMessage,
+    AgentOpenLoop,
     AgentProfile,
     AgentUser,
     utcnow,
@@ -55,6 +56,7 @@ class ProfileUpdateRequest(BaseModel):
     quietStart: Optional[str] = None
     quietEnd: Optional[str] = None
     maxDailyProactive: Optional[int] = Field(default=None, ge=0, le=5)
+    autonomyLevel: Optional[Literal["confirm_all", "auto_safe"]] = None
     department: Optional[str] = Field(default=None, max_length=80)
     admissionYear: Optional[int] = Field(default=None, ge=1990, le=2100)
     interestTags: Optional[List[str]] = None
@@ -77,6 +79,19 @@ class MemoryCreateRequest(BaseModel):
     factText: str = Field(..., min_length=1, max_length=200)
     category: str = Field(default="general", max_length=40)
     expiresAt: Optional[datetime] = None
+
+    model_config = {"extra": "ignore"}
+
+
+class MemoryUpdateRequest(BaseModel):
+    factText: str = Field(..., min_length=1, max_length=200)
+    category: Optional[str] = Field(default=None, max_length=40)
+
+    model_config = {"extra": "ignore"}
+
+
+class OpenLoopUpdateRequest(BaseModel):
+    status: Literal["OPEN", "DONE", "DISMISSED"]
 
     model_config = {"extra": "ignore"}
 
@@ -200,6 +215,8 @@ async def update_my_profile(
         profile.quiet_end = body.quietEnd
     if body.maxDailyProactive is not None:
         profile.max_daily_proactive = body.maxDailyProactive
+    if body.autonomyLevel is not None:
+        profile.autonomy_level = body.autonomyLevel
     if body.department is not None:
         profile.department = body.department.strip() or None
     if body.admissionYear is not None:
@@ -252,6 +269,102 @@ async def create_my_memory(
     await session.commit()
     await session.refresh(mem)
     return {"memory": mem.to_public_dict()}
+
+
+@router.patch("/memories/{memory_id}", summary="장기 기억 수정")
+async def update_my_memory(
+    memory_id: int,
+    body: MemoryUpdateRequest,
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    mem = (
+        await session.execute(
+            select(AgentMemory).where(AgentMemory.id == memory_id, AgentMemory.user_id == user_id)
+        )
+    ).scalar_one_or_none()
+    if mem is None:
+        raise HTTPException(status_code=404, detail="기억을 찾을 수 없습니다.")
+    mem.fact_text = body.factText.strip()
+    if body.category is not None:
+        mem.category = body.category.strip()[:40] or "general"
+    await session.commit()
+    await session.refresh(mem)
+    return {"memory": mem.to_public_dict()}
+
+
+@router.get("/open-loops", summary="미해결 마감 항목(Open-Loop) 목록")
+async def list_my_open_loops(
+    status: Optional[Literal["OPEN", "DONE", "DISMISSED"]] = Query(default="OPEN"),
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    stmt = select(AgentOpenLoop).where(AgentOpenLoop.user_id == user_id)
+    if status is not None:
+        stmt = stmt.where(AgentOpenLoop.status == status)
+    stmt = stmt.order_by(AgentOpenLoop.deadline_at.asc().nullslast(), AgentOpenLoop.id.desc()).limit(30)
+    rows = (await session.execute(stmt)).scalars().all()
+    return {"items": [r.to_public_dict() for r in rows]}
+
+
+@router.patch("/open-loops/{loop_id}", summary="미해결 마감 항목 상태 변경")
+async def update_my_open_loop(
+    loop_id: int,
+    body: OpenLoopUpdateRequest,
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    row = (
+        await session.execute(
+            select(AgentOpenLoop).where(AgentOpenLoop.id == loop_id, AgentOpenLoop.user_id == user_id)
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="항목을 찾을 수 없습니다.")
+    row.status = body.status
+    await session.commit()
+    await session.refresh(row)
+    return {"item": row.to_public_dict()}
+
+
+@router.post("/onboarding-preview", summary="온보딩 완료 직후 아침 브리핑 미리보기 및 활용법 카드 생성")
+async def create_onboarding_preview(
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    profile = await _ensure_profile(session, user_id)
+    existing = (
+        await session.execute(
+            select(AgentMessage.id)
+            .where(AgentMessage.user_id == user_id, AgentMessage.source_type == "ONBOARDING")
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return {"ok": True, "created": False}
+
+    interests = ", ".join(profile.interest_tags or ["학사", "장학"])
+    briefing_time = profile.briefing_time or "08:00"
+    preview_text = (
+        f"연결을 마쳤어요. 내일부터 매일 {briefing_time}에 '{interests}' 위주로 아침 브리핑을 보내드릴게요.\n\n"
+        "아래 버튼으로 바로 첫 작업을 맡겨보실 수 있어요."
+    )
+    actions = [
+        {"type": "PROMPT", "label": "오늘 학사 일정 확인", "prompt": "이번 달 학사일정 알려줘"},
+        {"type": "PROMPT", "label": "최근 장학 공지 찾기", "prompt": "최근 장학금 공지 찾아줘"},
+    ]
+    msg = AgentMessage(
+        user_id=user_id,
+        role="PROACTIVE",
+        source_type="ONBOARDING",
+        content=preview_text,
+        cards_json=[],
+        actions_json=actions,
+    )
+    session.add(msg)
+    await session.commit()
+    await session.refresh(msg)
+    return {"ok": True, "created": True, "message": msg.to_public_dict()}
 
 
 @router.delete("/memories/{memory_id}", summary="장기 기억 개별 삭제")

@@ -67,9 +67,14 @@ services:
     image: redis:7-alpine
     container_name: ${REDIS_CONTAINER_NAME:-inu-agent-redis}
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    command:
+      - "sh"
+      - "-c"
+      - "if [ -n \"$$REDIS_PASSWORD\" ]; then exec redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru --requirepass \"$$REDIS_PASSWORD\"; else exec redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru; fi"
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "if [ -n \"$$REDIS_PASSWORD\" ]; then redis-cli -a \"$$REDIS_PASSWORD\" ping; else redis-cli ping; fi"]
       interval: 15s
       timeout: 3s
       retries: 5

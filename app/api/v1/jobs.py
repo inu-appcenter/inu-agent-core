@@ -23,12 +23,13 @@ from app.core.config import settings
 from app.core.http_client import http_client_manager
 from app.core.jwt_auth import verify_agent_jwt
 from app.db.base import get_db_session, is_db_enabled
-from app.db.models import AgentDeliveryChannel, AgentJob, AgentMessage, AgentUser, utcnow
+from app.db.models import AgentDeliveryChannel, AgentDeliveryLog, AgentJob, AgentMessage, AgentProfile, AgentUser, utcnow
+from app.proactive.nudge_guard import KST, evaluate_nudge
 from app.proactive.service import DEFAULT_ADAPTERS
 
 router = APIRouter()
 
-MAX_JOBS_PER_USER = 5
+MAX_JOBS_PER_USER = 15
 _HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
 
@@ -129,6 +130,25 @@ async def execute_and_record_job(
     elif result.status == "error":
         job.last_status = "ERROR"
     elif result.notify:
+        profile = (
+            await session.execute(select(AgentProfile).where(AgentProfile.user_id == job.user_id))
+        ).scalar_one_or_none()
+        event_key = f"job:{job.id}:{now.astimezone(KST).strftime('%Y-%m-%d-%H%M')}"
+        if not manual and profile is not None:
+            decision = await evaluate_nudge(
+                session=session,
+                profile=profile,
+                event_key=event_key,
+                topic_tags=["RECIPE", job.title],
+                now_kst=now.astimezone(KST),
+                is_briefing=False,
+            )
+            if not decision.allowed:
+                job.last_status = "SKIPPED"
+                await session.commit()
+                await session.refresh(job)
+                return {"status": "skipped", "reason": decision.reason, "notify": False, "job": job.to_public_dict()}
+
         job.last_status = "SENT"
         msg = AgentMessage(
             user_id=job.user_id,
@@ -148,10 +168,22 @@ async def execute_and_record_job(
                 )
             )
         ).scalars().all()
+        pushed_channel = "IN_APP"
         for ch in channels:
             adapter = used_adapters.get(ch.channel_type)
             if adapter is not None:
-                await adapter.send(ch.external_target_id, result.title or job.title, result.body, msg.id)
+                ok = await adapter.send(ch.external_target_id, result.title or job.title, result.body, msg.id)
+                if ok:
+                    pushed_channel = ch.channel_type
+        if not manual:
+            session.add(
+                AgentDeliveryLog(
+                    user_id=job.user_id,
+                    event_key=event_key,
+                    channel_type=pushed_channel,
+                    sent_at=now,
+                )
+            )
     else:
         job.last_status = "EMPTY"
 
@@ -163,10 +195,10 @@ async def execute_and_record_job(
     return {"status": result.status, "notify": result.notify, "job": job.to_public_dict()}
 
 
-def _resolve_self_user(x_agent_auth: str) -> Optional[str]:
+def _resolve_self_user(x_agent_auth: str, authorization: str = "") -> Optional[str]:
     if not is_db_enabled():
         return None
-    return verify_agent_jwt(x_agent_auth)
+    return verify_agent_jwt(x_agent_auth) or verify_agent_jwt(authorization)
 
 
 @router.get("/agent/jobs", summary="내 예약 작업 목록")
@@ -175,7 +207,7 @@ async def list_jobs(
     authorization: str = Header(default="", alias="Authorization"),
     auth: str = Header(default="", alias="Auth"),
 ):
-    agent_user_id = _resolve_self_user(x_agent_auth)
+    agent_user_id = _resolve_self_user(x_agent_auth, authorization)
     if agent_user_id:
         async for session in get_db_session():
             rows = (
@@ -194,9 +226,10 @@ async def list_jobs(
 async def create_job(
     body: CreateJobRequest,
     x_agent_auth: str = Header(default="", alias="X-Agent-Auth"),
+    authorization: str = Header(default="", alias="Authorization"),
     session: AsyncSession = Depends(get_db_session),
 ):
-    agent_user_id = verify_agent_jwt(x_agent_auth)
+    agent_user_id = verify_agent_jwt(x_agent_auth) or verify_agent_jwt(authorization)
     if not agent_user_id:
         raise HTTPException(status_code=401, detail="에이전트 로그인이 필요합니다.")
     user = (await session.execute(select(AgentUser).where(AgentUser.id == agent_user_id))).scalar_one_or_none()
@@ -237,7 +270,7 @@ async def toggle_job(
     authorization: str = Header(default="", alias="Authorization"),
     auth: str = Header(default="", alias="Auth"),
 ):
-    agent_user_id = _resolve_self_user(x_agent_auth)
+    agent_user_id = _resolve_self_user(x_agent_auth, authorization)
     if agent_user_id:
         async for session in get_db_session():
             job = (
@@ -263,7 +296,7 @@ async def delete_job(
     authorization: str = Header(default="", alias="Authorization"),
     auth: str = Header(default="", alias="Auth"),
 ):
-    agent_user_id = _resolve_self_user(x_agent_auth)
+    agent_user_id = _resolve_self_user(x_agent_auth, authorization)
     if agent_user_id:
         async for session in get_db_session():
             job = (
@@ -288,7 +321,7 @@ async def run_job_now(
     authorization: str = Header(default="", alias="Authorization"),
     auth: str = Header(default="", alias="Auth"),
 ):
-    agent_user_id = _resolve_self_user(x_agent_auth)
+    agent_user_id = _resolve_self_user(x_agent_auth, authorization)
     if agent_user_id:
         async for session in get_db_session():
             job = (
