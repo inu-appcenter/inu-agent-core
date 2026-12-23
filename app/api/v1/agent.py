@@ -99,25 +99,34 @@ async def agent_resume(
     req: Request,
     authorization: str = Header(default="", alias="Authorization"),
     auth: str = Header(default="", alias="Auth"),
+    x_agent_auth: str = Header(default="", alias="X-Agent-Auth"),
     x_appcenter_client: str = Header(default="", alias="X-AppCenter-Client"),
 ):
     client = resolve_client_header(x_appcenter_client, body.client)
     ctx, _ = merge_auth_context(body.client_context, auth, authorization)
-    logger.info(f"[AGENT_API] resume task={body.task_id} kind={body.kind}")
+    agent_user_id = verify_agent_jwt(x_agent_auth) or verify_agent_jwt(authorization)
+    if agent_user_id:
+        profile_summary = await build_profile_summary(agent_user_id)
+        if profile_summary:
+            ctx["agentProfileSummary"] = profile_summary
+    logger.info(f"[AGENT_API] resume task={body.task_id} kind={body.kind} agent_user={bool(agent_user_id)}")
+    stream = agent_runtime.resume(
+        body.task_id,
+        body.kind,
+        client=client,
+        client_context=ctx,
+        answer=body.answer,
+        approved=body.approved,
+        action_id=body.action_id,
+        success=body.success,
+        data=body.data,
+        error_code=body.error_code,
+        error_message=body.error_message,
+    )
+    if agent_user_id:
+        stream = wrap_stream_with_persistence(stream, agent_user_id, body.answer or "")
     return create_sse_response(
-        agent_runtime.resume(
-            body.task_id,
-            body.kind,
-            client=client,
-            client_context=ctx,
-            answer=body.answer,
-            approved=body.approved,
-            action_id=body.action_id,
-            success=body.success,
-            data=body.data,
-            error_code=body.error_code,
-            error_message=body.error_message,
-        ),
+        stream,
         req,
         log_prefix="[AGENT_API]",
     )

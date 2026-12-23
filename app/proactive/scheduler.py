@@ -37,6 +37,19 @@ class ProactiveScheduler:
         self._task = None
         logger.info("[PROACTIVE_SCHED] stopped")
 
+    async def _acquire_tick_lock(self, minute_key: str) -> bool:
+        """멀티 워커 환경에서 같은 분 틱을 한 워커만 실행하도록 Redis SET NX 락을 획득한다."""
+        try:
+            from app.core.redis_client import redis_manager
+
+            client = redis_manager.get_client()
+            if client is not None:
+                ok = await client.set(f"proactive:tick:{minute_key}", "1", nx=True, ex=55)
+                return bool(ok)
+        except Exception as exc:
+            logger.debug(f"[PROACTIVE_SCHED] redis lock unavailable ({type(exc).__name__}), falling back to local")
+        return True
+
     async def _loop(self) -> None:
         while True:
             try:
@@ -44,13 +57,14 @@ class ProactiveScheduler:
                 minute_key = now.strftime("%Y-%m-%d %H:%M")
                 if minute_key != self._last_minute:
                     self._last_minute = minute_key
-                    sm = get_sessionmaker()
-                    if sm is not None:
-                        async with sm() as session:
-                            res = await run_briefings_for_time(session, now_kst=now)
-                            if res.get("sent", 0) > 0:
-                                logger.info(f"[PROACTIVE_SCHED] briefings {res}")
-                        await self._run_due_jobs(sm, now)
+                    if await self._acquire_tick_lock(minute_key):
+                        sm = get_sessionmaker()
+                        if sm is not None:
+                            async with sm() as session:
+                                res = await run_briefings_for_time(session, now_kst=now)
+                                if res.get("sent", 0) > 0:
+                                    logger.info(f"[PROACTIVE_SCHED] briefings {res}")
+                            await self._run_due_jobs(sm, now)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -64,6 +78,7 @@ class ProactiveScheduler:
         from app.db.models import AgentJob
 
         hhmm = now_kst.strftime("%H:%M")
+        minute_tag = now_kst.strftime("%Y-%m-%d %H:%M")
         is_weekday = now_kst.weekday() < 5
         async with sm() as session:
             jobs = (
@@ -74,6 +89,10 @@ class ProactiveScheduler:
             for job in jobs:
                 if job.repeat_type == "WEEKDAYS" and not is_weekday:
                     continue
+                if job.last_run_at is not None:
+                    last_local = job.last_run_at.astimezone(KST) if job.last_run_at.tzinfo else job.last_run_at.replace(tzinfo=KST)
+                    if last_local.strftime("%Y-%m-%d %H:%M") == minute_tag:
+                        continue
                 try:
                     await execute_and_record_job(session, job, manual=False)
                 except Exception as exc:

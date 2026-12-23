@@ -2,6 +2,7 @@
 에이전트 인터럽트 일시정지, 대기 해제 및 승인 적용 핸들러
 """
 import json
+import re
 from typing import Any, AsyncGenerator, Callable, Dict, List
 from uuid import uuid4
 
@@ -41,10 +42,39 @@ def close_pending(task: AgentTask, content: str) -> None:
     task.pending = None
 
 
+_OFF_TOPIC_QUESTION_RE = re.compile(
+    r"\?$|뭐야|뭐지|언제|어디|알려\s*줘|알려\s*줄래|어때|몇\s*시|어떻게",
+)
+
+
+def is_off_topic_question(message: str) -> bool:
+    """슬롯 필링(user_input) 대기 중 사용자가 딴 질문을 했는지 가볍게 판별한다."""
+    text = (message or "").strip()
+    if len(text) < 2:
+        return False
+    return bool(_OFF_TOPIC_QUESTION_RE.search(text))
+
+
 def resolve_pending_with_message(task: AgentTask, message: str) -> None:
     kind = task.pending.kind if task.pending else None
     if kind == "user_input":
-        close_pending(task, json.dumps({"answer": message.strip()}, ensure_ascii=False))
+        cleaned = message.strip()
+        if is_off_topic_question(cleaned):
+            pending_question = str((task.pending.payload or {}).get("question") or "") if task.pending else ""
+            close_pending(
+                task,
+                json.dumps(
+                    {
+                        "answer": cleaned,
+                        "interrupted_question": True,
+                        "previous_ask_question": pending_question,
+                        "note": "사용자가 직전 질문에 답하는 대신 별도의 질문을 했습니다. 먼저 이 질문에 답한 뒤, 원래 확인하려던 질문으로 자연스럽게 이어가세요.",
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            return
+        close_pending(task, json.dumps({"answer": cleaned}, ensure_ascii=False))
     elif kind == "confirmation":
         close_pending(
             task,
@@ -144,6 +174,10 @@ async def apply_confirmation(
         async for ev in pause_fn(task, outcome):
             yield ev
         return
+    # 승인 서명은 1회 실행 완료 즉시 소비해 동일 태스크 내 승인 재사용을 차단한다.
+    executed_sig = call_signature(bound_name, bound_args)
+    if executed_sig in task.approved_signatures:
+        task.approved_signatures.remove(executed_sig)
     task.messages.append({"role": "tool", "tool_call_id": tool_call_id, "name": bound_name, "content": outcome.content or "{}"})
     if outcome.content and '"auth_required": true' not in outcome.content.lower() and '"persisted": false' not in outcome.content.lower():
         task.approved_mutations_turn = _user_turn(task)

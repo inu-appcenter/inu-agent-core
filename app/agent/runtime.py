@@ -579,6 +579,9 @@ class AgentRuntime:
 
         async for ev in self._execute_domain_tool(task, rt, tool, args, tc["id"], outcome):
             yield ev
+        executed_sig = call_signature(tool.name, args)
+        if outcome.pending is None and executed_sig in task.approved_signatures:
+            task.approved_signatures.remove(executed_sig)
 
     def _request_job_confirmation(
         self, task: AgentTask, outcome: CallOutcome, tool_call_id: str, tool: BaseTool, args: Dict[str, Any],

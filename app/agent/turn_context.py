@@ -29,7 +29,10 @@ BROWSER_RESULT_CHARS = 9000
 INTENT_CREDIT_STEPS = 2
 
 _STUDENT_ID_RE = re.compile(r"\b(?:19|20)\d{7}\b")
-_NO_CREDIT_RE = re.compile(r"삭제|취소|탈퇴|해지|반납|결제|delete|cancel", re.I)
+_NO_CREDIT_RE = re.compile(
+    r"삭제|취소|탈퇴|해지|반납|결제|신청|예약|등록|제출|배정|연장|delete|cancel|apply|reserve|book|submit",
+    re.I,
+)
 _PAGE_TOOLS = ("browser_open", "read_site_guide", SEARCH_NOTICES, SEARCH_KNOWLEDGE, SEARCH_CAMPUS_WEB)
 _BROWSER_TARGET_TOOLS = {"browser_click", "browser_type", "browser_select"}
 _LINK_NEEDED_RE = re.compile(r"계정 연동|연동된 학생의 실제 학적 데이터가 없|AUTH_REQUIRED|NO_CREDENTIALS")

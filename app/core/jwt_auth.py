@@ -70,6 +70,8 @@ def verify_agent_jwt(raw_token: str) -> Optional[str]:
         )
     except jwt.PyJWTError:
         return None
+    if payload.get("typ") != "access":
+        return None
     sub = payload.get("sub")
     if isinstance(sub, str) and sub.strip():
         return sub.strip()

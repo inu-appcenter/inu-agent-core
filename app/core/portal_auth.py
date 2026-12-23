@@ -29,8 +29,20 @@ class LoginRateLimiter:
         self._window = window_seconds
         self._max_failures = max_failures
         self._failures: Dict[str, Deque[float]] = defaultdict(deque)
+        self._last_gc: float = 0.0
+
+    def _gc_stale_keys(self, now: float) -> None:
+        """메모리 누수 방지를 위해 일정 주기마다 만료된 버킷을 일괄 정리한다."""
+        if now - self._last_gc < 60.0:
+            return
+        self._last_gc = now
+        cutoff = now - self._window
+        stale_keys = [k for k, q in self._failures.items() if not q or q[-1] <= cutoff]
+        for k in stale_keys:
+            self._failures.pop(k, None)
 
     def _prune(self, key: str, now: float) -> Deque[float]:
+        self._gc_stale_keys(now)
         q = self._failures[key]
         cutoff = now - self._window
         while q and q[0] <= cutoff:

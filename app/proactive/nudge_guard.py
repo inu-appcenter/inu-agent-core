@@ -8,16 +8,19 @@ from typing import Iterable, Optional
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import AgentDeliveryLog, AgentProfile
+from app.db.models import AgentDeliveryLog, AgentMessage, AgentProfile
 
 KST = timezone(timedelta(hours=9))
 BRIEFING_EVENT_PREFIX = "briefing:"
+UNREAD_THROTTLE_THRESHOLD = 3
+DISMISSED_THROTTLE_THRESHOLD = 2
 
 
 @dataclass(frozen=True)
 class NudgeDecision:
     allowed: bool
     reason: str
+    throttle_notice: bool = False
 
 
 def _parse_hhmm_minutes(hhmm: Optional[str]) -> Optional[int]:
@@ -101,4 +104,24 @@ async def evaluate_nudge(
         if int(sent_today or 0) >= max(0, int(profile.max_daily_proactive)):
             return NudgeDecision(False, "daily_limit")
 
-    return NudgeDecision(True, "ok")
+    # 무응답 자기조절(Self-Throttling): 최근 선톡 연속 미열람 3건 이상 또는 DISMISSED 2건 이상이면 빈도 안내 플래그 부여
+    recent_proactive = (
+        await session.execute(
+            select(AgentMessage.read_at, AgentMessage.feedback)
+            .where(AgentMessage.user_id == profile.user_id, AgentMessage.role == "PROACTIVE")
+            .order_by(AgentMessage.id.desc())
+            .limit(5)
+        )
+    ).all()
+    unread_streak = 0
+    for read_at, _fb in recent_proactive:
+        if read_at is None:
+            unread_streak += 1
+        else:
+            break
+    dismissed_count = sum(1 for _ra, fb in recent_proactive if fb == "DISMISSED")
+    throttle_notice = (
+        unread_streak >= UNREAD_THROTTLE_THRESHOLD or dismissed_count >= DISMISSED_THROTTLE_THRESHOLD
+    )
+
+    return NudgeDecision(True, "ok", throttle_notice=throttle_notice)

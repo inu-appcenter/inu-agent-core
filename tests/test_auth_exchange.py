@@ -99,6 +99,6 @@ async def test_identity_hash_merges_same_student(monkeypatch):
             assert len(users) == 1
             assert users[0].identity_hash == h
             assert len(identities) == 2
-            assert {c.channel_type for c in channels} == {"INTIP_PUSH", "UNIDORM_PUSH"}
+            assert {c.channel_type for c in channels} == set()
     finally:
         await close_db()

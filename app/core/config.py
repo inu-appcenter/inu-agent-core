@@ -82,7 +82,6 @@ class Settings(BaseSettings):
 
     # Proactive Personal Agent Scheduler (Phase 2)
     PROACTIVE_SCHEDULER_ENABLED: bool = False
-    PROACTIVE_NOTICE_POLL_MINUTES: int = 30
     # 크롤러가 신규 게시글 감지 시 선톡 엔진을 자동 호출할지 여부 (초기 대량 색인 완료 후 true 권장)
     PROACTIVE_CRAWLER_HOOK_ENABLED: bool = False
 
@@ -127,6 +126,20 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> List[str]:
         return [origin.strip() for origin in self.CORS_ALLOWED_ORIGINS.split(",") if origin.strip()]
+
+    def validate_production_config(self) -> None:
+        """production 환경에서 필수 보안 시크릿이 비어 있으면 기동을 중단한다."""
+        if (self.APP_ENV or "").strip().lower() != "production":
+            return
+        missing = []
+        if not (self.AGENT_JWT_SECRET or "").strip():
+            missing.append("AGENT_JWT_SECRET")
+        if not (self.AGENT_IDENTITY_PEPPER or "").strip():
+            missing.append("AGENT_IDENTITY_PEPPER")
+        if not (self.INU_INTERNAL_S2S_SECRET or "").strip():
+            missing.append("INU_INTERNAL_S2S_SECRET")
+        if missing:
+            raise RuntimeError(f"production 필수 환경 변수가 누락되었습니다: {', '.join(missing)}")
 
 
 settings = Settings()

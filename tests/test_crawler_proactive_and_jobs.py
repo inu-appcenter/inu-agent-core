@@ -173,8 +173,8 @@ async def test_crawler_hook_toggle_and_agent_jobs_crud(monkeypatch):
                 ).scalars().all()
                 assert len(msgs) == 1
 
-            # 5개 상한 검증 (현재 1개 + 4개 추가 -> 6번째 400)
-            for i in range(4):
+            # 15개 상한 검증 (현재 1개 + 14개 추가 -> 16번째 400)
+            for i in range(14):
                 assert client.post(
                     "/api/v1/agent/jobs",
                     json={"title": f"작업-{i}", "recipe": valid_recipe},

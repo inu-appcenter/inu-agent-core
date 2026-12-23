@@ -8,7 +8,8 @@ from pydantic import BaseModel, Field
 
 from app.core.anonymizer import sanitize_text
 from app.core.logging import logger
-from app.db.models import AgentProfile, NoticeStructuredCache
+from app.db.models import AgentOpenLoop, AgentProfile, NoticeStructuredCache
+from app.proactive.open_loops import format_dday
 
 KST = timezone(timedelta(hours=9))
 KnowledgeFn = Callable[[str], Awaitable[Optional[str]]]
@@ -155,10 +156,13 @@ def compose_morning_briefing(
     schedules: List[Dict[str, str]],
     weather: Optional[str],
     now_kst: datetime,
+    memories: Optional[List[str]] = None,
+    open_loops: Optional[List[AgentOpenLoop]] = None,
 ) -> Optional[ComposedProactive]:
-    """오늘 일정·날씨·맞춤 공지가 모두 비어 있으면 None을 반환해 불필요한 알림을 막는다."""
+    """오늘 일정·날씨·맞춤 공지·마감 임박 항목이 모두 비어 있으면 None을 반환해 불필요한 알림을 막는다."""
     top_notices = notices[:3]
-    if not top_notices and not schedules and not (weather and weather.strip()):
+    top_loops = (open_loops or [])[:3]
+    if not top_notices and not top_loops and not schedules and not (weather and weather.strip()):
         return None
 
     local = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
@@ -171,9 +175,21 @@ def compose_morning_briefing(
         sched_lines = [f"· {sanitize_text(str(s.get('title') or ''))}" for s in schedules[:4] if s.get("title")]
         if sched_lines:
             sections.append("오늘 일정\n" + "\n".join(sched_lines))
+    if top_loops:
+        loop_lines = []
+        for lp in top_loops:
+            dday = format_dday(lp.deadline_at, local)
+            prefix = f"[{dday}] " if dday else ""
+            loop_lines.append(f"· {prefix}{sanitize_text(lp.title)}")
+        if loop_lines:
+            sections.append("놓치지 말아야 할 마감\n" + "\n".join(loop_lines))
     if top_notices:
         notice_lines = [f"· [{_CATEGORY_KO.get(n.category, '일반')}] {sanitize_text(n.title)}" for n in top_notices]
         sections.append("챙겨볼 공지\n" + "\n".join(notice_lines))
+    if memories:
+        mem_hint = sanitize_text(str(memories[0]).strip())[:80]
+        if mem_hint:
+            sections.append(f"참고 메모: {mem_hint}")
 
     cards: List[Dict[str, Any]] = []
     if top_notices:
@@ -191,10 +207,20 @@ def compose_morning_briefing(
             ],
         })
 
+    actions: List[Dict[str, Any]] = [
+        {"type": "PROMPT", "label": "오늘 일정 자세히 보기", "prompt": "오늘 내 시간표랑 학식 알려줘"},
+    ]
+    if top_loops:
+        actions.append({
+            "type": "PROMPT",
+            "label": "마감 체크리스트 확인",
+            "prompt": f"'{top_loops[0].title}' 준비물과 신청 절차 알려줘",
+        })
+
     return ComposedProactive(
         title=title,
         body="\n\n".join(sections),
         cards=cards,
-        actions=[{"type": "PROMPT", "label": "오늘 일정 자세히 보기", "prompt": "오늘 내 시간표랑 학식 알려줘"}],
+        actions=actions,
         topic_tags=["MORNING_BRIEF", "브리핑"],
     )

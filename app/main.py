@@ -28,12 +28,17 @@ async def lifespan(app: FastAPI):
     logger.info(f"Starting {settings.APP_NAME} in [{settings.APP_ENV}] mode...")
     logger.info(f"Target LLM: {settings.LLM_MODEL_NAME} at {settings.LLM_BASE_URL}")
 
+    # Validate production secrets before serving traffic
+    settings.validate_production_config()
+
     # Initialize persistent database (if DATABASE_URL is configured)
     try:
         await init_db()
         proactive_scheduler.start()
     except Exception as e:
         logger.error(f"Error during persistent DB initialization: {e}", exc_info=True)
+        if (settings.APP_ENV or "").strip().lower() == "production":
+            raise
 
     # Initialize all tools (Client Action Rules + OpenAPI Tools)
     try:
