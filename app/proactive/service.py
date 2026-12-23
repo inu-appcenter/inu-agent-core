@@ -18,9 +18,9 @@ from app.proactive.channels import ChannelAdapter, DirectFcmAdapter, IntipPushAd
 from app.proactive.composer import (
     ComposedProactive,
     KnowledgeFn,
+    classify_delivery_tier,
     compose_morning_briefing,
     compose_notice_alert,
-    matches_profile,
 )
 from app.proactive.notice_extractor import LLMExtractFn, RawNotice, extract_and_cache_notice
 from app.proactive.nudge_guard import BRIEFING_EVENT_PREFIX, KST, evaluate_nudge
@@ -106,14 +106,22 @@ async def ingest_and_dispatch_notice(
         await session.execute(select(AgentProfile).where(AgentProfile.proactive_opt_in.is_(True)))
     ).scalars().all()
 
-    matched = [p for p in profiles if matches_profile(notice, p, now)]
+    immediate_users: List[AgentProfile] = []
+    briefing_only = 0
+    for p in profiles:
+        tier = classify_delivery_tier(notice, p, now)
+        if tier == "immediate":
+            immediate_users.append(p)
+        elif tier == "briefing":
+            briefing_only += 1
+
     sent = 0
     skipped: Dict[str, int] = {}
-    if matched:
+    if immediate_users:
         composed = await compose_notice_alert(notice, knowledge_fn=knowledge_fn)
         event_key = f"notice:{notice.notice_key}"
         used_adapters = adapters if adapters is not None else DEFAULT_ADAPTERS
-        for p in matched:
+        for p in immediate_users:
             ok, reason = await _deliver_to_user(
                 session, p, event_key, "NOTICE_ALERT", composed, used_adapters, now
             )
@@ -125,7 +133,8 @@ async def ingest_and_dispatch_notice(
     return {
         "noticeKey": notice.notice_key,
         "cacheHit": cache_hit,
-        "matched": len(matched),
+        "matched": len(immediate_users),
+        "briefingQueued": briefing_only,
         "sent": sent,
         "skipped": skipped,
     }
@@ -168,7 +177,7 @@ async def run_briefings_for_time(
     sent = 0
     skipped: Dict[str, int] = {}
     for p in profiles:
-        matched_notices = [n for n in recent_notices if matches_profile(n, p, now)]
+        matched_notices = [n for n in recent_notices if classify_delivery_tier(n, p, now) in ("immediate", "briefing")]
         user_schedules = (schedules_by_user or {}).get(p.user_id, [])
         composed = compose_morning_briefing(p, matched_notices, user_schedules, weather, now)
         if composed is None:

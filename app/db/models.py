@@ -65,6 +65,9 @@ class AgentUser(Base):
     device_tokens: Mapped[List["AgentDeviceToken"]] = relationship(
         back_populates="user", cascade="all, delete-orphan", passive_deletes=True
     )
+    jobs: Mapped[List["AgentJob"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True
+    )
 
 
 class AgentUserIdentity(Base):
@@ -244,6 +247,7 @@ class NoticeStructuredCache(Base):
     deadline_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     required_docs: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
     urgency: Mapped[str] = mapped_column(String(16), nullable=False, default="MEDIUM", index=True)
+    actionable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     extracted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
@@ -259,6 +263,7 @@ class NoticeStructuredCache(Base):
             "deadlineAt": self.deadline_at.isoformat() if self.deadline_at else None,
             "requiredDocs": list(self.required_docs or []),
             "urgency": self.urgency,
+            "actionable": bool(self.actionable),
             "summary": self.summary,
             "extractedAt": self.extracted_at.isoformat() if self.extracted_at else None,
         }
@@ -301,4 +306,43 @@ class AgentDeviceToken(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
 
     user: Mapped["AgentUser"] = relationship(back_populates="device_tokens")
+
+
+class AgentJob(Base):
+    """inu-agent-core가 직접 소유·실행하는 예약 작업 (INTIP AgentReminder 의존 제거)."""
+
+    __tablename__ = "agent_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(120), nullable=False)
+    goal: Mapped[str] = mapped_column(String(300), nullable=False, default="")
+    recipe_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    target_time: Mapped[str] = mapped_column(String(5), nullable=False, default="08:00")  # HH:MM (KST)
+    repeat_type: Mapped[str] = mapped_column(String(20), nullable=False, default="EVERYDAY")  # EVERYDAY | WEEKDAYS | ONCE
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    last_status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # SENT | EMPTY | ERROR | STOPPED
+    last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+    user: Mapped["AgentUser"] = relationship(back_populates="jobs")
+
+    def to_public_dict(self) -> Dict[str, Any]:
+        repeat_desc = {"EVERYDAY": "매일", "WEEKDAYS": "평일", "ONCE": "한 번"}.get(self.repeat_type, self.repeat_type)
+        recipe = self.recipe_json if isinstance(self.recipe_json, dict) else {}
+        return {
+            "id": self.id,
+            "title": self.title,
+            "goal": self.goal or recipe.get("goal") or self.title,
+            "targetTime": self.target_time,
+            "repeatType": self.repeat_type,
+            "repeatTypeDesc": repeat_desc,
+            "schedulesJson": None,
+            "enabled": bool(self.enabled),
+            "lastStatus": self.last_status,
+            "lastRunAt": self.last_run_at.isoformat() if self.last_run_at else None,
+            "condition": (recipe.get("condition") or {}).get("type") if isinstance(recipe.get("condition"), dict) else None,
+        }
 

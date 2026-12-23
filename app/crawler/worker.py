@@ -253,6 +253,7 @@ class CrawlerWorker:
                 await session.execute(select(CrawlFrontier.site_id, func.count(CrawlFrontier.url_hash)).group_by(CrawlFrontier.site_id))
             ).all()
             site_counts: Dict[str, int] = {row[0]: int(row[1]) for row in count_rows}
+            new_notice_candidates: List[Any] = []
 
             for item in batch:
                 if self._stop_event.is_set():
@@ -349,6 +350,19 @@ class CrawlerWorker:
                         )
                         session.add(page)
                         await session.flush()
+                        from app.proactive.crawler_bridge import is_proactive_candidate
+                        from app.proactive.notice_extractor import RawNotice
+
+                        if is_proactive_candidate(item.canonical_url, extracted.title, extracted.published_at, now):
+                            new_notice_candidates.append(
+                                RawNotice(
+                                    title=extracted.title[:300],
+                                    url=item.canonical_url[:600],
+                                    body=(extracted.body_text or "")[:6000],
+                                    source=site.category or site.site_id,
+                                    department=site.site_name if site.category == "department" else None,
+                                )
+                            )
                     else:
                         page.title = extracted.title
                         page.headings = extracted.headings
@@ -393,6 +407,11 @@ class CrawlerWorker:
                 processed += 1
 
             await session.commit()
+
+        if new_notice_candidates:
+            from app.proactive.crawler_bridge import dispatch_crawled_notices
+
+            await dispatch_crawled_notices(self.sessionmaker, new_notice_candidates)
         return processed
 
     async def run(
