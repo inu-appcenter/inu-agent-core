@@ -12,6 +12,8 @@ from app.core.request_context import normalize_request_id, request_id_var
 from app.api.v1.router import api_v1_router
 from app.mcp.server import router as mcp_router
 from app.api.internal.jobs import router as internal_jobs_router
+from app.api.internal.proactive import router as internal_proactive_router
+from app.proactive.scheduler import proactive_scheduler
 from app.tools.registry import tool_registry
 from app.orchestrator.retriever import tool_retriever
 from app.agent.runtime import agent_runtime
@@ -28,6 +30,7 @@ async def lifespan(app: FastAPI):
     # Initialize persistent database (if DATABASE_URL is configured)
     try:
         await init_db()
+        proactive_scheduler.start()
     except Exception as e:
         logger.error(f"Error during persistent DB initialization: {e}", exc_info=True)
 
@@ -47,6 +50,7 @@ async def lifespan(app: FastAPI):
     # Shutdown actions
     logger.info(f"Shutting down {settings.APP_NAME}...")
     await agent_runtime.shutdown(timeout=10.0)
+    await proactive_scheduler.stop()
     await http_client_manager.close()
     await redis_manager.close()
     await close_db()
@@ -117,6 +121,7 @@ app.add_middleware(
 app.include_router(api_v1_router, prefix="/api")
 app.include_router(mcp_router)
 app.include_router(internal_jobs_router)
+app.include_router(internal_proactive_router)
 
 
 @app.get("/", summary="Root index")
