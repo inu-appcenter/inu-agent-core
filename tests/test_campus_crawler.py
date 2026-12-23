@@ -219,3 +219,123 @@ async def test_worker_once_indexes_skips_unchanged_replaces_changed_and_records_
         assert "135학점" in chunks_after[0].chunk_text
 
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rss_fast_lane_queues_only_new_urls_at_depth_zero_and_backs_off():
+    from app.crawler.rss_lane import RssFastLane, register_rss_feeds
+    from app.db.crawl_models import CrawlRssFeed
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sessionmaker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    existing_post = "https://cse.inu.ac.kr/bbs/cse/412/1001/artclView.do"
+    new_post = "https://cse.inu.ac.kr/bbs/cse/412/1002/artclView.do"
+    rss_url = "https://cse.inu.ac.kr/bbs/cse/412/rssList.do?row=30"
+    fail_rss = "https://cse.inu.ac.kr/bbs/cse/999/rssList.do?row=30"
+
+    async with sessionmaker() as s:
+        await sync_seeds(s)
+        s.add(
+            CrawlFrontier(
+                url_hash=hash_url(existing_post),
+                canonical_url=existing_post,
+                site_id="dept_cse",
+                host="cse.inu.ac.kr",
+                depth=2,
+                status="fetched",
+                anchor_texts=["기존 공지"],
+            )
+        )
+        added = await register_rss_feeds(s, "dept_cse", [
+            "https://cse.inu.ac.kr/bbs/cse/412/rssList.do?row=100",
+            fail_rss,
+        ])
+        assert added == 2
+        # 중복 등록 방지
+        assert await register_rss_feeds(s, "dept_cse", [rss_url]) == 0
+        await s.commit()
+
+    fetcher = _FakeFetcher({
+        rss_url: FetchResponse(
+            200,
+            rss_url,
+            "application/xml",
+            None,
+            None,
+            (
+                "<rss><channel>"
+                f"<item><title>기존 공지</title><link>{existing_post}</link></item>"
+                f"<item><title>긴급 장학 공지</title><link>{new_post}</link></item>"
+                "</channel></rss>"
+            ),
+        ),
+    })
+    lane = RssFastLane(fetcher, interval_minutes=20)
+    import httpx
+    async with httpx.AsyncClient() as client:
+        async with sessionmaker() as s:
+            stats = await lane.poll_due_feeds(client, s, site_id="dept_cse")
+            assert stats == {"feeds_checked": 2, "new_urls": 1}
+
+    async with sessionmaker() as s:
+        fr_new = await s.get(CrawlFrontier, hash_url(new_post))
+        assert fr_new is not None
+        assert fr_new.depth == 0
+        assert fr_new.status == "pending"
+        assert "긴급 장학 공지" in fr_new.anchor_texts
+
+        fr_old = await s.get(CrawlFrontier, hash_url(existing_post))
+        assert fr_old.depth == 2  # 기존 항목 유지
+
+        failed_feed = await s.get(CrawlRssFeed, hash_url(fail_rss))
+        assert failed_feed is not None and failed_feed.fail_count == 1
+
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_piggyback_indexer_indexes_public_html_and_filters_noise(monkeypatch):
+    from app.crawler.piggyback import PiggybackIndexer
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sessionmaker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with sessionmaker() as s:
+        await sync_seeds(s)
+
+    monkeypatch.setattr("app.crawler.piggyback.is_db_enabled", lambda: True)
+    monkeypatch.setattr("app.crawler.piggyback.get_sessionmaker", lambda: sessionmaker)
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "CAMPUS_SEARCH_PIGGYBACK_ENABLED", True)
+
+    piggy = PiggybackIndexer(embedder=MockCrawlerEmbedder(), recent_ttl_sec=600)
+    url = "https://cse.inu.ac.kr/bbs/cse/412/2026/artclView.do"
+    html = (
+        "<html><head><title>2026학년도 캡스톤디자인 안내</title></head>"
+        "<body><h1>캡스톤디자인 신청 일정</h1>"
+        "<p>2026년 3월 10일부터 컴퓨터공학부 캡스톤디자인 팀 모집을 시작합니다. "
+        "졸업요건 필수 과목으로 4학년 학생은 반드시 신청해야 합니다.</p>"
+        "<a href='/bbs/cse/412/artclList.do'>목록</a></body></html>"
+    )
+    assert piggy.schedule_html(url, html, anchor_text="캡스톤 안내") is True
+    # 10분 내 동일 URL 중복 스케줄 차단
+    assert piggy.schedule_html(url, html) is False
+    # 짧은 HTML, 로그인/차단 URL 무시
+    assert piggy.schedule_html(url + "?x=1", "<html>short</html>") is False
+    assert piggy.schedule_html("https://portal.inu.ac.kr/enview/", html) is False
+
+    await piggy.flush(timeout=5.0)
+
+    async with sessionmaker() as s:
+        page = (await s.execute(select(CrawlPage).where(CrawlPage.url_hash == hash_url(url)))).scalar_one()
+        assert "캡스톤디자인" in page.body_text
+        chunks = (await s.execute(select(CrawlChunk).where(CrawlChunk.page_id == page.id))).scalars().all()
+        assert len(chunks) >= 1
+        assert len(chunks[0].embedding) == 1024
+
+    await engine.dispose()

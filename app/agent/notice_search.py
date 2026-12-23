@@ -587,7 +587,11 @@ class NoticeSearcher:
         shown = open_items[:limit]
 
         bodies = await asyncio.gather(*(self._get(it["url"]) for it in shown[:read]))
+        from app.crawler.piggyback import piggyback_indexer
+
         for it, (page, err) in zip(shown[:read], bodies):
+            if page and "/pyxis-api/" not in it["url"]:
+                piggyback_indexer.schedule_html(it["url"], page, anchor_text=str(it.get("title") or ""))
             text = (extract_library_article(page) if "/pyxis-api/" in it["url"] else extract_article(page)) if page else ""
             it["body"] = annotate_dates(text[:BODY_CHARS], today, it["posted"]) if text else f"(본문을 열지 못함: {err})"
 

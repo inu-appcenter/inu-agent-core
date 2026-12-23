@@ -118,6 +118,30 @@ class CrawlSite(Base):
     pages: Mapped[List["CrawlPage"]] = relationship(
         back_populates="site", cascade="all, delete-orphan", passive_deletes=True
     )
+    rss_feeds: Mapped[List["CrawlRssFeed"]] = relationship(
+        back_populates="site", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class CrawlRssFeed(Base):
+    """공지 고속 레인(Fast Lane)이 주기적으로 폴링하는 K2Web RSS 피드 목록."""
+
+    __tablename__ = "crawl_rss_feeds"
+    __table_args__ = (
+        Index("ix_crawl_rss_schedule", "enabled", "next_check_at"),
+    )
+
+    feed_url_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    feed_url: Mapped[str] = mapped_column(String(1024), unique=True, nullable=False)
+    site_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("crawl_sites.site_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    fail_count: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=0)
+    last_checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_check_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+
+    site: Mapped["CrawlSite"] = relationship(back_populates="rss_feeds")
 
 
 class CrawlFrontier(Base):

@@ -14,15 +14,17 @@ from typing import Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 
 import httpx
-from sqlalchemy import delete, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.notice_search import parse_rss
 from app.core.config import settings
 from app.core.logging import logger, setup_logging
 from app.crawler.embedder import CrawlerEmbedder, default_embedder
-from app.crawler.extractor import chunk_page, extract_page
+from app.crawler.extractor import extract_page
 from app.crawler.fetcher import PoliteFetcher
+from app.crawler.indexer import index_html_page
+from app.crawler.rss_lane import RssFastLane, register_rss_feeds
 from app.crawler.seeds import sync_seeds
 from app.crawler.url_utils import (
     canonicalize_url,
@@ -33,7 +35,7 @@ from app.crawler.url_utils import (
     match_site,
 )
 from app.db.base import close_db, get_sessionmaker, init_db
-from app.db.crawl_models import CrawlChunk, CrawlFrontier, CrawlPage, CrawlSite
+from app.db.crawl_models import CrawlFrontier, CrawlPage, CrawlSite
 from app.tools.campus_web_fetch import validate_inu_url
 
 MAX_FAIL_COUNT = 5
@@ -67,6 +69,7 @@ class CrawlerWorker:
         self.sessionmaker = sessionmaker
         self.fetcher = fetcher or PoliteFetcher()
         self.embedder = embedder or default_embedder()
+        self.rss_lane = RssFastLane(self.fetcher)
         self.batch_size = max(1, batch_size if batch_size is not None else settings.CRAWLER_BATCH_SIZE)
         self._stop_event = asyncio.Event()
 
@@ -328,79 +331,37 @@ class CrawlerWorker:
                 item.fail_count = 0
                 item.next_crawl_at = now + interval
 
-                page = (
-                    await session.execute(select(CrawlPage).where(CrawlPage.url_hash == item.url_hash))
-                ).scalar_one_or_none()
-                content_changed = page is None or page.content_hash != extracted.content_hash
+                existed_before = (
+                    await session.execute(select(CrawlPage.id).where(CrawlPage.url_hash == item.url_hash))
+                ).scalar_one_or_none() is not None
 
-                if content_changed:
-                    if page is None:
-                        page = CrawlPage(
-                            url_hash=item.url_hash,
-                            site_id=site.site_id,
-                            canonical_url=item.canonical_url,
-                            host=item.host,
-                            title=extracted.title,
-                            headings=extracted.headings,
-                            body_text=extracted.body_text,
-                            attachments=extracted.attachments,
-                            content_hash=extracted.content_hash,
-                            published_at=extracted.published_at,
-                            crawled_at=now,
+                await index_html_page(
+                    session,
+                    site=site,
+                    frontier_item=item,
+                    extracted=extracted,
+                    embedder=self.embedder,
+                    now=now,
+                )
+
+                if not existed_before:
+                    from app.proactive.crawler_bridge import is_proactive_candidate
+                    from app.proactive.notice_extractor import RawNotice
+
+                    if is_proactive_candidate(item.canonical_url, extracted.title, extracted.published_at, now):
+                        new_notice_candidates.append(
+                            RawNotice(
+                                title=extracted.title[:300],
+                                url=item.canonical_url[:600],
+                                body=(extracted.body_text or "")[:6000],
+                                source=site.category or site.site_id,
+                                department=site.site_name if site.category == "department" else None,
+                            )
                         )
-                        session.add(page)
-                        await session.flush()
-                        from app.proactive.crawler_bridge import is_proactive_candidate
-                        from app.proactive.notice_extractor import RawNotice
-
-                        if is_proactive_candidate(item.canonical_url, extracted.title, extracted.published_at, now):
-                            new_notice_candidates.append(
-                                RawNotice(
-                                    title=extracted.title[:300],
-                                    url=item.canonical_url[:600],
-                                    body=(extracted.body_text or "")[:6000],
-                                    source=site.category or site.site_id,
-                                    department=site.site_name if site.category == "department" else None,
-                                )
-                            )
-                    else:
-                        page.title = extracted.title
-                        page.headings = extracted.headings
-                        page.body_text = extracted.body_text
-                        page.attachments = extracted.attachments
-                        page.content_hash = extracted.content_hash
-                        page.published_at = extracted.published_at
-                        page.crawled_at = now
-                        await session.execute(delete(CrawlChunk).where(CrawlChunk.page_id == page.id))
-
-                    chunks = chunk_page(
-                        site.site_name,
-                        extracted.title,
-                        extracted.headings,
-                        extracted.body_text,
-                        item.anchor_texts,
-                        extracted.attachments,
-                    )
-                    if chunks:
-                        try:
-                            embeddings: List[Optional[List[float]]] = list(await self.embedder.embed(chunks))
-                        except Exception as exc:
-                            logger.warning(f"[CRAWLER] embedding skipped for {item.canonical_url}: {exc}")
-                            embeddings = [None] * len(chunks)
-                        for idx, (chunk_text, vec) in enumerate(zip(chunks, embeddings)):
-                            session.add(
-                                CrawlChunk(
-                                    page_id=page.id,
-                                    chunk_index=idx,
-                                    chunk_text=chunk_text,
-                                    embedding=vec,
-                                )
-                            )
-                else:
-                    page.crawled_at = now
 
                 await self._enqueue_links(session, extracted.links, item.depth, all_sites, site_counts, known_hosts)
                 if extracted.rss_urls:
+                    await register_rss_feeds(session, site.site_id, extracted.rss_urls, now=now)
                     await self._ingest_rss(
                         client, session, extracted.rss_urls, item.depth, all_sites, site_counts, known_hosts
                     )
@@ -420,11 +381,20 @@ class CrawlerWorker:
         once: bool = False,
         site_id: Optional[str] = None,
         max_pages: Optional[int] = None,
+        rss_only: bool = False,
     ) -> int:
         await self.bootstrap()
         total = 0
         async with httpx.AsyncClient(timeout=httpx.Timeout(12.0), follow_redirects=False) as client:
+            if rss_only:
+                async with self.sessionmaker() as session:
+                    res = await self.rss_lane.poll_due_feeds(client, session, site_id=site_id)
+                logger.info(f"[CRAWLER] rss-only finished: {res}")
+                return int(res.get("new_urls", 0))
+
             while not self._stop_event.is_set():
+                async with self.sessionmaker() as session:
+                    await self.rss_lane.poll_due_feeds(client, session, site_id=site_id)
                 remaining = None if max_pages is None else max(0, max_pages - total)
                 if remaining == 0:
                     break
@@ -457,7 +427,7 @@ async def _amain(args: argparse.Namespace) -> None:
             pass  # Windows event loop fallback
 
     try:
-        await worker.run(once=args.once, site_id=args.site_id, max_pages=args.max_pages)
+        await worker.run(once=args.once, site_id=args.site_id, max_pages=args.max_pages, rss_only=args.rss_only)
     finally:
         await close_db()
 
@@ -465,6 +435,7 @@ async def _amain(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="INU campus web crawler worker")
     parser.add_argument("--once", action="store_true", help="현재 대기 큐를 처리하고 종료")
+    parser.add_argument("--rss-only", action="store_true", help="RSS 고속 레인만 1회 점검하고 종료")
     parser.add_argument("--site-id", type=str, default=None, help="특정 site_id만 수집")
     parser.add_argument("--max-pages", type=int, default=None, help="최대 처리 페이지 수")
     asyncio.run(_amain(parser.parse_args()))

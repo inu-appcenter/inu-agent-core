@@ -18,6 +18,7 @@ from app.proactive.scheduler import proactive_scheduler
 from app.tools.registry import tool_registry
 from app.orchestrator.retriever import tool_retriever
 from app.agent.runtime import agent_runtime
+from app.crawler.piggyback import piggyback_indexer
 from app.db.base import close_db, init_db
 
 
@@ -51,6 +52,7 @@ async def lifespan(app: FastAPI):
     # Shutdown actions
     logger.info(f"Shutting down {settings.APP_NAME}...")
     await agent_runtime.shutdown(timeout=10.0)
+    await piggyback_indexer.shutdown(timeout=5.0)
     await proactive_scheduler.stop()
     await http_client_manager.close()
     await redis_manager.close()

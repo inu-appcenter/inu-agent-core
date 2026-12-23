@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.db.base import get_db_session
-from app.db.crawl_models import CrawlChunk, CrawlFrontier, CrawlPage, CrawlSite
+from app.db.crawl_models import CrawlChunk, CrawlFrontier, CrawlPage, CrawlRssFeed, CrawlSite
 
 router = APIRouter(prefix="/internal/crawler", tags=["Internal"])
 
@@ -61,6 +61,13 @@ async def get_crawler_stats(session: AsyncSession = Depends(get_db_session)) -> 
     for sid, status, cnt in frontier_rows:
         frontier_stats.setdefault(sid, {})[status] = int(cnt)
 
+    rss_rows = (
+        await session.execute(
+            select(CrawlRssFeed.site_id, func.count(CrawlRssFeed.feed_url_hash)).group_by(CrawlRssFeed.site_id)
+        )
+    ).all()
+    rss_counts = {r[0]: int(r[1]) for r in rss_rows}
+
     site_items: List[Dict[str, Any]] = []
     for s in sites:
         p_cnt, last_crawled = page_counts.get(s.site_id, (0, None))
@@ -80,6 +87,7 @@ async def get_crawler_stats(session: AsyncSession = Depends(get_db_session)) -> 
             "frontier_fetched": f_stat.get("fetched", 0),
             "frontier_failed": f_stat.get("failed", 0),
             "frontier_blocked": f_stat.get("blocked", 0),
+            "rss_feeds": rss_counts.get(s.site_id, 0),
             "last_crawled_at": last_crawled.isoformat() if isinstance(last_crawled, datetime) else None,
         })
 
@@ -88,6 +96,7 @@ async def get_crawler_stats(session: AsyncSession = Depends(get_db_session)) -> 
         "enabled_sites": sum(1 for item in site_items if item["enabled"]),
         "total_pages": sum(item["pages"] for item in site_items),
         "total_chunks": sum(item["chunks"] for item in site_items),
+        "total_rss_feeds": sum(item["rss_feeds"] for item in site_items),
         "sites": site_items,
     }
 
