@@ -9,12 +9,13 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.dates import latest_deadline
 from app.core.anonymizer import sanitize_text
 from app.core.logging import logger
-from app.db.models import NoticeStructuredCache
+from app.db.models import NoticeStructuredCache, utcnow
 
 KST = timezone(timedelta(hours=9))
 VALID_CATEGORIES = {"SCHOLARSHIP", "ACADEMIC", "EXTRACURRICULAR", "JOB", "DORM", "GENERAL"}
@@ -49,6 +50,8 @@ class RawNotice(BaseModel):
     source: str = Field(default="inu_main", max_length=40)
     department: Optional[str] = Field(default=None, max_length=80)
     category: Optional[str] = Field(default=None, max_length=40)
+    content_hash: str = Field(default="", max_length=64)
+    is_result_notice: bool = False
 
 
 def compute_notice_key(url: str, title: str) -> str:
@@ -64,6 +67,8 @@ def _parse_iso_dt(raw: Any) -> Optional[datetime]:
     s = raw.strip().replace("Z", "+00:00")
     try:
         dt = datetime.fromisoformat(s)
+        if len(s) == 10 and "T" not in s and " " not in s:
+            dt = dt.replace(hour=23, minute=59, second=59)
         return dt if dt.tzinfo else dt.replace(tzinfo=KST)
     except ValueError:
         return None
@@ -112,6 +117,14 @@ def _heuristic_extract(raw: RawNotice) -> Dict[str, Any]:
         "target_grades": grades,
         "deadline_at": deadline_dt,
         "required_docs": [],
+        "events_json": (
+            [{"kind": "APPLY_END", "at": deadline_dt.isoformat(), "label": "마감"}]
+            if deadline_dt is not None
+            else []
+        ),
+        "eligibility_json": {},
+        "apply_url": "",
+        "is_result_notice": bool(raw.is_result_notice),
         "urgency": urgency,
         "actionable": actionable,
         "summary": summary_body,
@@ -150,12 +163,45 @@ def _normalize_llm_payload(data: Dict[str, Any], fallback: Dict[str, Any]) -> Di
     summary = str(data.get("summary") or "").strip()
     summary = sanitize_text(summary)[:300] if summary else fallback["summary"]
 
+    raw_events = data.get("events")
+    norm_events: List[Dict[str, str]] = []
+    if isinstance(raw_events, list):
+        for ev in raw_events[:8]:
+            if not isinstance(ev, dict):
+                continue
+            kind = str(ev.get("kind") or "EVENT").upper().strip()
+            if kind not in ("APPLY_START", "APPLY_END", "EVENT", "RESULT"):
+                kind = "EVENT"
+            at = str(ev.get("at") or "").strip()[:32]
+            label = sanitize_text(str(ev.get("label") or kind)).strip()[:60]
+            if at:
+                norm_events.append({"kind": kind, "at": at, "label": label})
+    if not norm_events:
+        norm_events = list(fallback.get("events_json") or [])
+
+    raw_elig = data.get("eligibility")
+    norm_elig: Dict[str, Any] = {}
+    if isinstance(raw_elig, dict):
+        for k in ("minGpa", "incomeBracket", "enrollmentStatus", "raw"):
+            if k in raw_elig and raw_elig[k] is not None:
+                val = raw_elig[k]
+                norm_elig[k] = sanitize_text(str(val))[:120] if isinstance(val, str) else val
+
+    raw_apply_url = str(data.get("applyUrl") or data.get("apply_url") or "").strip()[:600]
+    apply_url = raw_apply_url if raw_apply_url.startswith(("https://", "http://")) else ""
+    raw_is_result = data.get("isResultNotice")
+    is_result_notice = bool(raw_is_result) if isinstance(raw_is_result, bool) else bool(fallback.get("is_result_notice", False))
+
     return {
         "category": cat,
         "target_departments": norm_depts,
         "target_grades": norm_grades,
         "deadline_at": deadline_at,
         "required_docs": norm_docs,
+        "events_json": norm_events,
+        "eligibility_json": norm_elig,
+        "apply_url": apply_url,
+        "is_result_notice": is_result_notice,
         "urgency": urg,
         "actionable": actionable,
         "summary": summary,
@@ -164,25 +210,29 @@ def _normalize_llm_payload(data: Dict[str, Any], fallback: Dict[str, Any]) -> Di
 
 async def default_llm_extract(prompt: str) -> str:
     from app.llm.client import llm_client
+    from app.proactive.gpu_gate import batch_llm_slot
 
     parts: List[str] = []
-    async for tok in llm_client.stream_chat(
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "대학 공지사항을 아래 JSON 형식으로만 추출하세요. 설명 문장은 쓰지 마세요.\n"
-                    '{"category":"SCHOLARSHIP|ACADEMIC|EXTRACURRICULAR|JOB|DORM|GENERAL",'
-                    '"targetDepartments":[],"targetGrades":[],"deadlineAt":"ISO8601 또는 null",'
-                    '"requiredDocs":[],"urgency":"HIGH|MEDIUM|LOW","actionable":true,"summary":"한 줄 요약"}'
-                ),
-            },
-            {"role": "user", "content": prompt[:6000]},
-        ],
-        max_tokens=300,
-        temperature=0,
-    ):
-        parts.append(tok)
+    async with batch_llm_slot():
+        async for tok in llm_client.stream_chat(
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "대학 공지사항(본문 및 첨부문서)을 아래 JSON 형식으로만 추출하세요. 설명 문장은 쓰지 마세요.\n"
+                        '{"category":"SCHOLARSHIP|ACADEMIC|EXTRACURRICULAR|JOB|DORM|GENERAL",'
+                        '"targetDepartments":[],"targetGrades":[],"deadlineAt":"ISO8601 또는 null",'
+                        '"requiredDocs":[],"events":[{"kind":"APPLY_START|APPLY_END|EVENT|RESULT","at":"ISO8601","label":"라벨"}],'
+                        '"eligibility":{"minGpa":null,"incomeBracket":null,"enrollmentStatus":null,"raw":""},'
+                        '"applyUrl":"","isResultNotice":false,"urgency":"HIGH|MEDIUM|LOW","actionable":true,"summary":"한 줄 요약"}'
+                    ),
+                },
+                {"role": "user", "content": prompt[:7000]},
+            ],
+            max_tokens=450,
+            temperature=0,
+        ):
+            parts.append(tok)
     return "".join(parts)
 
 
@@ -190,21 +240,25 @@ async def extract_and_cache_notice(
     session: AsyncSession,
     raw: RawNotice,
     llm_fn: Optional[LLMExtractFn] = None,
+    embedder=None,
 ) -> Tuple[NoticeStructuredCache, bool]:
-    """공지를 1회만 구조화해 캐시한다. 반환: (NoticeStructuredCache, cache_hit)."""
+    """공지를 1회 구조화해 캐시한다. content_hash가 달라졌으면 재추출·갱신하고 cache_hit=False를 반환한다."""
     key = compute_notice_key(raw.url, raw.title)
     existing = (
         await session.execute(select(NoticeStructuredCache).where(NoticeStructuredCache.notice_key == key))
     ).scalar_one_or_none()
     if existing is not None:
-        return existing, True
+        incoming_hash = (raw.content_hash or "").strip()
+        if not incoming_hash or incoming_hash == (existing.content_hash or ""):
+            return existing, True
 
     fallback = _heuristic_extract(raw)
     extracted = fallback
 
+    llm_ok = llm_fn is None
     if llm_fn is not None:
         safe_title = sanitize_text(raw.title)
-        safe_body = sanitize_text(raw.body[:4000])
+        safe_body = sanitize_text(raw.body[:6000])
         prompt = f"제목: {safe_title}\n작성부서: {raw.department or ''}\n본문:\n{safe_body}"
         try:
             llm_text = await llm_fn(prompt)
@@ -213,8 +267,43 @@ async def extract_and_cache_notice(
                 parsed = json.loads(match.group(0))
                 if isinstance(parsed, dict):
                     extracted = _normalize_llm_payload(parsed, fallback)
+                    llm_ok = True
         except Exception as exc:
             logger.warning(f"[PROACTIVE] notice LLM extract fallback ({type(exc).__name__})")
+
+    embedding_vec: Optional[List[float]] = None
+    if embedder is not None:
+        try:
+            vecs = await embedder.embed([f"{sanitize_text(raw.title)}\n{extracted['summary']}"])
+            if vecs and isinstance(vecs[0], list):
+                embedding_vec = vecs[0]
+        except Exception as exc:
+            logger.debug(f"[PROACTIVE] notice embedding skipped ({type(exc).__name__})")
+
+    if existing is not None:
+        existing.source = (raw.source or existing.source or "inu_main")[:40]
+        existing.title = sanitize_text(raw.title)[:300]
+        existing.url = (raw.url or existing.url or "").strip()[:600]
+        existing.category = extracted["category"]
+        existing.target_departments = extracted["target_departments"]
+        existing.target_grades = extracted["target_grades"]
+        existing.deadline_at = extracted["deadline_at"]
+        existing.required_docs = extracted["required_docs"]
+        existing.events_json = extracted["events_json"]
+        existing.eligibility_json = extracted["eligibility_json"]
+        existing.apply_url = extracted["apply_url"]
+        if llm_ok:
+            existing.content_hash = (raw.content_hash or "")[:64]
+        existing.is_result_notice = bool(extracted["is_result_notice"])
+        if embedding_vec is not None:
+            existing.embedding = embedding_vec
+        existing.urgency = extracted["urgency"]
+        existing.actionable = bool(extracted.get("actionable", False))
+        existing.summary = extracted["summary"]
+        existing.extracted_at = utcnow()
+        await session.commit()
+        await session.refresh(existing)
+        return existing, False
 
     row = NoticeStructuredCache(
         notice_key=key,
@@ -226,11 +315,25 @@ async def extract_and_cache_notice(
         target_grades=extracted["target_grades"],
         deadline_at=extracted["deadline_at"],
         required_docs=extracted["required_docs"],
+        events_json=extracted["events_json"],
+        eligibility_json=extracted["eligibility_json"],
+        apply_url=extracted["apply_url"],
+        content_hash=(raw.content_hash or "")[:64] if llm_ok else "",
+        is_result_notice=bool(extracted["is_result_notice"]),
+        embedding=embedding_vec,
         urgency=extracted["urgency"],
         actionable=bool(extracted.get("actionable", False)),
         summary=extracted["summary"],
     )
-    session.add(row)
-    await session.commit()
-    await session.refresh(row)
-    return row, False
+    try:
+        async with session.begin_nested():
+            session.add(row)
+            await session.flush()
+        await session.commit()
+        await session.refresh(row)
+        return row, False
+    except IntegrityError:
+        winner = (
+            await session.execute(select(NoticeStructuredCache).where(NoticeStructuredCache.notice_key == key))
+        ).scalar_one()
+        return winner, True

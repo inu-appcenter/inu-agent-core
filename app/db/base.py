@@ -95,6 +95,26 @@ async def init_db(url: Optional[str] = None) -> bool:
                     "ADD COLUMN IF NOT EXISTS actionable BOOLEAN NOT NULL DEFAULT FALSE"
                 )
             )
+            # Stage 1~3 proactive upgrade idempotent schema expansion
+            for stmt in (
+                "ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS campus_snapshot_opt_in BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE agent_messages ADD COLUMN IF NOT EXISTS delivery_status VARCHAR(16) NOT NULL DEFAULT 'DELIVERED'",
+                "ALTER TABLE agent_messages ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ",
+                "ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS source VARCHAR(16) NOT NULL DEFAULT 'MANUAL'",
+                "ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS memory_type VARCHAR(20) NOT NULL DEFAULT 'FACT'",
+                "ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS embedding HALFVEC(1024)",
+                "ALTER TABLE notice_structured_cache ADD COLUMN IF NOT EXISTS events_json JSONB NOT NULL DEFAULT '[]'::jsonb",
+                "ALTER TABLE notice_structured_cache ADD COLUMN IF NOT EXISTS eligibility_json JSONB NOT NULL DEFAULT '{}'::jsonb",
+                "ALTER TABLE notice_structured_cache ADD COLUMN IF NOT EXISTS apply_url VARCHAR(600) NOT NULL DEFAULT ''",
+                "ALTER TABLE notice_structured_cache ADD COLUMN IF NOT EXISTS content_hash VARCHAR(64) NOT NULL DEFAULT ''",
+                "ALTER TABLE notice_structured_cache ADD COLUMN IF NOT EXISTS is_result_notice BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE notice_structured_cache ADD COLUMN IF NOT EXISTS embedding HALFVEC(1024)",
+                "CREATE INDEX IF NOT EXISTS ix_agent_messages_delivery_status ON agent_messages (delivery_status)",
+                "CREATE INDEX IF NOT EXISTS ix_agent_messages_scheduled_for ON agent_messages (scheduled_for)",
+                "CREATE INDEX IF NOT EXISTS idx_notice_cache_embedding_hnsw ON notice_structured_cache USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)",
+                "CREATE INDEX IF NOT EXISTS idx_agent_memories_embedding_hnsw ON agent_memories USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)",
+            ):
+                await conn.execute(text(stmt))
             await conn.execute(
                 text("CREATE INDEX IF NOT EXISTS idx_crawl_pages_title_trgm ON crawl_pages USING GIN (title gin_trgm_ops)")
             )

@@ -1,6 +1,8 @@
-"""선톡 오케스트레이터: 공지 구조화 -> 매칭 -> Quiet Nudge -> 스레드 적재 -> 채널 발송."""
+"""선톡 오케스트레이터: 공지 구조화 -> 매칭 -> Quiet Nudge -> 스레드 적재(즉시/예약) -> 채널 발송."""
 from __future__ import annotations
 
+import asyncio
+import hashlib
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -8,7 +10,10 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
+from app.core.logging import logger
 from app.db.models import (
+    AgentCampusSnapshot,
     AgentDeliveryChannel,
     AgentDeliveryLog,
     AgentMemory,
@@ -16,6 +21,7 @@ from app.db.models import (
     AgentProfile,
     NoticeStructuredCache,
 )
+from app.proactive.briefing_synthesizer import BriefingLLMFn, default_briefing_llm, synthesize_morning_briefing
 from app.proactive.channels import ChannelAdapter, DirectFcmAdapter
 from app.proactive.composer import (
     ComposedProactive,
@@ -24,14 +30,79 @@ from app.proactive.composer import (
     compose_morning_briefing,
     compose_notice_alert,
 )
-from app.proactive.notice_extractor import LLMExtractFn, RawNotice, extract_and_cache_notice
+from app.proactive.notice_extractor import (
+    LLMExtractFn,
+    RawNotice,
+    compute_notice_key,
+    default_llm_extract,
+    extract_and_cache_notice,
+)
 from app.proactive.nudge_guard import BRIEFING_EVENT_PREFIX, KST, evaluate_nudge
 from app.proactive.open_loops import list_upcoming_open_loops, upsert_open_loop_from_notice
+from app.proactive.portal_public_feed import (
+    get_recent_council_notices,
+    get_songdo_weather,
+    get_today_cafeteria,
+    get_upcoming_campus_schedules,
+)
 
 # 단독 앱(inu-agent-app) 직접 FCM 푸시 단일 채널 기준. INTIP/유니돔 푸시는 사용하지 않는다.
 DEFAULT_ADAPTERS: Dict[str, ChannelAdapter] = {
     "AGENT_APP_PUSH": DirectFcmAdapter(),
 }
+_UPDATE_TITLE_MARKERS = ("연장", "변경", "취소", "정정")
+_PUSH_TITLE_MAP = {
+    "MORNING_BRIEF": "아침 브리핑",
+    "TIP": "캠퍼스 활용법",
+    "NOTICE_UPDATE": "일정 변경 안내",
+    "RESULT_ALERT": "결과 발표 안내",
+}
+
+
+def _as_kst(dt: Optional[datetime]) -> datetime:
+    if dt is None:
+        return datetime.now(KST)
+    return dt.astimezone(KST) if dt.tzinfo else dt.replace(tzinfo=KST)
+
+
+def _compute_jittered_delivery_utc(user_id: str, briefing_time: str, now_kst: datetime) -> datetime:
+    """briefing_time 기준 hash(user_id) % jitter 분으로 분산 발송 시각(UTC)을 계산한다."""
+    local = _as_kst(now_kst)
+    parts = (briefing_time or "08:00").split(":")
+    h, m = (int(parts[0]), int(parts[1])) if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() else (8, 0)
+    base = local.replace(hour=h, minute=m, second=0, microsecond=0)
+    jitter_window = max(0, int(settings.PROACTIVE_BRIEFING_JITTER_MINUTES))
+    if jitter_window > 0:
+        bucket = int(hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:8], 16) % jitter_window
+        base = base + timedelta(minutes=bucket - (jitter_window // 2))
+    return base.astimezone(timezone.utc)
+
+
+async def _push_to_user_channels(
+    session: AsyncSession,
+    user_id: str,
+    title: str,
+    body_text: str,
+    message_id: int,
+    adapters: Dict[str, ChannelAdapter],
+) -> str:
+    channels = (
+        await session.execute(
+            select(AgentDeliveryChannel).where(
+                AgentDeliveryChannel.user_id == user_id,
+                AgentDeliveryChannel.enabled.is_(True),
+            )
+        )
+    ).scalars().all()
+    pushed_channel = "IN_APP"
+    for ch in channels:
+        adapter = adapters.get(ch.channel_type)
+        if adapter is None:
+            continue
+        ok = await adapter.send(ch.external_target_id, title, body_text, message_id)
+        if ok:
+            pushed_channel = ch.channel_type
+    return pushed_channel
 
 
 async def _deliver_to_user(
@@ -42,6 +113,8 @@ async def _deliver_to_user(
     composed: ComposedProactive,
     adapters: Dict[str, ChannelAdapter],
     now_kst: datetime,
+    *,
+    scheduled_for_utc: Optional[datetime] = None,
 ) -> tuple[bool, str]:
     decision = await evaluate_nudge(
         session=session,
@@ -54,17 +127,11 @@ async def _deliver_to_user(
     if not decision.allowed:
         return False, decision.reason
 
-    sent_at_utc = (
-        now_kst.astimezone(timezone.utc)
-        if now_kst.tzinfo
-        else now_kst.replace(tzinfo=KST).astimezone(timezone.utc)
-    )
-    # 멀티 워커 중복 발송 방지를 위해 DeliveryLog를 SAVEPOINT 안에서 먼저 선점(INSERT)한다.
-    # IntegrityError 시 전체 session.rollback() 대신 SAVEPOINT만 롤백해 같은 세션의 다른 ORM 객체를 보호한다.
+    sent_at_utc = scheduled_for_utc or _as_kst(now_kst).astimezone(timezone.utc)
     log_entry = AgentDeliveryLog(
         user_id=profile.user_id,
         event_key=event_key,
-        channel_type="IN_APP",
+        channel_type="SCHEDULED" if scheduled_for_utc is not None else "IN_APP",
         sent_at=sent_at_utc,
     )
     try:
@@ -81,6 +148,7 @@ async def _deliver_to_user(
             "알림 빈도를 줄이거나 잠시 꺼드릴 수도 있어요."
         )
 
+    is_scheduled = scheduled_for_utc is not None
     msg = AgentMessage(
         user_id=profile.user_id,
         role="PROACTIVE",
@@ -88,30 +156,27 @@ async def _deliver_to_user(
         content=body_text,
         cards_json=composed.cards or None,
         actions_json=composed.actions or None,
+        delivery_status="SCHEDULED" if is_scheduled else "DELIVERED",
+        scheduled_for=scheduled_for_utc,
     )
     session.add(msg)
-    await session.flush()
-
-    channels = (
-        await session.execute(
-            select(AgentDeliveryChannel).where(
-                AgentDeliveryChannel.user_id == profile.user_id,
-                AgentDeliveryChannel.enabled.is_(True),
-            )
-        )
-    ).scalars().all()
-
-    pushed_channel = "IN_APP"
-    for ch in channels:
-        adapter = adapters.get(ch.channel_type)
-        if adapter is None:
-            continue
-        ok = await adapter.send(ch.external_target_id, composed.title, body_text, msg.id)
-        if ok:
-            pushed_channel = ch.channel_type
-
-    log_entry.channel_type = pushed_channel
     await session.commit()
+    await session.refresh(msg)
+
+    if is_scheduled:
+        return True, "SCHEDULED"
+
+    try:
+        pushed_channel = await _push_to_user_channels(
+            session, profile.user_id, composed.title, body_text, msg.id, adapters
+        )
+    except Exception as exc:
+        logger.warning(f"[PROACTIVE] push failed user={profile.user_id} ({type(exc).__name__})")
+        pushed_channel = "IN_APP"
+
+    if pushed_channel != "IN_APP":
+        log_entry.channel_type = pushed_channel
+        await session.commit()
     return True, pushed_channel
 
 
@@ -122,9 +187,19 @@ async def ingest_and_dispatch_notice(
     llm_fn: Optional[LLMExtractFn] = None,
     knowledge_fn: Optional[KnowledgeFn] = None,
     adapters: Optional[Dict[str, ChannelAdapter]] = None,
+    embedder=None,
 ) -> Dict[str, Any]:
-    now = now_kst or datetime.now(KST)
-    notice, cache_hit = await extract_and_cache_notice(session, raw, llm_fn=llm_fn)
+    now = _as_kst(now_kst)
+    notice_key = compute_notice_key(raw.url, raw.title)
+    existed_before = (
+        await session.execute(
+            select(NoticeStructuredCache.notice_key).where(NoticeStructuredCache.notice_key == notice_key)
+        )
+    ).scalar_one_or_none() is not None
+
+    notice, cache_hit = await extract_and_cache_notice(session, raw, llm_fn=llm_fn, embedder=embedder)
+    is_update = (not cache_hit and existed_before) or any(m in (notice.title or "") for m in _UPDATE_TITLE_MARKERS)
+
     profiles = (
         await session.execute(select(AgentProfile).where(AgentProfile.proactive_opt_in.is_(True)))
     ).scalars().all()
@@ -140,29 +215,259 @@ async def ingest_and_dispatch_notice(
 
     sent = 0
     skipped: Dict[str, int] = {}
+    used_adapters = adapters if adapters is not None else DEFAULT_ADAPTERS
+
     if immediate_users:
         composed = await compose_notice_alert(notice, knowledge_fn=knowledge_fn)
-        event_key = f"notice:{notice.notice_key}"
-        used_adapters = adapters if adapters is not None else DEFAULT_ADAPTERS
+        source_type = "RESULT_ALERT" if notice.is_result_notice else ("NOTICE_UPDATE" if is_update else "NOTICE_ALERT")
+        event_suffix = f":{notice.content_hash[:8]}" if (is_update and notice.content_hash) else ""
+        event_key = f"notice:{notice.notice_key}{event_suffix}"
         for p in immediate_users:
-            await upsert_open_loop_from_notice(session, p.user_id, notice)
-            await session.commit()
-            ok, reason = await _deliver_to_user(
-                session, p, event_key, "NOTICE_ALERT", composed, used_adapters, now
+            try:
+                await upsert_open_loop_from_notice(session, p.user_id, notice)
+                await session.commit()
+                ok, reason = await _deliver_to_user(
+                    session, p, event_key, source_type, composed, used_adapters, now
+                )
+                if ok:
+                    sent += 1
+                else:
+                    skipped[reason] = skipped.get(reason, 0) + 1
+            except Exception as exc:
+                await session.rollback()
+                logger.warning(f"[PROACTIVE] notice deliver failed user={p.user_id} ({type(exc).__name__})")
+                skipped["error"] = skipped.get("error", 0) + 1
+
+    # Stage 2 벡터 역매칭 훅 (모듈이 존재하고 임베딩이 있을 때만 자동 실행)
+    if notice.embedding is not None:
+        try:
+            from app.proactive.vector_matcher import dispatch_vector_matched_notice
+
+            vm_res = await dispatch_vector_matched_notice(
+                session=session,
+                notice=notice,
+                already_sent_user_ids={p.user_id for p in immediate_users},
+                now_kst=now,
+                adapters=used_adapters,
             )
-            if ok:
-                sent += 1
-            else:
-                skipped[reason] = skipped.get(reason, 0) + 1
+            sent += int(vm_res.get("sent", 0))
+        except ImportError:
+            pass
+        except Exception as exc:
+            logger.warning(f"[PROACTIVE] vector match skipped ({type(exc).__name__})")
 
     return {
         "noticeKey": notice.notice_key,
         "cacheHit": cache_hit,
+        "isUpdate": is_update,
         "matched": len(immediate_users),
         "briefingQueued": briefing_only,
         "sent": sent,
         "skipped": skipped,
     }
+
+
+async def _load_user_memories_and_loops(
+    session: AsyncSession,
+    user_id: str,
+    now_kst: datetime,
+) -> tuple[List[str], list]:
+    now_utc = _as_kst(now_kst).astimezone(timezone.utc)
+    mem_rows = (
+        await session.execute(
+            select(AgentMemory)
+            .where(AgentMemory.user_id == user_id)
+            .order_by(AgentMemory.id.desc())
+            .limit(10)
+        )
+    ).scalars().all()
+    user_memories = [
+        m.fact_text
+        for m in mem_rows
+        if m.expires_at is None
+        or (m.expires_at if m.expires_at.tzinfo else m.expires_at.replace(tzinfo=timezone.utc)) > now_utc
+    ][:5]
+    open_loops = await list_upcoming_open_loops(session, user_id, _as_kst(now_kst), limit=4)
+    return user_memories, open_loops
+
+
+async def precompute_morning_briefings(
+    session: AsyncSession,
+    now_kst: Optional[datetime] = None,
+    *,
+    llm_fn: Optional[BriefingLLMFn] = default_briefing_llm,
+    weather: Optional[str] = None,
+    cafeteria: Optional[str] = None,
+    schedules_all: Optional[List[Dict[str, str]]] = None,
+    adapters: Optional[Dict[str, ChannelAdapter]] = None,
+) -> Dict[str, Any]:
+    """새벽 유휴 GPU로 활성 구독자의 아침 브리핑을 사전 생성(SCHEDULED)한다."""
+    now = _as_kst(now_kst)
+    event_key = f"{BRIEFING_EVENT_PREFIX}{now.strftime('%Y-%m-%d')}"
+
+    profiles = (
+        await session.execute(
+            select(AgentProfile).where(
+                AgentProfile.proactive_opt_in.is_(True),
+                AgentProfile.briefing_enabled.is_(True),
+            )
+        )
+    ).scalars().all()
+    if not profiles:
+        return {"targeted": 0, "scheduled": 0, "skipped": {}}
+
+    shared_weather = weather if weather is not None else await get_songdo_weather()
+    shared_cafeteria = cafeteria if cafeteria is not None else await get_today_cafeteria(now)
+    shared_schedules = schedules_all if schedules_all is not None else await get_upcoming_campus_schedules(now, days_ahead=3)
+
+    since = now.astimezone(timezone.utc) - timedelta(days=2)
+    recent_notices = list(
+        (
+            await session.execute(
+                select(NoticeStructuredCache)
+                .where(NoticeStructuredCache.extracted_at >= since)
+                .order_by(NoticeStructuredCache.extracted_at.desc())
+                .limit(40)
+            )
+        ).scalars().all()
+    )
+
+    used_adapters = adapters if adapters is not None else DEFAULT_ADAPTERS
+    scheduled = 0
+    skipped: Dict[str, int] = {}
+    for p in profiles:
+        try:
+            matched_notices = [n for n in recent_notices if classify_delivery_tier(n, p, now) in ("immediate", "briefing")]
+            user_memories, open_loops = await _load_user_memories_and_loops(session, p.user_id, now)
+            snapshot = None
+            if getattr(p, "campus_snapshot_opt_in", False):
+                snapshot = (
+                    await session.execute(select(AgentCampusSnapshot).where(AgentCampusSnapshot.user_id == p.user_id))
+                ).scalar_one_or_none()
+            composed = await synthesize_morning_briefing(
+                p,
+                matched_notices,
+                shared_schedules,
+                shared_weather,
+                now,
+                cafeteria=shared_cafeteria,
+                memories=user_memories,
+                open_loops=open_loops,
+                snapshot=snapshot,
+                llm_fn=llm_fn,
+            )
+            if composed is None:
+                skipped["empty_briefing"] = skipped.get("empty_briefing", 0) + 1
+                continue
+            scheduled_utc = _compute_jittered_delivery_utc(p.user_id, p.briefing_time, now)
+            ok, reason = await _deliver_to_user(
+                session,
+                p,
+                event_key,
+                "MORNING_BRIEF",
+                composed,
+                used_adapters,
+                now,
+                scheduled_for_utc=scheduled_utc,
+            )
+            if ok:
+                scheduled += 1
+            else:
+                skipped[reason] = skipped.get(reason, 0) + 1
+        except Exception as exc:
+            await session.rollback()
+            logger.warning(f"[PROACTIVE] precompute failed user={p.user_id} ({type(exc).__name__})")
+            skipped["error"] = skipped.get("error", 0) + 1
+
+    return {"targeted": len(profiles), "scheduled": scheduled, "skipped": skipped}
+
+
+async def dispatch_scheduled_messages(
+    session: AsyncSession,
+    now_kst: Optional[datetime] = None,
+    *,
+    adapters: Optional[Dict[str, ChannelAdapter]] = None,
+    max_batch: int = 200,
+) -> Dict[str, Any]:
+    """scheduled_for가 도래한 예약 메시지를 원자적으로 점유해 DELIVERED로 전환하고 비동기 배치로 푸시 발송한다."""
+    now = _as_kst(now_kst)
+    now_utc = now.astimezone(timezone.utc)
+    used_adapters = adapters if adapters is not None else DEFAULT_ADAPTERS
+
+    stmt = (
+        select(AgentMessage)
+        .where(
+            AgentMessage.delivery_status == "SCHEDULED",
+            AgentMessage.scheduled_for.is_not(None),
+            AgentMessage.scheduled_for <= now_utc,
+        )
+        .order_by(AgentMessage.scheduled_for.asc())
+        .limit(max_batch)
+    )
+    if session.bind is not None and session.bind.dialect.name == "postgresql":
+        stmt = stmt.with_for_update(skip_locked=True)
+
+    due_rows = list((await session.execute(stmt)).scalars().all())
+    if not due_rows:
+        return {"delivered": 0, "pushed": 0, "cancelled": 0}
+
+    user_ids = list({m.user_id for m in due_rows})
+    prof_rows = (
+        await session.execute(select(AgentProfile).where(AgentProfile.user_id.in_(user_ids)))
+    ).scalars().all()
+    prof_by_uid = {p.user_id: p for p in prof_rows}
+
+    deliver_rows: List[AgentMessage] = []
+    cancelled = 0
+    for msg in due_rows:
+        prof = prof_by_uid.get(msg.user_id)
+        is_allowed = prof is not None and prof.proactive_opt_in and (
+            msg.source_type != "MORNING_BRIEF" or prof.briefing_enabled
+        )
+        if not is_allowed:
+            msg.delivery_status = "CANCELLED"
+            cancelled += 1
+        else:
+            msg.delivery_status = "DELIVERED"
+            deliver_rows.append(msg)
+    await session.commit()
+
+    if not deliver_rows:
+        return {"delivered": 0, "pushed": 0, "cancelled": cancelled}
+
+    deliver_uids = list({m.user_id for m in deliver_rows})
+    ch_rows = (
+        await session.execute(
+            select(AgentDeliveryChannel).where(
+                AgentDeliveryChannel.user_id.in_(deliver_uids),
+                AgentDeliveryChannel.enabled.is_(True),
+            )
+        )
+    ).scalars().all()
+    channels_by_uid: Dict[str, List[AgentDeliveryChannel]] = {}
+    for ch in ch_rows:
+        channels_by_uid.setdefault(ch.user_id, []).append(ch)
+
+    sem = asyncio.Semaphore(20)
+
+    async def _send_one(m: AgentMessage) -> bool:
+        async with sem:
+            sent_any = False
+            title = _PUSH_TITLE_MAP.get(m.source_type, "에이전트 알림")
+            for ch in channels_by_uid.get(m.user_id, []):
+                adapter = used_adapters.get(ch.channel_type)
+                if adapter is None:
+                    continue
+                try:
+                    if await adapter.send(ch.external_target_id, title, m.content[:240], m.id):
+                        sent_any = True
+                except Exception as exc:
+                    logger.warning(f"[PROACTIVE] scheduled push failed msg={m.id} ({type(exc).__name__})")
+            return sent_any
+
+    results = await asyncio.gather(*(_send_one(m) for m in deliver_rows), return_exceptions=False)
+    pushed = sum(1 for r in results if r)
+    return {"delivered": len(deliver_rows), "pushed": pushed, "cancelled": cancelled}
 
 
 async def run_briefings_for_time(
@@ -172,7 +477,8 @@ async def run_briefings_for_time(
     weather: Optional[str] = None,
     adapters: Optional[Dict[str, ChannelAdapter]] = None,
 ) -> Dict[str, Any]:
-    now = (now_kst or datetime.now(KST)).astimezone(KST)
+    """기존 동기 호출 및 테스트 하위 호환용 즉시 브리핑 실행기."""
+    now = _as_kst(now_kst)
     hhmm = now.strftime("%H:%M")
     event_key = f"{BRIEFING_EVENT_PREFIX}{now.strftime('%Y-%m-%d')}"
 
@@ -202,41 +508,48 @@ async def run_briefings_for_time(
     sent = 0
     skipped: Dict[str, int] = {}
     for p in profiles:
-        matched_notices = [n for n in recent_notices if classify_delivery_tier(n, p, now) in ("immediate", "briefing")]
-        user_schedules = (schedules_by_user or {}).get(p.user_id, [])
-        now_utc = now.astimezone(timezone.utc)
-        mem_rows = (
-            await session.execute(
-                select(AgentMemory)
-                .where(AgentMemory.user_id == p.user_id)
-                .order_by(AgentMemory.id.desc())
-                .limit(10)
+        try:
+            matched_notices = [n for n in recent_notices if classify_delivery_tier(n, p, now) in ("immediate", "briefing")]
+            user_schedules = (schedules_by_user or {}).get(p.user_id, [])
+            user_memories, open_loops = await _load_user_memories_and_loops(session, p.user_id, now)
+            composed = compose_morning_briefing(
+                p,
+                matched_notices,
+                user_schedules,
+                weather,
+                now,
+                memories=user_memories,
+                open_loops=open_loops,
             )
-        ).scalars().all()
-        user_memories = [
-            m.fact_text
-            for m in mem_rows
-            if m.expires_at is None or (m.expires_at if m.expires_at.tzinfo else m.expires_at.replace(tzinfo=timezone.utc)) > now_utc
-        ][:5]
-        open_loops = await list_upcoming_open_loops(session, p.user_id, now, limit=3)
-        composed = compose_morning_briefing(
-            p,
-            matched_notices,
-            user_schedules,
-            weather,
-            now,
-            memories=user_memories,
-            open_loops=open_loops,
-        )
-        if composed is None:
-            skipped["empty_briefing"] = skipped.get("empty_briefing", 0) + 1
-            continue
-        ok, reason = await _deliver_to_user(
-            session, p, event_key, "MORNING_BRIEF", composed, used_adapters, now
-        )
-        if ok:
-            sent += 1
-        else:
-            skipped[reason] = skipped.get(reason, 0) + 1
+            if composed is None:
+                skipped["empty_briefing"] = skipped.get("empty_briefing", 0) + 1
+                continue
+            ok, reason = await _deliver_to_user(
+                session, p, event_key, "MORNING_BRIEF", composed, used_adapters, now
+            )
+            if ok:
+                sent += 1
+            else:
+                skipped[reason] = skipped.get(reason, 0) + 1
+        except Exception as exc:
+            await session.rollback()
+            logger.warning(f"[PROACTIVE] briefing failed user={p.user_id} ({type(exc).__name__})")
+            skipped["error"] = skipped.get("error", 0) + 1
 
     return {"time": hhmm, "targeted": len(profiles), "sent": sent, "skipped": skipped}
+
+
+async def poll_council_notices(session: AsyncSession, now_kst: Optional[datetime] = None) -> Dict[str, Any]:
+    """총학생회 최신 공지를 폴링해 선톡 엔진에 투입한다."""
+    notices = await get_recent_council_notices(limit=10)
+    processed = 0
+    sent = 0
+    for raw in notices:
+        try:
+            res = await ingest_and_dispatch_notice(session, raw, now_kst=now_kst, llm_fn=default_llm_extract)
+            processed += 1
+            sent += int(res.get("sent", 0))
+        except Exception as exc:
+            await session.rollback()
+            logger.warning(f"[PROACTIVE] council notice failed ({type(exc).__name__})")
+    return {"processed": processed, "sent": sent}

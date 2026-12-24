@@ -1,4 +1,4 @@
-"""경량 비동기 선톡 스케줄러 (PROACTIVE_SCHEDULER_ENABLED=true일 때만 기동)."""
+"""경량 비동기 선톡 스케줄러 (PROACTIVE_SCHEDULER_ENABLED=true & DB 활성 시 기동)."""
 from __future__ import annotations
 
 import asyncio
@@ -9,12 +9,18 @@ from app.core.config import settings
 from app.core.logging import logger
 from app.db.base import get_sessionmaker, is_db_enabled
 from app.proactive.nudge_guard import KST
-from app.proactive.service import run_briefings_for_time
+from app.proactive.service import (
+    dispatch_scheduled_messages,
+    poll_council_notices,
+    precompute_morning_briefings,
+    run_briefings_for_time,
+)
 
 
 class ProactiveScheduler:
     def __init__(self) -> None:
         self._task: Optional[asyncio.Task[None]] = None
+        self._bg_tasks: set[asyncio.Task[None]] = set()
         self._last_minute: str = ""
 
     def start(self) -> None:
@@ -27,6 +33,8 @@ class ProactiveScheduler:
         logger.info("[PROACTIVE_SCHED] started")
 
     async def stop(self) -> None:
+        for t in list(self._bg_tasks):
+            t.cancel()
         if self._task is None:
             return
         self._task.cancel()
@@ -37,14 +45,19 @@ class ProactiveScheduler:
         self._task = None
         logger.info("[PROACTIVE_SCHED] stopped")
 
-    async def _acquire_tick_lock(self, minute_key: str) -> bool:
-        """멀티 워커 환경에서 같은 분 틱을 한 워커만 실행하도록 Redis SET NX 락을 획득한다."""
+    def _spawn_bg(self, coro, name: str) -> None:
+        task = asyncio.create_task(coro, name=name)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _acquire_tick_lock(self, lock_key: str, ttl_sec: int = 55) -> bool:
+        """멀티 워커 환경에서 같은 틱을 한 워커만 실행하도록 Redis SET NX 락을 획득한다."""
         try:
             from app.core.redis_client import redis_manager
 
-            client = redis_manager.get_client()
+            client = await redis_manager.get_client()
             if client is not None:
-                ok = await client.set(f"proactive:tick:{minute_key}", "1", nx=True, ex=55)
+                ok = await client.set(f"proactive:tick:{lock_key}", "1", nx=True, ex=ttl_sec)
                 return bool(ok)
         except Exception as exc:
             logger.debug(f"[PROACTIVE_SCHED] redis lock unavailable ({type(exc).__name__}), falling back to local")
@@ -60,16 +73,88 @@ class ProactiveScheduler:
                     if await self._acquire_tick_lock(minute_key):
                         sm = get_sessionmaker()
                         if sm is not None:
-                            async with sm() as session:
-                                res = await run_briefings_for_time(session, now_kst=now)
-                                if res.get("sent", 0) > 0:
-                                    logger.info(f"[PROACTIVE_SCHED] briefings {res}")
-                            await self._run_due_jobs(sm, now)
+                            await self._run_minute_tick(sm, now)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning(f"[PROACTIVE_SCHED] tick error ({type(exc).__name__})")
-            await asyncio.sleep(30)
+            await asyncio.sleep(20)
+
+    async def _run_precompute_bg(self, sm, now: datetime) -> None:
+        lock_key = f"precompute:{now.strftime('%Y-%m-%d')}"
+        if not await self._acquire_tick_lock(lock_key, ttl_sec=3600):
+            return
+        try:
+            async with sm() as session:
+                pre = await precompute_morning_briefings(session, now_kst=now)
+                logger.info(f"[PROACTIVE_SCHED] precompute {pre}")
+        except Exception as exc:
+            logger.warning(f"[PROACTIVE_SCHED] precompute error ({type(exc).__name__})")
+
+    async def _run_minute_tick(self, sm, now: datetime) -> None:
+        # 1) 매 분: 예약 발송(SCHEDULED -> DELIVERED + FCM 배치)
+        try:
+            async with sm() as session:
+                disp = await dispatch_scheduled_messages(session, now_kst=now)
+                if disp.get("delivered", 0) > 0:
+                    logger.info(f"[PROACTIVE_SCHED] dispatched scheduled {disp}")
+        except Exception as exc:
+            logger.warning(f"[PROACTIVE_SCHED] dispatch error ({type(exc).__name__})")
+
+        # 2) 새벽 사전 생성 배치 (기본 04:00 KST, 일 1회 백그라운드 태스크)
+        if now.hour == int(settings.PROACTIVE_PRECOMPUTE_HOUR_KST) and now.minute == 0:
+            self._spawn_bg(self._run_precompute_bg(sm, now), name=f"precompute-{now.strftime('%Y%m%d')}")
+
+        # 3) 사전 생성 미적중/신규 가입 유저 보완 즉시 브리핑
+        try:
+            async with sm() as session:
+                res = await run_briefings_for_time(session, now_kst=now)
+                if res.get("sent", 0) > 0:
+                    logger.info(f"[PROACTIVE_SCHED] briefings {res}")
+        except Exception as exc:
+            logger.warning(f"[PROACTIVE_SCHED] briefing error ({type(exc).__name__})")
+
+        # 4) 매 정시: 총학생회 최신 공지 폴링 (백그라운드 태스크)
+        if now.minute == 5:
+            async def _poll():
+                try:
+                    async with sm() as session:
+                        c_res = await poll_council_notices(session, now_kst=now)
+                        if c_res.get("sent", 0) > 0:
+                            logger.info(f"[PROACTIVE_SCHED] council notices {c_res}")
+                except Exception as exc:
+                    logger.warning(f"[PROACTIVE_SCHED] council poll error ({type(exc).__name__})")
+
+            self._spawn_bg(_poll(), name=f"council-poll-{now.strftime('%Y%m%d%H')}")
+
+        # 5) Stage 2: D+1~D+7 활용법 드립 (14:00 KST) & 일요일 03:00 기억 통합
+        if now.hour == 14 and now.minute == 0:
+            try:
+                from app.proactive.drip_tips import run_drip_tips
+
+                async with sm() as session:
+                    tip_res = await run_drip_tips(session, now_kst=now)
+                    if tip_res.get("sent", 0) > 0:
+                        logger.info(f"[PROACTIVE_SCHED] drip tips {tip_res}")
+            except ImportError:
+                pass
+            except Exception as exc:
+                logger.warning(f"[PROACTIVE_SCHED] drip tips error ({type(exc).__name__})")
+
+        if now.weekday() == 6 and now.hour == 3 and now.minute == 0:
+            try:
+                from app.proactive.memory_extractor import consolidate_all_memories
+
+                async with sm() as session:
+                    cons = await consolidate_all_memories(session)
+                    logger.info(f"[PROACTIVE_SCHED] memory consolidate {cons}")
+            except ImportError:
+                pass
+            except Exception as exc:
+                logger.warning(f"[PROACTIVE_SCHED] memory consolidate error ({type(exc).__name__})")
+
+        # 6) 사용자 예약 작업 실행
+        await self._run_due_jobs(sm, now)
 
     @staticmethod
     async def _run_due_jobs(sm, now_kst: datetime) -> None:
@@ -81,22 +166,34 @@ class ProactiveScheduler:
         minute_tag = now_kst.strftime("%Y-%m-%d %H:%M")
         is_weekday = now_kst.weekday() < 5
         async with sm() as session:
-            jobs = (
-                await session.execute(
-                    select(AgentJob).where(AgentJob.enabled.is_(True), AgentJob.target_time == hhmm)
-                )
-            ).scalars().all()
-            for job in jobs:
-                if job.repeat_type == "WEEKDAYS" and not is_weekday:
-                    continue
-                if job.last_run_at is not None:
-                    last_local = job.last_run_at.astimezone(KST) if job.last_run_at.tzinfo else job.last_run_at.replace(tzinfo=KST)
-                    if last_local.strftime("%Y-%m-%d %H:%M") == minute_tag:
+            job_ids = list(
+                (
+                    await session.execute(
+                        select(AgentJob.id).where(AgentJob.enabled.is_(True), AgentJob.target_time == hhmm)
+                    )
+                ).scalars().all()
+            )
+        for job_id in job_ids:
+            try:
+                async with sm() as job_session:
+                    job = (
+                        await job_session.execute(select(AgentJob).where(AgentJob.id == job_id))
+                    ).scalar_one_or_none()
+                    if job is None or not job.enabled:
                         continue
-                try:
-                    await execute_and_record_job(session, job, manual=False)
-                except Exception as exc:
-                    logger.warning(f"[PROACTIVE_SCHED] job={job.id} error ({type(exc).__name__})")
+                    if job.repeat_type == "WEEKDAYS" and not is_weekday:
+                        continue
+                    if job.last_run_at is not None:
+                        last_local = (
+                            job.last_run_at.astimezone(KST)
+                            if job.last_run_at.tzinfo
+                            else job.last_run_at.replace(tzinfo=KST)
+                        )
+                        if last_local.strftime("%Y-%m-%d %H:%M") == minute_tag:
+                            continue
+                    await execute_and_record_job(job_session, job, manual=False)
+            except Exception as exc:
+                logger.warning(f"[PROACTIVE_SCHED] job={job_id} error ({type(exc).__name__})")
 
 
 proactive_scheduler = ProactiveScheduler()

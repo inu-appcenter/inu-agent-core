@@ -35,12 +35,22 @@ _NOISE_TITLE_KEYWORDS = (
     "연혁",
     "faq",
     "자료실",
-    "결과발표",
-    "결과 발표",
-    "합격자 발표",
     "행사 후기",
     "포토갤러리",
 )
+_RESULT_TITLE_KEYWORDS = (
+    "결과발표",
+    "결과 발표",
+    "선발결과",
+    "선발 결과",
+    "합격자 발표",
+    "합격자발표",
+)
+
+
+def is_result_notice_title(title: str) -> bool:
+    low_title = (title or "").strip().lower()
+    return any(k in low_title for k in _RESULT_TITLE_KEYWORDS)
 
 
 def is_proactive_candidate(
@@ -91,8 +101,9 @@ async def dispatch_crawled_notices(
     candidates: Sequence[RawNotice],
     llm_fn: Optional[LLMExtractFn] = None,
     force_enabled: bool = False,
+    embedder=None,
 ) -> Dict[str, int]:
-    """크롤러 커밋 이후 신규 게시글 후보들을 독립 세션으로 선톡 엔진에 전달한다."""
+    """크롤러 커밋 이후 신규·변경 게시글 후보들을 독립 세션으로 선톡 엔진에 전달한다."""
     if not candidates:
         return {"processed": 0, "sent": 0, "errors": 0, "skipped_disabled": 0}
     if not force_enabled and not settings.PROACTIVE_CRAWLER_HOOK_ENABLED:
@@ -110,6 +121,7 @@ async def dispatch_crawled_notices(
                     raw,
                     llm_fn=used_llm,
                     knowledge_fn=_default_knowledge_lookup,
+                    embedder=embedder,
                 )
                 processed += 1
                 sent += int(res.get("sent", 0))

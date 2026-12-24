@@ -19,6 +19,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
+from app.db.crawl_models import HalfVecType
 
 
 def utcnow() -> datetime:
@@ -71,6 +72,9 @@ class AgentUser(Base):
     open_loops: Mapped[List["AgentOpenLoop"]] = relationship(
         back_populates="user", cascade="all, delete-orphan", passive_deletes=True
     )
+    campus_snapshot: Mapped[Optional["AgentCampusSnapshot"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan", passive_deletes=True, uselist=False
+    )
 
 
 class AgentUserIdentity(Base):
@@ -107,6 +111,7 @@ class AgentProfile(Base):
     quiet_end: Mapped[str] = mapped_column(String(5), nullable=False, default="07:30")
     max_daily_proactive: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
     autonomy_level: Mapped[str] = mapped_column(String(24), nullable=False, default="confirm_all")  # confirm_all | auto_safe
+    campus_snapshot_opt_in: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     department: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     admission_year: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     interest_tags: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
@@ -126,6 +131,7 @@ class AgentProfile(Base):
             "quietEnd": self.quiet_end,
             "maxDailyProactive": int(self.max_daily_proactive),
             "autonomyLevel": self.autonomy_level or "confirm_all",
+            "campusSnapshotOptIn": bool(self.campus_snapshot_opt_in),
             "department": self.department,
             "admissionYear": self.admission_year,
             "interestTags": list(self.interest_tags or []),
@@ -154,6 +160,8 @@ class AgentMessage(Base):
     actions_json: Mapped[Optional[List[Dict[str, Any]]]] = mapped_column(JSON, nullable=True)
     feedback: Mapped[str] = mapped_column(String(20), nullable=False, default="NONE")  # NONE | HELPFUL | DISMISSED | MUTE_TOPIC
     read_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivery_status: Mapped[str] = mapped_column(String(16), nullable=False, default="DELIVERED", index=True)  # SCHEDULED | DELIVERED | CANCELLED
+    scheduled_for: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
 
     user: Mapped["AgentUser"] = relationship(back_populates="messages")
@@ -168,6 +176,8 @@ class AgentMessage(Base):
             "actions": self.actions_json if self.actions_json is not None else [],
             "feedback": self.feedback,
             "readAt": self.read_at.isoformat() if self.read_at else None,
+            "deliveryStatus": self.delivery_status or "DELIVERED",
+            "scheduledFor": self.scheduled_for.isoformat() if self.scheduled_for else None,
             "createdAt": self.created_at.isoformat() if self.created_at else None,
         }
 
@@ -183,6 +193,9 @@ class AgentMemory(Base):
     )
     fact_text: Mapped[str] = mapped_column(String(200), nullable=False)
     category: Mapped[str] = mapped_column(String(40), nullable=False, default="general")
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="MANUAL")  # MANUAL | AUTO_CHAT | AUTO_SEARCH
+    memory_type: Mapped[str] = mapped_column(String(20), nullable=False, default="FACT")  # FACT | OPEN_INTENT | PREFERENCE
+    embedding: Mapped[Optional[List[float]]] = mapped_column(HalfVecType(1024), nullable=True)
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
@@ -193,6 +206,8 @@ class AgentMemory(Base):
             "id": self.id,
             "factText": self.fact_text,
             "category": self.category,
+            "source": self.source or "MANUAL",
+            "memoryType": self.memory_type or "FACT",
             "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
             "createdAt": self.created_at.isoformat() if self.created_at else None,
         }
@@ -251,6 +266,12 @@ class NoticeStructuredCache(Base):
     target_grades: Mapped[List[int]] = mapped_column(JSON, nullable=False, default=list)
     deadline_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     required_docs: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    events_json: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    eligibility_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    apply_url: Mapped[str] = mapped_column(String(600), nullable=False, default="")
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    is_result_notice: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    embedding: Mapped[Optional[List[float]]] = mapped_column(HalfVecType(1024), nullable=True)
     urgency: Mapped[str] = mapped_column(String(16), nullable=False, default="MEDIUM", index=True)
     actionable: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -267,6 +288,10 @@ class NoticeStructuredCache(Base):
             "targetGrades": list(self.target_grades or []),
             "deadlineAt": self.deadline_at.isoformat() if self.deadline_at else None,
             "requiredDocs": list(self.required_docs or []),
+            "events": list(self.events_json or []),
+            "eligibility": dict(self.eligibility_json or {}),
+            "applyUrl": self.apply_url or "",
+            "isResultNotice": bool(self.is_result_notice),
             "urgency": self.urgency,
             "actionable": bool(self.actionable),
             "summary": self.summary,
@@ -386,5 +411,33 @@ class AgentOpenLoop(Base):
             "status": self.status,
             "lastRemindedAt": self.last_reminded_at.isoformat() if self.last_reminded_at else None,
             "createdAt": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class AgentCampusSnapshot(Base):
+    """단독 앱 온디바이스에서 동기화한 비민감 학사 요약 스냅샷 (비밀번호·학번·성적 미저장)."""
+
+    __tablename__ = "agent_campus_snapshots"
+
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agent_users.id", ondelete="CASCADE"), primary_key=True
+    )
+    timetable_json: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    lms_tasks_json: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    library_loans_json: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    timetable_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    tasks_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+    user: Mapped["AgentUser"] = relationship(back_populates="campus_snapshot")
+
+    def to_public_dict(self) -> Dict[str, Any]:
+        return {
+            "timetable": list(self.timetable_json or []),
+            "lmsTasks": list(self.lms_tasks_json or []),
+            "libraryLoans": list(self.library_loans_json or []),
+            "timetableSyncedAt": self.timetable_synced_at.isoformat() if self.timetable_synced_at else None,
+            "tasksSyncedAt": self.tasks_synced_at.isoformat() if self.tasks_synced_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
         }
 
