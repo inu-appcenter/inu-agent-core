@@ -36,14 +36,14 @@ async def _ensure_sessionmaker():
     return sm
 
 
-async def build_profile_summary(user_id: Optional[str]) -> str:
-    """인증된 유저의 프로필·활성 장기 기억을 짧은 시스템 보조 컨텍스트 문자열로 만든다."""
+async def load_profile_runtime_context(user_id: Optional[str]) -> Dict[str, str]:
+    """인증된 유저의 프로필 요약 문자열과 자율성 모드(autonomy_level)를 함께 조회한다."""
     if not user_id:
-        return ""
+        return {"summary": "", "autonomy_level": "confirm_all"}
     try:
         sm = await _ensure_sessionmaker()
         if sm is None:
-            return ""
+            return {"summary": "", "autonomy_level": "confirm_all"}
         async with sm() as session:
             prof = (
                 await session.execute(select(AgentProfile).where(AgentProfile.user_id == user_id))
@@ -58,11 +58,14 @@ async def build_profile_summary(user_id: Optional[str]) -> str:
             ).scalars().all()
     except Exception as exc:
         logger.warning(f"[PERSIST] profile summary load failed ({type(exc).__name__})")
-        return ""
+        return {"summary": "", "autonomy_level": "confirm_all"}
 
     now = datetime.now(timezone.utc)
     lines: List[str] = []
+    autonomy_level = "confirm_all"
     if prof is not None:
+        raw_auto = str(prof.autonomy_level or "confirm_all").strip().lower()
+        autonomy_level = raw_auto if raw_auto in ("confirm_all", "auto_safe") else "confirm_all"
         if prof.department:
             lines.append(f"- 학과: {sanitize_text(prof.department)}")
         if prof.admission_year:
@@ -71,6 +74,11 @@ async def build_profile_summary(user_id: Optional[str]) -> str:
             tags = ", ".join(sanitize_text(str(t)) for t in prof.interest_tags[:10])
             if tags:
                 lines.append(f"- 관심 분야: {tags}")
+        brief_state = f"켜짐({prof.briefing_time})" if prof.briefing_enabled else "꺼짐"
+        proactive_state = "켜짐" if prof.proactive_opt_in else "꺼짐"
+        lines.append(
+            f"- 에이전트 설정: 브리핑 {brief_state}, 선톡 {proactive_state}, 자율성 {autonomy_level}"
+        )
     active_facts: List[str] = []
     for m in mems:
         if m.expires_at is not None:
@@ -85,7 +93,16 @@ async def build_profile_summary(user_id: Optional[str]) -> str:
         lines.extend(active_facts)
 
     summary = "\n".join(lines).strip()
-    return summary[:MAX_PROFILE_SUMMARY_CHARS]
+    return {
+        "summary": summary[:MAX_PROFILE_SUMMARY_CHARS],
+        "autonomy_level": autonomy_level,
+    }
+
+
+async def build_profile_summary(user_id: Optional[str]) -> str:
+    """인증된 유저의 프로필·활성 장기 기억을 짧은 시스템 보조 컨텍스트 문자열로 만든다."""
+    ctx = await load_profile_runtime_context(user_id)
+    return ctx["summary"]
 
 
 async def save_agent_message(

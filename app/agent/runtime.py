@@ -27,12 +27,15 @@ from app.agent.confirmation import (
 )
 from app.agent.control_tools import (
     ASK_USER,
+    DISCOVER_TOOLS,
     REQUEST_CONFIRMATION,
+    SELF_SETTINGS_CHANGE_SUMMARY,
     SETTINGS_CHANGE_SUMMARY,
     UPDATE_PLAN,
     call_signature,
     describe_arguments,
     is_mutation_tool,
+    self_settings_change_info,
     settings_change_title,
 )
 from app.agent.dates import today_kst
@@ -513,7 +516,7 @@ class AgentRuntime:
         if not isinstance(args, dict):
             args = {"query": str(args)}
 
-        if name in (UPDATE_PLAN, ASK_USER, REQUEST_CONFIRMATION):
+        if name in (UPDATE_PLAN, ASK_USER, REQUEST_CONFIRMATION, DISCOVER_TOOLS):
             async for ev in self._handle_control_call(task, rt, tc, name, args, outcome):
                 yield ev
             return
@@ -555,11 +558,11 @@ class AgentRuntime:
             self._request_job_confirmation(task, outcome, tc["id"], tool, args)
             return
 
-        if is_mutation_tool(tool, args) and _needs_missing_device(rt, tool):
+        if is_mutation_tool(tool, args, autonomy_level=rt.autonomy_level) and _needs_missing_device(rt, tool):
             outcome.content = _no_device_result()
             return
 
-        if is_mutation_tool(tool, args) and call_signature(tool.name, args) not in task.approved_signatures:
+        if is_mutation_tool(tool, args, autonomy_level=rt.autonomy_level) and call_signature(tool.name, args) not in task.approved_signatures:
             gate_events = self._preflight_mutation_gate(task, rt, tool.name, args, tool, outcome)
             if gate_events is not None:
                 for ev in gate_events:
@@ -567,11 +570,17 @@ class AgentRuntime:
                 return
             rule = getattr(tool, "rule", None)
             settings_title = settings_change_title(tool, args)
+            self_info = self_settings_change_info(tool, args)
+            self_title = self_info[0] if self_info is not None else None
             self._request_confirmation(
                 task, outcome, tc["id"], tool.name, tool.name, args,
-                title=getattr(rule, "title", None) or settings_title or tool.name,
+                title=getattr(rule, "title", None) or settings_title or self_title or tool.name,
                 summary=getattr(rule, "confirmation_message", None)
-                or (SETTINGS_CHANGE_SUMMARY if settings_title else "학교 시스템에 변경 사항이 저장됩니다."),
+                or (
+                    SETTINGS_CHANGE_SUMMARY
+                    if settings_title
+                    else (SELF_SETTINGS_CHANGE_SUMMARY if self_title else "학교 시스템에 변경 사항이 저장됩니다.")
+                ),
                 details=describe_arguments(tool, args),
                 direct=True,
             )
