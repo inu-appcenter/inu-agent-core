@@ -95,6 +95,18 @@ jobs:
             EOF
             chmod 600 .env
 
+            cat > .fcm_sa.json <<'FCM_EOF'
+            ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+            FCM_EOF
+            FCM_JSON="$(tr -d '\r\n' < .fcm_sa.json)"
+            if [ -n "$FCM_JSON" ]; then
+              grep -v '^FIREBASE_SERVICE_ACCOUNT_JSON=' .env > .env.tmp || true
+              mv .env.tmp .env
+              printf "FIREBASE_SERVICE_ACCOUNT_JSON='%s'\n" "$FCM_JSON" >> .env
+              chmod 600 .env
+            fi
+            rm -f .fcm_sa.json
+
             export DOCKERHUB_USERNAME=${{ secrets.USERNAME }}
             export PROJECT_NAME=${{ secrets.PROJECT_NAME }}
             export IMAGE_TAG=latest
