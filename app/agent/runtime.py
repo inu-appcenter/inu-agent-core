@@ -62,7 +62,12 @@ from app.agent.interrupts import (
     resolve_pending_with_message,
 )
 from app.agent.campus_search import SEARCH_CAMPUS_WEB, search_campus_web
-from app.agent.knowledge_search import SEARCH_KNOWLEDGE, search_knowledge
+from app.agent.knowledge_search import (
+    SEARCH_KNOWLEDGE,
+    knowledge_search_enabled,
+    prefetch_knowledge,
+    search_knowledge,
+)
 from app.agent.loop_step import (
     LoopState,
     evaluate_no_tool_guards,
@@ -74,7 +79,13 @@ from app.agent.loop_step import (
 from app.agent.notice_search import SEARCH_NOTICES, search_notices
 from app.agent.output_guard import is_prompt_leak_attempt, sanitize_user_facing_text
 from app.agent.playbook import extract_playbook_from_task, playbook_store
-from app.agent.policy import has_date_reference, is_factual_campus_query, tool_auth_kind
+from app.agent.policy import (
+    has_date_reference,
+    is_factual_campus_query,
+    is_pure_chitchat_or_meta,
+    should_prefetch_knowledge,
+    tool_auth_kind,
+)
 from app.agent.prompts import build_agent_system_prompt
 from app.agent.state import AgentTask, PendingInterrupt, strip_secrets
 from app.agent.store import agent_task_store
@@ -102,6 +113,7 @@ from app.agent.turn_context import (
     _apply_browser_handback,
     _extract_anonymized_academic_context,
     _extract_inuchat_history,
+    _has_prior_turn_evidence,
     _has_user_token,
     _looked_up_this_turn,
     _needs_missing_device,
@@ -385,7 +397,38 @@ class AgentRuntime:
 
     async def _run_loop(self, task: AgentTask, rt: RunContext) -> AsyncGenerator[AgentStreamEvent, None]:
         ls = LoopState()
-        ls.playbook_hint_text = await load_memory_hints(task, self._retrieval_query(task))
+        latest_user = task.latest_user_message()
+        has_prior_evidence = _has_prior_turn_evidence(task)
+        can_prefetch = (
+            not rt.prefetched_knowledge_hit
+            and knowledge_search_enabled()
+            and settings.KNOWLEDGE_PREFETCH_ENABLED
+            and should_prefetch_knowledge(latest_user, has_prior_evidence)
+        )
+        if can_prefetch:
+            hints_text, prefetched_raw = await asyncio.gather(
+                load_memory_hints(task, self._retrieval_query(task)),
+                prefetch_knowledge(
+                    latest_user,
+                    limit=settings.KNOWLEDGE_PREFETCH_LIMIT,
+                    timeout=settings.KNOWLEDGE_PREFETCH_TIMEOUT,
+                    context={"inuchat_history": _extract_inuchat_history(task), "session_id": task.task_id},
+                ),
+            )
+            ls.playbook_hint_text = hints_text
+            if prefetched_raw:
+                rt.prefetched_knowledge = _truncate(prefetched_raw, KNOWLEDGE_RESULT_CHARS)
+                rt.prefetched_knowledge_hit = True
+                rt.used_knowledge = True
+                yield AgentStreamEvent(
+                    event_type="STATUS",
+                    status_id=f"prefetch_{uuid4().hex[:8]}",
+                    status_title="학교 공식 자료 확인 완료",
+                    status_category="INU_AI_KNOWLEDGE",
+                    status_state="completed",
+                )
+        else:
+            ls.playbook_hint_text = await load_memory_hints(task, self._retrieval_query(task))
 
         while True:
             over_budget = (
@@ -413,14 +456,22 @@ class AgentRuntime:
                 weekday_premise_fn=_weekday_premise_note,
                 with_today_weekday_fn=_with_today_weekday,
             )
-            evidence = _turn_evidence(task)
-            followup_hold = not ls.retried_unchecked_no and _user_turn(task) > 1 and not evidence.strip()
+            evidence = _turn_evidence(task, rt)
+            has_evidence = bool(evidence.strip())
+            followup_hold = not ls.retried_unchecked_no and _user_turn(task) > 1 and not has_evidence
             absence_hold = (
                 not ls.checked_absence and _looked_up_this_turn(task)
                 and not _opened_page_this_turn(task) and not _turn_auth_blocked(task)
             )
             guard_hold = declined_pending or is_prompt_leak_attempt(task.latest_user_message())
-            zero_tool_hold = not ls.retried_zero_tool_fact and not evidence.strip() and is_factual_campus_query(task.latest_user_message())
+            zero_tool_hold = (
+                not ls.retried_zero_tool_fact
+                and not has_evidence
+                and (
+                    (settings.DEFAULT_DENY_UNGROUNDED_ENABLED and not is_pure_chitchat_or_meta(task.latest_user_message()))
+                    or is_factual_campus_query(task.latest_user_message())
+                )
+            )
             date_hold = not ls.retried_date_mismatch and has_date_reference(task.latest_user_message())
             hold = followup_hold or absence_hold or guard_hold or zero_tool_hold or date_hold
             review = rt.used_knowledge
@@ -461,6 +512,7 @@ class AgentRuntime:
                     followup_hold=followup_hold, absence_hold=absence_hold,
                     declined_pending=declined_pending, zero_tool_hold=zero_tool_hold, date_hold=date_hold,
                     assign_call_ids_fn=assign_call_ids,
+                    has_prior_evidence=has_prior_evidence,
                 )
                 if should_retry:
                     continue
@@ -484,7 +536,7 @@ class AgentRuntime:
                                        status_category="INU_AI_KNOWLEDGE", status_state="running")
                 draft, shown_lines = content, []
                 task.turn_meta["draft_len"] = len(draft)
-                async for line in self._stream_review(task, draft, shown_lines):
+                async for line in self._stream_review(task, draft, shown_lines, rt=rt):
                     yield AgentStreamEvent(event_type="TOKEN", content=line)
                 if shown_lines:
                     content, streamed_content = "".join(shown_lines).strip(), True
@@ -727,13 +779,24 @@ class AgentRuntime:
     # ------------------------------------------------------------------ #
     # 마무리 및 백그라운드 태스크
     # ------------------------------------------------------------------ #
-    async def _stream_review(self, task: AgentTask, draft: str, shown: List[str]):
-        async for line in stream_review_lines(task, draft, shown, review_tokens_fn=stream_review_tokens):
+    async def _stream_review(self, task: AgentTask, draft: str, shown: List[str], rt: Optional[RunContext] = None):
+        async for line in stream_review_lines(
+            task,
+            draft,
+            shown,
+            review_tokens_fn=stream_review_tokens,
+            extra_evidence=(rt.prefetched_knowledge if rt is not None else ""),
+        ):
             yield line
 
     async def _finalize_without_tools(self, task: AgentTask, rt: RunContext, note: str) -> AsyncGenerator[AgentStreamEvent, None]:
         async for ev in finalize_without_tools_stream(
-            task, self._system_prompt(task, rt), self._prompt_messages(task), note, stream_chat_fn=llm_client.stream_chat,
+            task,
+            self._system_prompt(task, rt),
+            self._prompt_messages(task),
+            note,
+            stream_chat_fn=llm_client.stream_chat,
+            extra_evidence=rt.prefetched_knowledge,
         ):
             yield ev
         async for ev in self._complete(task):
