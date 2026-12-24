@@ -20,6 +20,11 @@ _BBS_BOARD_RE = re.compile(r"/bbs/([A-Za-z0-9_]+)/(\d+)/")
 _ATTACHMENT_EXT_RE = re.compile(r"\.(?:pdf|hwp|hwpx|doc|docx|xls|xlsx|ppt|pptx|zip)(?:[?#]|$)", re.IGNORECASE)
 _ATTACHMENT_MARKER_RE = re.compile(r"(?:download\.do|fileDown|atchFile)", re.IGNORECASE)
 _DATE_RE = re.compile(r"\b(20\d{2})[-./]\s*(0?[1-9]|1[0-2])[-./]\s*(0?[1-9]|[12]\d|3[01])\b")
+_META_REFRESH_URL_RE = re.compile(r"url\s*=\s*['\"]?([^'\"\s;]+)", re.IGNORECASE)
+_JS_REDIRECT_RE = re.compile(
+    r"(?:window\.)?location(?:\.href)?\s*=\s*['\"]([^'\"]+)['\"]|location\.replace\(\s*['\"]([^'\"]+)['\"]\s*\)",
+    re.IGNORECASE,
+)
 _LOGIN_TEXT_RE = re.compile(r"(?:통합로그인|포털\s*로그인|로그인이\s*필요|single\s*sign[- ]?on)", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"[ \t]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
@@ -40,6 +45,7 @@ class ExtractedPage:
     attachments: List[Dict[str, str]] = field(default_factory=list)
     links: List[Tuple[str, str]] = field(default_factory=list)  # (canonical_url, anchor_text)
     rss_urls: List[str] = field(default_factory=list)
+    redirect_url: Optional[str] = None
     is_login_wall: bool = False
 
 
@@ -72,10 +78,17 @@ class _StructuredHtmlParser(HTMLParser):
         self._seen_links: set[str] = set()
         self._seen_attachments: set[str] = set()
         self.has_password_input = False
+        self.meta_redirect: Optional[str] = None
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         t = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "meta" and attr_map.get("http-equiv", "").lower() == "refresh" and not self.meta_redirect:
+            m = _META_REFRESH_URL_RE.search(attr_map.get("content", ""))
+            if m:
+                target = canonicalize_url(urljoin(self.base_url, m.group(1).strip()))
+                if target:
+                    self.meta_redirect = target
         if t in self._IGNORE_TAGS:
             self._ignore_depth += 1
             return
@@ -238,6 +251,18 @@ def extract_page(html: str, url: str) -> ExtractedPage:
     published_at = _extract_published_at(f"{title}\n{body}")
     rss_urls = discover_k2web_rss_urls(html or "", url)
 
+    redirect_url = parser.meta_redirect
+    if not redirect_url and len(body) < 150 and html:
+        js_match = _JS_REDIRECT_RE.search(html)
+        if js_match:
+            raw_target = (js_match.group(1) or js_match.group(2) or "").strip()
+            if raw_target:
+                redirect_url = canonicalize_url(urljoin(url, raw_target))
+
+    links = list(parser.links)
+    if redirect_url and all(existing != redirect_url for existing, _ in links):
+        links.insert(0, (redirect_url, ""))
+
     return ExtractedPage(
         title=title,
         headings=headings,
@@ -245,8 +270,9 @@ def extract_page(html: str, url: str) -> ExtractedPage:
         content_hash=content_hash,
         published_at=published_at,
         attachments=parser.attachments,
-        links=parser.links,
+        links=links,
         rss_urls=rss_urls,
+        redirect_url=redirect_url,
         is_login_wall=is_login_wall,
     )
 

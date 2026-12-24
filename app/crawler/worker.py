@@ -331,6 +331,19 @@ class CrawlerWorker:
                 item.fail_count = 0
                 item.next_crawl_at = now + interval
 
+                if extracted.redirect_url and len(extracted.body_text) < 80:
+                    # K2Web 루트의 "site move" 같은 리다이렉트 스텁은 색인하지 않고 대상 URL을 depth=0(최우선)으로 올린다
+                    await self._enqueue_links(
+                        session,
+                        [(extracted.redirect_url, site.site_name)],
+                        -1 if item.depth == 0 else max(0, item.depth - 1),
+                        all_sites,
+                        site_counts,
+                        known_hosts,
+                    )
+                    processed += 1
+                    continue
+
                 existed_before = (
                     await session.execute(select(CrawlPage.id).where(CrawlPage.url_hash == item.url_hash))
                 ).scalar_one_or_none() is not None

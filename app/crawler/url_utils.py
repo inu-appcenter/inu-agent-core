@@ -163,7 +163,20 @@ def match_site(url: str, sites: Sequence[CrawlSite], *, enabled_only: bool = Tru
             continue
         prefix = (site.path_prefix or "").strip().rstrip("/")
         if prefix:
-            if not (path == prefix or path.startswith(prefix + "/")):
+            matched = path == prefix or path.startswith(prefix + "/")
+            if not matched and prefix.startswith("/sites/"):
+                slug = prefix[len("/sites/") :].strip("/")
+                if slug and "/" not in slug:
+                    matched = (
+                        path == f"/{slug}"
+                        or path.startswith(f"/{slug}/")
+                        or path.startswith(f"/bbs/{slug}/")
+                    )
+            elif not matched:
+                slug = prefix.strip("/")
+                if slug and "/" not in slug:
+                    matched = path.startswith(f"/bbs/{slug}/")
+            if not matched:
                 continue
         if len(prefix) > best_len:
             best = site
