@@ -90,7 +90,8 @@ async def agent_stream(
         f"agent_user={bool(agent_user_id)} msg_len={len(body.message)}"
     )
     stream = agent_runtime.start(body, task_id=body.task_id)
-    if agent_user_id:
+    room_scope = str((body.client_context or {}).get("roomScope") or "TIMELINE").upper()
+    if agent_user_id and room_scope != "CHAT_ROOM":
         stream = wrap_stream_with_persistence(stream, agent_user_id, body.message)
     return create_sse_response(stream, req, log_prefix="[AGENT_API]")
 
@@ -127,7 +128,8 @@ async def agent_resume(
         error_code=body.error_code,
         error_message=body.error_message,
     )
-    if agent_user_id:
+    room_scope = str((ctx or {}).get("roomScope") or "TIMELINE").upper()
+    if agent_user_id and room_scope != "CHAT_ROOM":
         stream = wrap_stream_with_persistence(stream, agent_user_id, body.answer or "")
     return create_sse_response(
         stream,

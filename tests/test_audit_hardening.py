@@ -189,3 +189,64 @@ def test_open_loop_dday_delivery_lock_and_self_throttling(test_app):
             assert cnt == 1
 
     asyncio.run(_run())
+
+
+def test_agent_stream_room_scope_isolation(test_app, monkeypatch):
+    from app.api.v1 import agent as agent_api
+    from app.llm.schemas import AgentStreamEvent
+
+    test_app.include_router(agent_api.router, prefix="/api/v1")
+    called = []
+
+    def _fake_wrap(stream, user_id, msg):
+        called.append((user_id, msg))
+        return stream
+
+    async def _fake_stream(*_args, **_kwargs):
+        yield AgentStreamEvent(event_type="DONE", content="")
+
+    monkeypatch.setattr(agent_api, "wrap_stream_with_persistence", _fake_wrap)
+    monkeypatch.setattr(agent_api.agent_runtime, "start", _fake_stream)
+
+    token, _ = issue_agent_jwt("u-scope-1")
+    headers = {"X-Agent-Auth": token}
+    client = TestClient(test_app)
+
+    # CHAT_ROOM 요청은 영속 타임라인에 저장하지 않음
+    r1 = client.post(
+        "/api/v1/agent/stream",
+        headers=headers,
+        json={"message": "일반 채팅 테스트", "clientContext": {"roomScope": "CHAT_ROOM"}},
+    )
+    assert r1.status_code == 200
+    assert called == []
+
+    # 기본값/TIMELINE 요청은 영속 타임라인에 저장
+    r2 = client.post(
+        "/api/v1/agent/stream",
+        headers=headers,
+        json={"message": "에이전트 타임라인 테스트", "clientContext": {"roomScope": "TIMELINE"}},
+    )
+    assert r2.status_code == 200
+    assert len(called) == 1
+    assert called[0][1] == "에이전트 타임라인 테스트"
+
+    # list_my_messages는 CHAT_ROOM source_type을 제외
+    async def _check_filter():
+        sm = get_sessionmaker()
+        assert sm is not None
+        async with sm() as session:
+            user = AgentUser(identity_hash="hash-room-scope-1", status="ACTIVE")
+            session.add(user)
+            await session.flush()
+            session.add(AgentProfile(user_id=user.id, interest_tags=[], muted_topics=[]))
+            session.add(AgentMessage(user_id=user.id, role="USER", source_type="CHAT_ROOM", content="일반방"))
+            session.add(AgentMessage(user_id=user.id, role="USER", source_type="CHAT", content="타임라인방"))
+            await session.commit()
+            return user.id
+
+    uid = asyncio.run(_check_filter())
+    t2, _ = issue_agent_jwt(uid)
+    res = client.get("/api/v1/me/messages", headers={"X-Agent-Auth": t2})
+    assert res.status_code == 200
+    assert [m["content"] for m in res.json()["messages"]] == ["타임라인방"]
