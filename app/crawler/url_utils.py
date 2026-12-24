@@ -40,6 +40,9 @@ _DENIED_PATH_MARKERS = (
     "/download.php",
     "/download.do",
     "/filedown.do",
+    "/rsslist",
+    "/rss.do",
+    "/rss.xml",
     "/bbs/inu/",  # 본교 대표 공지는 AppCenter-AI-Server 코어 RAG(search_knowledge) 담당
 )
 

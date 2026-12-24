@@ -182,25 +182,79 @@ async def _search_postgres(
 ) -> List[Dict[str, Any]]:
     dim = int(settings.CRAWLER_EMBEDDING_DIM)
     like_patterns = [f"%{t}%" for t in terms[:6]] or [f"%{raw_query}%"]
-    like_clauses = " OR ".join(
-        f"p.title ILIKE :lk{i} OR c.chunk_text ILIKE :lk{i}" for i in range(len(like_patterns))
+    title_like_clauses = " OR ".join(f"p.title ILIKE :lk{i}" for i in range(len(like_patterns)))
+    chunk_like_clauses = " OR ".join(f"c.chunk_text ILIKE :lk{i}" for i in range(len(like_patterns)))
+    title_hits_expr = " + ".join(
+        f"(CASE WHEN p.title ILIKE :lk{i} THEN 1 ELSE 0 END)" for i in range(len(like_patterns))
     )
-    params: Dict[str, Any] = {"q": raw_query, "eq": expanded_query, "k": CANDIDATE_K}
+    chunk_hits_expr = " + ".join(
+        f"(CASE WHEN c.chunk_text ILIKE :lk{i} THEN 1 ELSE 0 END)" for i in range(len(like_patterns))
+    )
+    params: Dict[str, Any] = {
+        "q": raw_query,
+        "eq": expanded_query,
+        "k": CANDIDATE_K,
+        "body_k": CANDIDATE_K * 2,
+    }
     for i, pat in enumerate(like_patterns):
         params[f"lk{i}"] = pat
 
+    # p.title과 c.chunk_text를 단일 OR로 묶으면 GIN 인덱스를 타지 못하므로 CTE UNION ALL로 분리한다.
     kw_sql = text(
         f"""
-        SELECT c.id AS chunk_id, p.id AS page_id, p.site_id, s.site_name,
+        WITH title_hits AS (
+            SELECT p.id AS page_id,
+                   (GREATEST(similarity(p.title, :q), similarity(p.title, :eq)) * 5.0
+                    + ({title_hits_expr}) * 2.0) AS kw_score
+            FROM crawl_pages p
+            JOIN crawl_sites s ON s.site_id = p.site_id
+            WHERE s.enabled = TRUE
+              AND (p.title % :q OR p.title % :eq OR {title_like_clauses})
+            ORDER BY kw_score DESC
+            LIMIT :k
+        ),
+        title_chunks AS (
+            SELECT DISTINCT ON (c.page_id)
+                   c.id AS chunk_id, c.page_id, th.kw_score
+            FROM title_hits th
+            JOIN crawl_chunks c ON c.page_id = th.page_id
+            ORDER BY c.page_id, c.chunk_index ASC
+        ),
+        body_raw AS (
+            SELECT c.id AS chunk_id, c.page_id,
+                   ({chunk_hits_expr})::double precision AS kw_score
+            FROM crawl_chunks c
+            WHERE {chunk_like_clauses}
+            ORDER BY kw_score DESC
+            LIMIT :body_k
+        ),
+        body_chunks AS (
+            SELECT br.chunk_id, br.page_id, br.kw_score
+            FROM body_raw br
+            JOIN crawl_pages p ON p.id = br.page_id
+            JOIN crawl_sites s ON s.site_id = p.site_id
+            WHERE s.enabled = TRUE
+            ORDER BY br.kw_score DESC
+            LIMIT :k
+        ),
+        combined AS (
+            SELECT chunk_id, page_id, kw_score FROM title_chunks
+            UNION ALL
+            SELECT chunk_id, page_id, kw_score FROM body_chunks
+        ),
+        deduped AS (
+            SELECT DISTINCT ON (chunk_id) chunk_id, page_id, kw_score
+            FROM combined
+            ORDER BY chunk_id, kw_score DESC
+        )
+        SELECT d.chunk_id, p.id AS page_id, p.site_id, s.site_name,
                p.title, p.canonical_url AS url, c.chunk_text, p.published_at, p.attachments,
-               (GREATEST(similarity(p.title, :q), similarity(p.title, :eq)) * 5.0
-                + GREATEST(similarity(c.chunk_text, :q), similarity(c.chunk_text, :eq))) AS kw_score
-        FROM crawl_chunks c
-        JOIN crawl_pages p ON p.id = c.page_id
+               d.kw_score
+        FROM deduped d
+        JOIN crawl_chunks c ON c.id = d.chunk_id
+        JOIN crawl_pages p ON p.id = d.page_id
         JOIN crawl_sites s ON s.site_id = p.site_id
-        WHERE s.enabled = TRUE
-          AND (p.title % :q OR c.chunk_text % :q OR p.title % :eq OR {like_clauses})
-        ORDER BY kw_score DESC
+        ORDER BY d.kw_score DESC
         LIMIT :k
         """
     )
@@ -211,18 +265,29 @@ async def _search_postgres(
     if query_vec:
         vec_sql = text(
             f"""
-            SELECT c.id AS chunk_id, p.id AS page_id, p.site_id, s.site_name,
-                   p.title, p.canonical_url AS url, c.chunk_text, p.published_at, p.attachments,
-                   (c.embedding <=> CAST(:vec AS halfvec({dim}))) AS dist
-            FROM crawl_chunks c
-            JOIN crawl_pages p ON p.id = c.page_id
+            WITH top_vec AS (
+                SELECT c.id AS chunk_id, c.page_id, c.chunk_text,
+                       (c.embedding <=> CAST(:vec AS halfvec({dim}))) AS dist
+                FROM crawl_chunks c
+                WHERE c.embedding IS NOT NULL
+                ORDER BY c.embedding <=> CAST(:vec AS halfvec({dim}))
+                LIMIT :vec_k
+            )
+            SELECT tv.chunk_id, p.id AS page_id, p.site_id, s.site_name,
+                   p.title, p.canonical_url AS url, tv.chunk_text, p.published_at, p.attachments,
+                   tv.dist
+            FROM top_vec tv
+            JOIN crawl_pages p ON p.id = tv.page_id
             JOIN crawl_sites s ON s.site_id = p.site_id
-            WHERE s.enabled = TRUE AND c.embedding IS NOT NULL
-            ORDER BY dist ASC
+            WHERE s.enabled = TRUE
+            ORDER BY tv.dist ASC
             LIMIT :k
             """
         )
-        vec_res = await session.execute(vec_sql, {"vec": _format_pg_vector(query_vec), "k": CANDIDATE_K})
+        vec_res = await session.execute(
+            vec_sql,
+            {"vec": _format_pg_vector(query_vec), "k": CANDIDATE_K, "vec_k": CANDIDATE_K * 2},
+        )
         vec_rows = [dict(r) for r in vec_res.mappings().all()]
 
     return _merge_rrf(

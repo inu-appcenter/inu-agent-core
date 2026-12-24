@@ -43,7 +43,16 @@ def test_is_globally_denied_blocks_login_opac_main_bbs_and_binary():
     assert is_globally_denied("https://cse.inu.ac.kr/files/guide.pdf") is True
     assert is_globally_denied("https://sports.inu.ac.kr/bbs/view_image.php?fn=test.jpg") is True
     assert is_globally_denied("https://cse.inu.ac.kr/bbs/cse/412/download.do?file=1") is True
+    assert is_globally_denied("https://www.inu.ac.kr/bbs/inusports/1614/rssList?row=50") is True
+    assert is_globally_denied("https://www.inu.ac.kr/bbs/inusports/1614/rssList.do?row=50") is True
+    assert is_globally_denied("https://cse.inu.ac.kr/bbs/cse/101/rss.do") is True
+    assert is_globally_denied("https://cse.inu.ac.kr/feed/rss.xml") is True
     assert is_globally_denied("https://cse.inu.ac.kr/bbs/cse/101/123/artclView.do") is False
+
+    from app.crawler.rss_lane import normalize_rss_url
+    assert normalize_rss_url("https://www.inu.ac.kr/bbs/inusports/1614/rssList.do?row=50") == (
+        "https://www.inu.ac.kr/bbs/inusports/1614/rssList.do?row=30"
+    )
 
 
 def test_match_site_uses_longest_path_prefix():
