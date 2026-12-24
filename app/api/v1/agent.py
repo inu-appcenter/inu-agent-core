@@ -18,7 +18,7 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.agent.integrations import check_intip_account
-from app.agent.persistence import build_profile_summary, wrap_stream_with_persistence
+from app.agent.persistence import load_profile_runtime_context, wrap_stream_with_persistence
 from app.agent.playbook import playbook_store
 from app.agent.route_memory import route_memory, submit_signal
 from app.agent.runtime import agent_runtime, task_source
@@ -81,9 +81,10 @@ async def agent_stream(
     if agent_user_id:
         body.client_context["agentUserId"] = agent_user_id
         body.client_context["xAgentAuth"] = x_agent_auth or authorization
-        profile_summary = await build_profile_summary(agent_user_id)
-        if profile_summary:
-            body.client_context["agentProfileSummary"] = profile_summary
+        rt_profile = await load_profile_runtime_context(agent_user_id)
+        if rt_profile["summary"]:
+            body.client_context["agentProfileSummary"] = rt_profile["summary"]
+        body.client_context["autonomyLevel"] = rt_profile["autonomy_level"]
 
     logger.info(
         f"[AGENT_API] stream task={body.task_id} client={body.client} "
@@ -111,9 +112,10 @@ async def agent_resume(
     if agent_user_id:
         ctx["agentUserId"] = agent_user_id
         ctx["xAgentAuth"] = x_agent_auth or authorization
-        profile_summary = await build_profile_summary(agent_user_id)
-        if profile_summary:
-            ctx["agentProfileSummary"] = profile_summary
+        rt_profile = await load_profile_runtime_context(agent_user_id)
+        if rt_profile["summary"]:
+            ctx["agentProfileSummary"] = rt_profile["summary"]
+        ctx["autonomyLevel"] = rt_profile["autonomy_level"]
     logger.info(f"[AGENT_API] resume task={body.task_id} kind={body.kind} agent_user={bool(agent_user_id)}")
     stream = agent_runtime.resume(
         body.task_id,

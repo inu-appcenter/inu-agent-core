@@ -10,6 +10,7 @@ from app.agent.browser.controller import BrowserController
 from app.agent.control_tools import (
     ASK_USER,
     CONTROL_TOOL_NAMES,
+    DISCOVER_TOOLS,
     UPDATE_PLAN,
     call_signature,
     normalize_options,
@@ -21,7 +22,7 @@ from app.agent.knowledge_search import SEARCH_KNOWLEDGE, knowledge_search_enable
 from app.agent.notice_search import SEARCH_NOTICES
 from app.agent.observation import enrich_tool_observation
 from app.agent.state import AgentTask, PendingInterrupt
-from app.agent.tool_selector import _closest_mutation_tool, apply_source_tier
+from app.agent.tool_selector import _closest_mutation_tool, _hidden_legacy_tools, apply_source_tier
 from app.agent.turn_context import (
     BROWSER_RESULT_CHARS,
     FULL_LIST_RESULT_CHARS,
@@ -60,6 +61,86 @@ from app.tools.openapi import FULL_LIST_TOOLS
 from app.tools.registry import tool_registry
 
 
+async def _discover_tools(
+    task: AgentTask,
+    args: Dict[str, Any],
+    *,
+    max_results: int = 6,
+    max_pinned: int = 24,
+) -> Dict[str, Any]:
+    """전체 ToolRegistry에서 시맨틱/키워드 매칭으로 도구를 찾아 task.pinned_tools에 편입한다."""
+    query = str(args.get("query") or "").strip()
+    category_filter = str(args.get("category") or "").strip().upper()
+    if not query and not category_filter:
+        return {"query": "", "discovered": [], "note": "검색어(query)를 입력해 주세요."}
+
+    hidden = _hidden_legacy_tools()
+    all_candidates = [
+        t
+        for t in tool_registry.list_tools()
+        if t.name not in hidden and t.name not in CONTROL_TOOL_NAMES
+    ]
+    if category_filter:
+        filtered = [t for t in all_candidates if str(getattr(t, "category", "")).upper() == category_filter]
+        candidates = filtered if filtered else all_candidates
+    else:
+        candidates = all_candidates
+
+    scores: Dict[str, float] = {t.name: 0.0 for t in candidates}
+    if query:
+        try:
+            from app.orchestrator.retriever import tool_retriever
+
+            if tool_retriever.is_indexed:
+                retrieved = await tool_retriever.retrieve(query=query, top_k=8)
+                for rank, t in enumerate(retrieved):
+                    if t.name in scores:
+                        scores[t.name] += max(1.0, 8.0 - rank) * 1.5
+        except Exception as exc:
+            logger.debug(f"[DISCOVER_TOOLS] semantic retrieve skipped: {exc}")
+
+        tokens = [tok.lower() for tok in query.replace(",", " ").replace("/", " ").split() if len(tok) >= 2]
+        if not tokens and len(query) >= 1:
+            tokens = [query.lower()]
+        for t in candidates:
+            haystack = f"{t.name} {t.category} {t.description}".lower()
+            hits = sum(1 for tok in tokens if tok in haystack)
+            if hits:
+                scores[t.name] += hits * 3.0
+                if any(tok in t.name.lower() for tok in tokens):
+                    scores[t.name] += 2.0
+    else:
+        for t in candidates:
+            scores[t.name] += 1.0
+
+    ranked = sorted(
+        (t for t in candidates if scores.get(t.name, 0.0) > 0.0),
+        key=lambda t: (-scores[t.name], t.name),
+    )[:max_results]
+
+    for t in ranked:
+        if t.name in task.pinned_tools:
+            task.pinned_tools.remove(t.name)
+        task.pinned_tools.append(t.name)
+    if len(task.pinned_tools) > max_pinned:
+        task.pinned_tools = task.pinned_tools[-max_pinned:]
+
+    discovered = [
+        {
+            "name": t.name,
+            "category": t.category,
+            "description": str(t.description or "")[:180],
+        }
+        for t in ranked
+    ]
+    note = (
+        "발견된 도구는 다음 단계에서 바로 호출할 수 있습니다."
+        if discovered
+        else "일치하는 추가 도구가 없습니다. 기존 도구나 브라우저(browser_open)를 활용하세요."
+    )
+    return {"query": query, "discovered": discovered, "note": note}
+
+
 async def handle_control_call(
     task: AgentTask,
     rt: RunContext,
@@ -73,7 +154,12 @@ async def handle_control_call(
     execute_browser_fn: Callable[..., AsyncGenerator[AgentStreamEvent, None]],
     request_confirmation_fn: Callable[..., None],
 ) -> AsyncGenerator[AgentStreamEvent, None]:
-    """update_plan, ask_user, request_confirmation 제어 도구를 처리한다."""
+    """update_plan, ask_user, request_confirmation, discover_tools 제어 도구를 처리한다."""
+    if name == DISCOVER_TOOLS:
+        res = await _discover_tools(task, args)
+        outcome.content = json.dumps(res, ensure_ascii=False)
+        return
+
     if name == UPDATE_PLAN:
         items = normalize_plan(args.get("items"))
         task.plan = [PlanItemPayload(**it) for it in items]

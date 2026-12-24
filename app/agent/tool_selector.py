@@ -76,6 +76,20 @@ _INTENT_TOOL_MAP = {
         "action_daily_brief",
         "action_my_settings",
     ],
+    ("에이전트 브리핑", "브리핑", "선톡", "방해금지", "에이전트 설정", "자율성", "자율 모드", "관심사", "관심 태그", "뮤트"): [
+        "manage_agent_profile",
+        "action_daily_brief",
+    ],
+    ("기억해", "기억 목록", "잊어", "장기 기억", "내 기억"): [
+        "manage_agent_memory",
+    ],
+    ("마감 항목", "열린 마감", "마감 정리", "오픈 루프"): [
+        "manage_agent_open_loops",
+    ],
+    ("예약 작업", "예약 목록", "예약 취소", "예약 꺼", "자동 알림 목록"): [
+        "manage_agent_jobs",
+        "schedule_agent_job",
+    ],
     ("키워드", "공지 알림"): ["action_notice_keyword", "action_my_settings"],
     ("자리 나면", "빈자리", "취소표", "감시", "스나이퍼"): ["campus_seat_sniper_and_watch"],
     ("날씨", "미세먼지", "기온", "강수", "초미세먼지"): ["api_weather"],
@@ -283,7 +297,7 @@ async def select_tools_for_turn(task: AgentTask, rt: RunContext, *, retriever: A
                 if alias not in hidden:
                     add(tool_registry.get_tool(alias))
 
-    for name in task.pinned_tools:
+    for name in reversed(task.pinned_tools):
         add(tool_registry.get_tool(name))
 
     try:

@@ -16,7 +16,8 @@ from app.tools.base import BaseTool
 ASK_USER = "ask_user"
 UPDATE_PLAN = "update_plan"
 REQUEST_CONFIRMATION = "request_confirmation"
-CONTROL_TOOL_NAMES = {ASK_USER, UPDATE_PLAN, REQUEST_CONFIRMATION}
+DISCOVER_TOOLS = "discover_tools"
+CONTROL_TOOL_NAMES = {ASK_USER, UPDATE_PLAN, REQUEST_CONFIRMATION, DISCOVER_TOOLS}
 
 MAX_OPTIONS = 6
 MAX_PLAN_ITEMS = 10
@@ -110,6 +111,32 @@ def control_tool_schemas() -> List[Dict[str, Any]]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": DISCOVER_TOOLS,
+                "description": (
+                    "현재 제공된 도구 목록에 원하는 기능(예: 에이전트 브리핑/선톡 설정, 장기 기억, "
+                    "미해결 마감 항목, 예약 작업, 도서관, 포털, 생활원, 공지 등)이 없을 때 "
+                    "전체 도구 목록에서 필요한 도구를 검색해 활성화합니다. "
+                    "활성화된 도구는 다음 단계에서 바로 호출할 수 있습니다."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "찾으려는 기능 설명 또는 키워드 (예: '에이전트 브리핑 끄기', '장기 기억 삭제')",
+                        },
+                        "category": {
+                            "type": "string",
+                            "description": "선택적 카테고리 필터 (예: AGENT_SELF, REMINDER, PORTAL, LIBRARY)",
+                        },
+                    },
+                    "required": ["query"],
+                },
+            },
+        },
     ]
 
 
@@ -132,6 +159,54 @@ SETTINGS_CHANGE_TOOLS: Dict[str, Tuple[Callable[[Dict[str, Any]], bool], str]] =
     "api_action_campus_watch": (lambda a: _action_of(a, "LIST") != "LIST", "도서관 빈자리 감시 변경"),
 }
 SETTINGS_CHANGE_SUMMARY = "인팁 계정의 알림 설정이 바뀝니다."
+SELF_SETTINGS_CHANGE_SUMMARY = "에이전트 개인 설정이 바뀝니다."
+
+# 에이전트 자체 DB를 변경하는 도구: (변경 여부 판별 함수, 승인 카드 제목, always_confirm 여부)
+# always_confirm=False인 저위험 항목은 autonomy_level=="auto_safe"일 때 승인 없이 실행된다.
+SELF_SETTINGS_CHANGE_TOOLS: Dict[str, Tuple[Callable[[Dict[str, Any]], bool], Callable[[Dict[str, Any]], str], bool]] = {
+    "manage_agent_profile": (
+        lambda a: _action_of(a, "GET") != "GET",
+        lambda a: "에이전트 설정 변경",
+        False,
+    ),
+    "manage_agent_memory": (
+        lambda a: _action_of(a, "LIST") != "LIST",
+        lambda a: "장기 기억 전체 삭제" if _action_of(a, "LIST") == "CLEAR" else "장기 기억 변경",
+        False,
+    ),
+    "manage_agent_open_loops": (
+        lambda a: _action_of(a, "LIST") != "LIST",
+        lambda a: "마감 항목 상태 변경",
+        False,
+    ),
+    "manage_agent_jobs": (
+        lambda a: _action_of(a, "LIST") in ("TOGGLE", "DELETE"),
+        lambda a: "예약 작업 삭제" if _action_of(a, "LIST") == "DELETE" else "예약 작업 상태 변경",
+        False,
+    ),
+}
+
+_ALWAYS_CONFIRM_SELF_ACTIONS = {
+    ("manage_agent_memory", "CLEAR"),
+    ("manage_agent_jobs", "DELETE"),
+}
+
+
+def self_settings_change_info(
+    tool: BaseTool, arguments: Optional[Dict[str, Any]]
+) -> Optional[Tuple[str, bool]]:
+    """에이전트 자체 설정을 바꾸는 호출이면 (승인 카드 제목, always_confirm 여부), 아니면 None."""
+    name = getattr(tool, "name", "")
+    entry = SELF_SETTINGS_CHANGE_TOOLS.get(name)
+    if entry is None:
+        return None
+    args = dict(arguments or {})
+    changes, title_fn, base_always = entry
+    if not changes(args):
+        return None
+    action = _action_of(args, "")
+    always_confirm = base_always or ((name, action) in _ALWAYS_CONFIRM_SELF_ACTIONS)
+    return title_fn(args), always_confirm
 
 
 def settings_change_title(tool: BaseTool, arguments: Optional[Dict[str, Any]]) -> Optional[str]:
@@ -143,13 +218,22 @@ def settings_change_title(tool: BaseTool, arguments: Optional[Dict[str, Any]]) -
     return title if changes(dict(arguments or {})) else None
 
 
-def is_mutation_tool(tool: BaseTool, arguments: Optional[Dict[str, Any]] = None) -> bool:
-    """학교 시스템이나 인팁 설정을 바꾸는 호출인지 (승인 없이 실행 금지)."""
+def is_mutation_tool(
+    tool: BaseTool,
+    arguments: Optional[Dict[str, Any]] = None,
+    *,
+    autonomy_level: str = "confirm_all",
+) -> bool:
+    """학교 시스템이나 설정을 바꾸는 호출인지 (승인 필요 여부)."""
     if isinstance(tool, ClientActionTool):
         rule = tool.rule
         return rule.action_type == "MUTATION" or bool(rule.requires_confirmation)
     if settings_change_title(tool, arguments) is not None:
         return True
+    self_info = self_settings_change_info(tool, arguments)
+    if self_info is not None:
+        _, always_confirm = self_info
+        return True if always_confirm else (autonomy_level != "auto_safe")
     return bool(getattr(tool, "requires_confirmation", False))
 
 
@@ -178,13 +262,41 @@ ARGUMENT_LABELS = {
     "category": "카테고리",
     "targetType": "공지 범위",
     "scope": "일정 범위",
+    "briefingEnabled": "브리핑 상태",
+    "briefingTime": "브리핑 시각",
+    "proactiveOptIn": "선톡 수신",
+    "quietStart": "방해금지 시작",
+    "quietEnd": "방해금지 종료",
+    "maxDailyProactive": "하루 최대 선톡",
+    "autonomyLevel": "자율 실행 모드",
+    "campusSnapshotOptIn": "캠퍼스 스냅샷 동의",
+    "department": "학과",
+    "admissionYear": "입학년도",
+    "interestTags": "관심 분야",
+    "addInterestTags": "관심 분야 추가",
+    "removeInterestTags": "관심 분야 제거",
+    "mutedTopics": "뮤트 주제",
+    "addMutedTopics": "뮤트 주제 추가",
+    "removeMutedTopics": "뮤트 주제 제거",
+    "factText": "기억 내용",
+    "memoryId": "기억 ID",
+    "loopId": "마감 항목 ID",
+    "jobId": "예약 작업 ID",
+    "status": "상태",
 }
 # 승인 카드에 보여줄 사람이 읽는 값 매핑
 VALUE_LABELS = {
     "CREATE": "생성",
+    "UPDATE": "변경",
     "DELETE": "삭제",
+    "CLEAR": "전체 삭제",
+    "UPDATE_STATUS": "상태 변경",
     "TOGGLE": "켜기/끄기",
     "ADD": "추가",
+    "DONE": "완료",
+    "DISMISSED": "무시",
+    "auto_safe": "저위험 자동 실행",
+    "confirm_all": "항상 확인",
     "ONCE": "1회",
     "WEEKDAYS": "평일",
     "EVERYDAY": "매일",

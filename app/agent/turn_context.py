@@ -73,6 +73,7 @@ class RunContext:
     started_at: float = field(default_factory=time.monotonic)
     offered_tools: set = field(default_factory=set)
     used_knowledge: bool = False
+    autonomy_level: str = "confirm_all"
 
 
 @dataclass
@@ -99,6 +100,8 @@ def build_run_context(client: str, client_context: Optional[Dict[str, Any]], que
     caps = {str(c) for c in raw_caps} if isinstance(raw_caps, (list, tuple, set)) else set()
     supports_browser_actions = bool(ctx.get("browserActions")) or ("browser_action" in caps)
     token = _extract_token(ctx)
+    raw_auto = str(ctx.get("autonomyLevel") or "confirm_all").strip().lower()
+    autonomy_level = raw_auto if raw_auto in ("confirm_all", "auto_safe") else "confirm_all"
     return RunContext(
         client=client,
         client_context=ctx,
@@ -119,6 +122,7 @@ def build_run_context(client: str, client_context: Optional[Dict[str, Any]], que
             snapshot=has_runner,
             is_app=is_app,
         ),
+        autonomy_level=autonomy_level,
     )
 
 
