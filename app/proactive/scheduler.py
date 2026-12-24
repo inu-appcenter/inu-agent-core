@@ -158,18 +158,45 @@ class ProactiveScheduler:
 
     @staticmethod
     async def _run_due_jobs(sm, now_kst: datetime) -> None:
-        from sqlalchemy import select
+        from datetime import timedelta, timezone
+        from sqlalchemy import or_, select
         from app.api.v1.jobs import execute_and_record_job
         from app.db.models import AgentJob
 
         hhmm = now_kst.strftime("%H:%M")
         minute_tag = now_kst.strftime("%Y-%m-%d %H:%M")
-        is_weekday = now_kst.weekday() < 5
+        now_utc = now_kst.astimezone(timezone.utc)
+        weekday_idx = now_kst.weekday()  # 0=월..6=일
+        is_weekday = weekday_idx < 5
         async with sm() as session:
+            # 1) 만료된 활성 작업(SERVER/DEVICE 공통) 자동 종료
+            expired_rows = (
+                await session.execute(
+                    select(AgentJob).where(
+                        AgentJob.enabled.is_(True),
+                        AgentJob.expires_at.is_not(None),
+                        AgentJob.expires_at <= now_utc,
+                    )
+                )
+            ).scalars().all()
+            if expired_rows:
+                for ex in expired_rows:
+                    ex.enabled = False
+                    ex.last_status = "EXPIRED"
+                await session.commit()
+
+            # 2) SERVER 실행 대상 작업만 조회 (DEVICE는 단말기 워커가 풀링)
             job_ids = list(
                 (
                     await session.execute(
-                        select(AgentJob.id).where(AgentJob.enabled.is_(True), AgentJob.target_time == hhmm)
+                        select(AgentJob.id).where(
+                            AgentJob.enabled.is_(True),
+                            AgentJob.execution_side == "SERVER",
+                            or_(
+                                AgentJob.repeat_type == "INTERVAL",
+                                AgentJob.target_time == hhmm,
+                            ),
+                        )
                     )
                 ).scalars().all()
             )
@@ -179,11 +206,25 @@ class ProactiveScheduler:
                     job = (
                         await job_session.execute(select(AgentJob).where(AgentJob.id == job_id))
                     ).scalar_one_or_none()
-                    if job is None or not job.enabled:
+                    if job is None or not job.enabled or job.execution_side != "SERVER":
                         continue
                     if job.repeat_type == "WEEKDAYS" and not is_weekday:
                         continue
-                    if job.last_run_at is not None:
+                    if job.repeat_type == "WEEKLY":
+                        days = [int(d) for d in (job.weekdays_json or []) if isinstance(d, (int, str)) and str(d).isdigit()]
+                        if weekday_idx not in days:
+                            continue
+                    if job.repeat_type == "INTERVAL":
+                        interval_min = max(15, int(job.interval_minutes or 60))
+                        if job.last_run_at is not None:
+                            last_utc = (
+                                job.last_run_at.astimezone(timezone.utc)
+                                if job.last_run_at.tzinfo
+                                else job.last_run_at.replace(tzinfo=timezone.utc)
+                            )
+                            if (now_utc - last_utc) < timedelta(minutes=interval_min):
+                                continue
+                    elif job.last_run_at is not None:
                         last_local = (
                             job.last_run_at.astimezone(KST)
                             if job.last_run_at.tzinfo

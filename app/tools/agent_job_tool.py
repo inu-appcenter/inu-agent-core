@@ -7,11 +7,22 @@
 """
 import json
 import re
-from typing import Any, Dict, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
 
 import httpx
 
-from app.agent.jobs.recipe import MAX_JOBS_PER_MEMBER, TARGET_TOOL, RecipeError, validate_recipe
+from app.agent.jobs.recipe import (
+    DEVICE_SAFE_ACTIONS,
+    MAX_JOBS_PER_MEMBER,
+    TARGET_TOOL,
+    Recipe,
+    RecipeCondition,
+    RecipeError,
+    RecipeStep,
+    is_device_action_safe,
+    validate_recipe,
+)
 from app.core.config import settings
 from app.core.logging import logger
 from app.tools.base import BaseTool
@@ -22,8 +33,8 @@ JOB_ROUTE = "/mypage/notification/daily-brief?tab=agent"
 _TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 # 예약 의도: 이런 말이 있으면 이 도구를 함께 내놓는다
 SCHEDULE_INTENT_RE = re.compile(
-    r"(매일|매주|평일|주말마다|아침마다|저녁마다|날마다|\d+\s*시(에|마다)|정기적으로|주기적으로).{0,40}(알려|확인|체크|챙겨|보내)"
-    r"|(새\s*(글|공지)|올라오면|생기면|있으면).{0,15}알려"
+    r"(매일|매주|평일|주말마다|아침마다|저녁마다|날마다|\d+\s*(시|분)(에|마다)|정기적으로|주기적으로).{0,40}(알려|확인|체크|챙겨|보내)"
+    r"|(새\s*(글|공지|과제|성적)|올라오면|생기면|있으면|나오면|바뀌면|뜨면|나면).{0,15}알려"
 )
 
 
@@ -94,29 +105,54 @@ class ScheduleAgentJobTool(BaseTool):
         self.name = SCHEDULE_AGENT_JOB
         self.category = "REMINDER"
         self.description = (
-            "정해진 시각마다 서버가 대신 확인하고 조건이 맞을 때만 푸시로 알리는 '예약 작업'을 만듭니다. "
-            "기존 알림이 못 하는 일에만 씁니다: 공지 게시판이 아닌 학교 웹페이지 감시, '나한테 해당되는 것만' 같은 AI 판단 조건, "
-            "여러 정보 조합이나 정기 요약, 키워드 알림이 다루지 않는 게시판(총학생회 공지 등). "
-            "다른 요청은 기존 도구로: 학교·학과 공지 키워드가 올라오면 → action_notice_keyword(즉시 발송), "
-            "도서관 자리·스터디룸 나면 → campus_seat_sniper_and_watch, 학식·날씨·버스를 정해진 시각에 매번 → action_manage_reminder, "
-            "오늘 일정·시간표 아침 요약 → action_daily_brief. "
-            "반드시 먼저 공개 조회 도구(search_notices 등)로 지금 한 번 확인해 결과를 보여 준 뒤 부르세요. "
-            "서버가 이번에 성공한 조회를 그대로 다시 실행하므로 확인 방법은 따로 적지 않습니다. "
-            "포털 성적·개인 기록 확인은 아직 예약할 수 없습니다."
+            "정해진 시각·주기마다 서버 또는 사용자 기기(앱)가 대신 확인하고 조건이 맞을 때만 푸시로 알리는 '범용 감시·루틴'을 만듭니다. "
+            "공개 감시(SERVER): 공지, 학교 웹페이지, 도서관 열람실 빈자리, 학식·날씨·정기 요약. "
+            "개인 기기 감시(DEVICE, Zero-Credential): executionSide='DEVICE'와 deviceActionId("
+            + ", ".join(sorted(DEVICE_SAFE_ACTIONS))
+            + ")를 지정해 포털 성적·장학금·등록금·시간표, LMS 과제·강좌, 도서관 대출·좌석을 단말기에서 안전하게 감시할 수 있습니다. "
+            "읽기 전용(QUERY) 작업만 등록할 수 있습니다."
         )
         self.parameters_schema = {
             "type": "object",
             "properties": {
-                "goal": {"type": "string", "description": "작업 목표 한 문장. 예: '장학 공지 중 새 글이 있으면 알려줘'"},
-                "targetTime": {"type": "string", "description": "실행 시각 HH:mm (예: '08:00')"},
-                "repeatType": {"type": "string", "enum": ["EVERYDAY", "WEEKDAYS"], "description": "반복(기본 EVERYDAY)"},
+                "goal": {"type": "string", "description": "작업 목표 한 문장. 예: '포탈에 이번 학기 성적 나오면 알려줘'"},
+                "targetTime": {"type": "string", "description": "실행 시각 HH:mm (INTERVAL일 때는 생략 가능)"},
+                "repeatType": {
+                    "type": "string",
+                    "enum": ["EVERYDAY", "WEEKDAYS", "WEEKLY", "INTERVAL", "ONCE"],
+                    "description": "반복(기본 EVERYDAY). 주기 감시는 INTERVAL, 특정 요일은 WEEKLY, 1회 감시는 ONCE",
+                },
+                "weekdays": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 0, "maximum": 6},
+                    "description": "WEEKLY일 때 실행 요일 목록 (0=월 .. 6=일)",
+                },
+                "intervalMinutes": {
+                    "type": "integer",
+                    "minimum": 15,
+                    "maximum": 1440,
+                    "description": "INTERVAL일 때 확인 주기(분, 최소 15)",
+                },
+                "oneShot": {"type": "boolean", "description": "조건이 한 번 충족되면 자동으로 감시를 끝낼지 여부"},
+                "ttlDays": {"type": "integer", "minimum": 1, "maximum": 30, "description": "감시 자동 만료 기간(일, 기본 14일)"},
+                "executionSide": {
+                    "type": "string",
+                    "enum": ["SERVER", "DEVICE"],
+                    "description": "공개 정보는 SERVER, 포털·LMS·개인 도서관은 DEVICE",
+                },
+                "deviceActionId": {
+                    "type": "string",
+                    "enum": sorted(DEVICE_SAFE_ACTIONS),
+                    "description": "executionSide='DEVICE'일 때 실행할 읽기 전용 액션 ID",
+                },
                 "condition": {
-                    "type": "string", "enum": ["new_items", "nonempty", "always", "llm_check"],
-                    "description": "알릴 조건. new_items: 처음 보는 글만(기본), nonempty: 결과가 있으면, always: 매번, llm_check: conditionQuestion이 '예'일 때",
+                    "type": "string",
+                    "enum": ["new_items", "nonempty", "always", "llm_check", "count_increase"],
+                    "description": "알릴 조건. new_items: 처음 보는 항목, count_increase: 개수 증가(성적 등록 등), nonempty: 결과 있음, always: 매번, llm_check: AI 조건 판정",
                 },
                 "conditionQuestion": {"type": "string", "description": "llm_check일 때 판정 질문"},
             },
-            "required": ["goal", "targetTime"],
+            "required": ["goal"],
         }
 
     def get_schema(self) -> Dict[str, Any]:
@@ -124,23 +160,76 @@ class ScheduleAgentJobTool(BaseTool):
             "name": self.name, "description": self.description, "parameters": self.parameters_schema}}
 
     async def execute(self, arguments: Dict[str, Any], context: Dict[str, Any]) -> Any:
+        execution_side = str(arguments.get("executionSide") or "SERVER").strip().upper()
+        if execution_side not in ("SERVER", "DEVICE"):
+            execution_side = "SERVER"
+        device_action_id = str(arguments.get("deviceActionId") or "").strip().upper()
+        raw_recipe = arguments.get("recipe")
+        goal_text = str(arguments.get("goal") or "").strip()[:200]
+        cond_type = str(arguments.get("condition") or ("count_increase" if "GRADE" in device_action_id else "new_items")).strip()
+        if cond_type not in ("always", "new_items", "nonempty", "llm_check", "count_increase"):
+            cond_type = "new_items"
+        cond_question = str(arguments.get("conditionQuestion") or "").strip()[:200]
+
+        if raw_recipe is None and execution_side == "DEVICE":
+            if not is_device_action_safe(device_action_id):
+                return {"error": f"지원하지 않거나 변경 작업(MUTATION)인 기기 감시 도구입니다: {device_action_id or '미지정'}"}
+            raw_recipe = Recipe(
+                execution_side="DEVICE",
+                goal=goal_text or f"{device_action_id} 감시",
+                steps=[RecipeStep(tool=device_action_id, args={})],
+                condition=RecipeCondition(type=cond_type, question=cond_question),
+                fallback="none",
+            ).model_dump()
+
         try:
-            recipe = validate_recipe(arguments.get("recipe"))
+            recipe = validate_recipe(raw_recipe)
         except RecipeError as e:
             return {"error": f"예약 작업을 만들 수 없습니다: {e}"}
-        target_time = str(arguments.get("targetTime") or "").strip()
-        m = _TIME_RE.match(target_time)
-        if not m:
-            return {"error": "실행 시각(targetTime)을 HH:mm으로 주세요."}
-        target_time = f"{int(m.group(1)):02d}:{m.group(2)}"
-        repeat = str(arguments.get("repeatType") or "EVERYDAY").upper()
-        if repeat not in ("EVERYDAY", "WEEKDAYS"):
-            return {
-                "error": f"예약 작업의 반복 주기 '{repeat}'는 지원되지 않습니다.",
-                "note": "예약 작업은 '매일(EVERYDAY)'과 '평일(WEEKDAYS)'만 지원합니다. 특정 요일(예: 매주 월요일)이나 1회성 예약은 지원되지 않음을 솔직히 안내하고, 매일 또는 평일로 대신 설정할지 물어보세요.",
-            }
 
-        # 자체 에이전트 유저 ID가 있으면 inu-portal-server 대신 자체 agent_jobs 테이블에 저장한다.
+        execution_side = recipe.execution_side
+        repeat = str(arguments.get("repeatType") or ("INTERVAL" if execution_side == "DEVICE" else "EVERYDAY")).upper()
+        if repeat not in ("EVERYDAY", "WEEKDAYS", "WEEKLY", "INTERVAL", "ONCE"):
+            return {"error": f"예약 작업의 반복 주기 '{repeat}'는 지원되지 않습니다."}
+
+        raw_time = str(arguments.get("targetTime") or "").strip()
+        if repeat == "INTERVAL" and not raw_time:
+            target_time = "00:00"
+        else:
+            m = _TIME_RE.match(raw_time)
+            if not m:
+                return {"error": "실행 시각(targetTime)을 HH:mm으로 주세요."}
+            target_time = f"{int(m.group(1)):02d}:{m.group(2)}"
+
+        interval_minutes: Optional[int] = None
+        if repeat == "INTERVAL":
+            raw_interval = arguments.get("intervalMinutes")
+            try:
+                iv = int(raw_interval) if raw_interval is not None else 60
+            except (TypeError, ValueError):
+                iv = 60
+            interval_minutes = max(15, min(1440, iv))
+
+        weekdays: List[int] = []
+        if repeat == "WEEKLY":
+            raw_days = arguments.get("weekdays")
+            if isinstance(raw_days, list):
+                weekdays = sorted({int(d) for d in raw_days if isinstance(d, (int, str)) and str(d).isdigit() and 0 <= int(d) <= 6})
+            if not weekdays:
+                return {"error": "WEEKLY 반복은 weekdays(0=월..6=일)가 필요합니다."}
+
+        one_shot = bool(arguments.get("oneShot")) or repeat == "ONCE"
+        raw_ttl = arguments.get("ttlDays")
+        expires_at: Optional[datetime] = None
+        if execution_side == "DEVICE" or repeat == "INTERVAL" or raw_ttl is not None:
+            try:
+                ttl_days = int(raw_ttl) if raw_ttl is not None else 14
+            except (TypeError, ValueError):
+                ttl_days = 14
+            ttl_days = max(1, min(30, ttl_days))
+            expires_at = datetime.now(timezone.utc) + timedelta(days=ttl_days)
+
+        # 자체 에이전트 유저 ID가 있으면 INTIP 우회 없이 자체 agent_jobs 테이블에 직접 저장한다.
         agent_user_id = str(context.get("agent_user_id") or "").strip()
         if not agent_user_id:
             from app.core.jwt_auth import verify_agent_jwt
@@ -168,6 +257,11 @@ class ScheduleAgentJobTool(BaseTool):
                             recipe_json=recipe.model_dump(),
                             target_time=target_time,
                             repeat_type=repeat,
+                            execution_side=execution_side,
+                            interval_minutes=interval_minutes,
+                            weekdays_json=weekdays,
+                            one_shot=one_shot,
+                            expires_at=expires_at,
                             enabled=True,
                         )
                         session.add(job)
@@ -177,8 +271,15 @@ class ScheduleAgentJobTool(BaseTool):
                         return {
                             "ok": True,
                             "saved": job.to_public_dict(),
-                            "note": "예약 작업을 저장했습니다. 일정과 알림 조건을 짧게 알려 주세요.",
+                            "note": (
+                                "기기 감시 작업을 저장했습니다. 앱이 백그라운드 주기 및 포그라운드 복귀 시 단말기에서 확인하며, 민감 원문(점수·학번)은 서버에 저장하지 않습니다."
+                                if execution_side == "DEVICE"
+                                else "예약 작업을 저장했습니다. 일정과 알림 조건을 짧게 알려 주세요."
+                            ),
                         }
+
+        if execution_side == "DEVICE":
+            return {"error": "기기 감시는 에이전트 계정 로그인이 필요합니다. (Status: 401)", "auth_required": True}
 
         token = _extract_clean_token(context)
         if not token:

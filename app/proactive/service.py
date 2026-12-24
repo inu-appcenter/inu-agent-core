@@ -16,6 +16,7 @@ from app.db.models import (
     AgentCampusSnapshot,
     AgentDeliveryChannel,
     AgentDeliveryLog,
+    AgentJob,
     AgentMemory,
     AgentMessage,
     AgentProfile,
@@ -291,6 +292,33 @@ async def _load_user_memories_and_loops(
     return user_memories, open_loops
 
 
+async def _load_watch_highlights(session: AsyncSession, user_id: str, now_kst: datetime) -> List[str]:
+    """최근 24시간 내 감지된 감시 결과 및 현재 활성 감시 요약을 브리핑 컨텍스트로 만든다."""
+    cutoff = now_kst.astimezone(timezone.utc) - timedelta(hours=24)
+    highlights: List[str] = []
+    rows = (
+        await session.execute(
+            select(AgentJob)
+            .where(AgentJob.user_id == user_id)
+            .order_by(AgentJob.last_triggered_at.desc().nullslast(), AgentJob.id.desc())
+            .limit(20)
+        )
+    ).scalars().all()
+    recent_hits = 0
+    active_watches = 0
+    for j in rows:
+        if j.last_triggered_at is not None and j.last_summary:
+            trig = j.last_triggered_at.astimezone(timezone.utc) if j.last_triggered_at.tzinfo else j.last_triggered_at.replace(tzinfo=timezone.utc)
+            if trig >= cutoff and recent_hits < 3:
+                highlights.append(f"[최근 감지] {j.last_summary}")
+                recent_hits += 1
+        if j.enabled and (j.execution_side == "DEVICE" or j.repeat_type == "INTERVAL") and active_watches < 3:
+            side_label = "기기 감시 중" if j.execution_side == "DEVICE" else "서버 감시 중"
+            highlights.append(f"[{side_label}] {j.goal or j.title}")
+            active_watches += 1
+    return highlights
+
+
 async def precompute_morning_briefings(
     session: AsyncSession,
     now_kst: Optional[datetime] = None,
@@ -344,6 +372,7 @@ async def precompute_morning_briefings(
                 snapshot = (
                     await session.execute(select(AgentCampusSnapshot).where(AgentCampusSnapshot.user_id == p.user_id))
                 ).scalar_one_or_none()
+            watch_highlights = await _load_watch_highlights(session, p.user_id, now)
             composed = await synthesize_morning_briefing(
                 p,
                 matched_notices,
@@ -354,6 +383,7 @@ async def precompute_morning_briefings(
                 memories=user_memories,
                 open_loops=open_loops,
                 snapshot=snapshot,
+                watch_highlights=watch_highlights,
                 llm_fn=llm_fn,
             )
             if composed is None:

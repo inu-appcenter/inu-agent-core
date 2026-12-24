@@ -250,6 +250,15 @@ async def extract_and_cache_notice(
     if existing is not None:
         incoming_hash = (raw.content_hash or "").strip()
         if not incoming_hash or incoming_hash == (existing.content_hash or ""):
+            if existing.embedding is None and embedder is not None:
+                try:
+                    vecs = await embedder.embed([f"{sanitize_text(existing.title)}\n{existing.summary or ''}"])
+                    if vecs and isinstance(vecs[0], list):
+                        existing.embedding = vecs[0]
+                        await session.commit()
+                        await session.refresh(existing)
+                except Exception as exc:
+                    logger.debug(f"[PROACTIVE] notice embedding backfill skipped ({type(exc).__name__})")
             return existing, True
 
     fallback = _heuristic_extract(raw)

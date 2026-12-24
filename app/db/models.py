@@ -351,16 +351,30 @@ class AgentJob(Base):
     goal: Mapped[str] = mapped_column(String(300), nullable=False, default="")
     recipe_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     target_time: Mapped[str] = mapped_column(String(5), nullable=False, default="08:00")  # HH:MM (KST)
-    repeat_type: Mapped[str] = mapped_column(String(20), nullable=False, default="EVERYDAY")  # EVERYDAY | WEEKDAYS | ONCE
+    repeat_type: Mapped[str] = mapped_column(String(20), nullable=False, default="EVERYDAY")  # EVERYDAY | WEEKDAYS | WEEKLY | INTERVAL | ONCE
+    execution_side: Mapped[str] = mapped_column(String(16), nullable=False, default="SERVER")  # SERVER | DEVICE
+    interval_minutes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    weekdays_json: Mapped[List[int]] = mapped_column(JSON, nullable=False, default=list)  # 0=월..6=일
+    one_shot: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    last_digest_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    last_summary: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    last_triggered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    last_status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # SENT | EMPTY | ERROR | STOPPED
+    last_status: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # SENT | EMPTY | ERROR | STOPPED | COMPLETED | EXPIRED
     last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
     user: Mapped["AgentUser"] = relationship(back_populates="jobs")
 
     def to_public_dict(self) -> Dict[str, Any]:
-        repeat_desc = {"EVERYDAY": "매일", "WEEKDAYS": "평일", "ONCE": "한 번"}.get(self.repeat_type, self.repeat_type)
+        repeat_desc = {
+            "EVERYDAY": "매일",
+            "WEEKDAYS": "평일",
+            "WEEKLY": "매주",
+            "INTERVAL": "주기 감시",
+            "ONCE": "한 번",
+        }.get(self.repeat_type, self.repeat_type)
         recipe = self.recipe_json if isinstance(self.recipe_json, dict) else {}
         return {
             "id": self.id,
@@ -369,6 +383,13 @@ class AgentJob(Base):
             "targetTime": self.target_time,
             "repeatType": self.repeat_type,
             "repeatTypeDesc": repeat_desc,
+            "executionSide": self.execution_side or "SERVER",
+            "intervalMinutes": self.interval_minutes,
+            "weekdays": list(self.weekdays_json or []),
+            "oneShot": bool(self.one_shot),
+            "expiresAt": self.expires_at.isoformat() if self.expires_at else None,
+            "lastSummary": self.last_summary,
+            "lastTriggeredAt": self.last_triggered_at.isoformat() if self.last_triggered_at else None,
             "schedulesJson": None,
             "enabled": bool(self.enabled),
             "lastStatus": self.last_status,
