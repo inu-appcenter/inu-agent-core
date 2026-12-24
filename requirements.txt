@@ -17,3 +17,5 @@ trafilatura>=2.0.0
 pgvector>=0.3.6
 oracledb>=2.0.0
 firebase-admin>=6.5.0
+pypdf>=5.0.0
+olefile>=0.47

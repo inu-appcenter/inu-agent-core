@@ -16,14 +16,22 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode, urlparse, urlunparse, parse_qsl
 from uuid import uuid4
+import asyncio
 import json
 import re
 
 import httpx
 
 from app.agent.browser.snapshot import parse_html
+from app.agent.browser.vision import inspect_page_image
 from app.core.anonymizer import sanitize_text
 from app.core.logging import logger
+from app.crawler.attachment_reader import (
+    MAX_ATTACHMENT_BYTES,
+    detect_attachment_kind,
+    extract_attachment_text,
+    extract_filename_from_headers,
+)
 from app.llm.schemas import ClientActionInstruction, ClientActionRequest
 from app.tools.campus_client_browse import infer_auth_domain
 from app.agent.dates import annotate_dates
@@ -35,7 +43,16 @@ BROWSER_TYPE = "browser_type"
 BROWSER_SELECT = "browser_select"
 BROWSER_BACK = "browser_back"
 BROWSER_READ = "browser_read"
-BROWSER_TOOL_NAMES = {BROWSER_OPEN, BROWSER_CLICK, BROWSER_TYPE, BROWSER_SELECT, BROWSER_BACK, BROWSER_READ}
+BROWSER_INSPECT_IMAGE = "browser_inspect_image"
+BROWSER_TOOL_NAMES = {
+    BROWSER_OPEN,
+    BROWSER_CLICK,
+    BROWSER_TYPE,
+    BROWSER_SELECT,
+    BROWSER_BACK,
+    BROWSER_READ,
+    BROWSER_INSPECT_IMAGE,
+}
 
 TEXT_CHARS_IN_RESULT = 3500
 READ_PAGE_CHARS = 4000
@@ -150,7 +167,17 @@ def format_snapshot(state: Dict[str, Any], note: str = "") -> str:
         parts.append(f"[사이트 메뉴]\n{compact}{more}")
     if state.get("backend") == "snapshot":
         parts.append("(이 환경에서는 링크 이동만 가능합니다. 버튼·입력 조작은 지원되지 않습니다.)")
-    return annotate_dates(sanitize_text("\n\n".join(parts)))  # 날짜에 실제 요일·오늘 기준 거리를 붙인다
+    formatted = annotate_dates(sanitize_text("\n\n".join(parts)))  # 날짜에 실제 요일·오늘 기준 거리를 붙인다
+    images = state.get("images") or []
+    if images and len(text.strip()) < 250:
+        # 이미지 URL 안의 날짜 숫자(예: 20261224.jpg)가 학번 마스킹되지 않도록 sanitize_text 뒤에 붙인다.
+        img_lines = "\n".join(f"- {u}" for u in images[:5])
+        formatted += (
+            "\n\n[본문 이미지]\n"
+            f"{img_lines}\n"
+            "(본문 텍스트가 짧아 핵심 내용이 포스터·이미지에 있을 수 있습니다. 필요하면 browser_inspect_image로 확인하세요.)"
+        )
+    return formatted
 
 
 def _find_in_state(state: Dict[str, Any], query: str) -> str:
@@ -303,6 +330,12 @@ class BrowserController:
                     "사용자가 화면을 직접 바꾼 뒤 돌려줬습니다. 먼저 browser_read로 지금 화면을 다시 확인하세요.",
                 ))
             self.state.pop("refresh_pending", None)
+        if name == BROWSER_INSPECT_IMAGE:
+            img_url = str(args.get("url") or "").strip()
+            question = str(args.get("question") or "").strip() or None
+            if not img_url:
+                return BrowserResult(content=_err("분석할 이미지 URL을 입력하세요."))
+            return BrowserResult(content=await inspect_page_image(img_url, question=question))
         if name == BROWSER_READ:
             return BrowserResult(content=self._read(args))
         if name == BROWSER_OPEN:
@@ -424,7 +457,7 @@ class BrowserController:
                     headers=headers,
                     method="POST" if data is not None else "GET",
                     data=data,
-                    max_bytes=MAX_FETCH_BYTES,
+                    max_bytes=MAX_ATTACHMENT_BYTES + 1,
                 )
         except ValueError as e:
             return {}, f"학교 밖 사이트로 이동해서 중단했습니다: {e}"
@@ -442,8 +475,27 @@ class BrowserController:
         json_snap = _json_snapshot(raw, final_url)
         if json_snap is not None:
             return json_snap, ""
+        filename = extract_filename_from_headers(final_url, resp_headers.get("content-disposition", ""))
+        att_kind = detect_attachment_kind(filename, ctype)
+        if att_kind is not None:
+            extracted = await asyncio.to_thread(extract_attachment_text, raw, filename, ctype)
+            if extracted.skipped_reason:
+                return {}, extracted.skipped_reason
+            suffix = "\n\n…(문서가 길어 앞부분만 추출했습니다)" if extracted.truncated else ""
+            return {
+                "url": final_url,
+                "title": f"[첨부파일] {extracted.filename}",
+                "text": extracted.text + suffix,
+                "elements": [],
+                "forms": [],
+                "images": [],
+                "is_attachment": True,
+                "login_wall": False,
+            }, ""
         if "html" not in ctype and "xml" not in ctype and "text" not in ctype:
             return {}, f"웹페이지가 아닌 파일입니다 ({ctype or '알 수 없음'}). 파일 링크 주소만 사용자에게 안내하세요."
+        if len(raw) > MAX_FETCH_BYTES:
+            return {}, "페이지 크기가 너무 커서 불러오지 못했습니다. 파일 링크를 직접 확인하세요."
         encoding = encoding_hint or "utf-8"
         head = raw[:2048].decode("ascii", errors="ignore").lower()
         m = re.search(r"charset=[\"']?([a-z0-9_\-]+)", head)
@@ -651,6 +703,7 @@ class BrowserController:
             "footer": snap.get("footer") or "",
             "elements": snap.get("elements") or [],
             "forms": snap.get("forms") or [],
+            "images": snap.get("images") or [],
             "dialogs": snap.get("dialogs") or [],
             "history": history[-MAX_HISTORY:],
         })
@@ -693,6 +746,8 @@ class BrowserController:
 
 def _looks_script_rendered(snap: Dict[str, Any]) -> bool:
     """본문도 조작 요소도 거의 없으면 자바스크립트로 그리는 페이지(SPA)로 본다."""
+    if snap.get("is_attachment"):
+        return False
     main_els = [e for e in snap.get("elements") or [] if not e.get("nav")]
     return len((snap.get("text") or "").strip()) < 40 and len(main_els) < 3 and not snap.get("login_wall")
 
@@ -776,4 +831,10 @@ def browser_tool_schemas() -> List[Dict[str, Any]]:
            {"find": {"type": "string", "description": "찾을 단어 (예: '마감', '장학')"},
             "offset": {"type": "integer", "description": "이어 읽을 본문 위치 (글자 수)"}},
            []),
+        fn(BROWSER_INSPECT_IMAGE,
+           "인천대학교 페이지 안의 포스터·안내 이미지 URL을 분석해 텍스트(일정·대상·신청방법·연락처 등)를 읽어 옵니다. "
+           "본문 텍스트가 짧고 [본문 이미지] 목록이 보일 때만 호출하세요.",
+           {"url": {"type": "string", "description": "분석할 이미지 주소 (https://...inu.ac.kr/...)"},
+            "question": {"type": "string", "description": "이미지에서 특히 확인할 내용 (선택)"}},
+           ["url"]),
     ]
