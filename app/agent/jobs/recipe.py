@@ -22,6 +22,27 @@ MAX_STEPS = 4
 MAX_JOBS_PER_MEMBER = 5
 MAX_RUNS_PER_DAY = 24
 
+# 단말기(DEVICE) 감시에서 허용되는 읽기 전용(QUERY) 액션 화이트리스트.
+# MUTATION(예약/반납/신청 등) 도구는 여기에 절대 포함하지 않는다.
+DEVICE_SAFE_ACTIONS = frozenset({
+    "PORTAL_GET_SEMESTER_GRADES",
+    "PORTAL_GET_GRADE_REPORT",
+    "PORTAL_GET_SCHOLARSHIP",
+    "PORTAL_GET_TUITION",
+    "PORTAL_GET_STUDENT_TIMETABLE",
+    "PORTAL_GET_DORMITORY_STUDENT_INFO",
+    "LMS_GET_UPCOMING_ASSIGNMENTS",
+    "LMS_GET_COURSES",
+    "LIB_GET_MY_SEAT",
+    "LIB_GET_MY_STUDY_ROOMS",
+    "LIB_GET_LOANS",
+})
+
+
+def is_device_action_safe(name: str) -> bool:
+    return (name or "").strip().upper() in DEVICE_SAFE_ACTIONS
+
+
 # 혼자 도는 실행에서 부를 수 있는 공개 조회 도구(학생 토큰·변경 작업 없음)
 # 에이전트 내장 도구: 이름으로 허용한다(tests/test_agent_jobs.py가 레지스트리·실행기에 있는지 확인한다)
 JOB_SAFE_NAMED_TOOLS = frozenset({
@@ -97,7 +118,7 @@ class RecipeStep(BaseModel):
 
 
 class RecipeCondition(BaseModel):
-    type: Literal["always", "new_items", "nonempty", "llm_check"] = "new_items"
+    type: Literal["always", "new_items", "nonempty", "llm_check", "count_increase"] = "new_items"
     key: str = "url"
     question: str = ""
 
@@ -109,6 +130,7 @@ class RecipeSummary(BaseModel):
 
 class Recipe(BaseModel):
     version: int = RECIPE_VERSION
+    execution_side: Literal["SERVER", "DEVICE"] = "SERVER"
     goal: str
     steps: List[RecipeStep]
     condition: RecipeCondition = Field(default_factory=RecipeCondition)
@@ -129,6 +151,8 @@ class RecipeError(ValueError):
 
 
 def unsafe_tools(recipe: Recipe) -> List[str]:
+    if recipe.execution_side == "DEVICE":
+        return [s.tool for s in recipe.steps if not is_device_action_safe(s.tool)]
     return [s.tool for s in recipe.steps if not is_job_safe(s.tool, s.route)]
 
 

@@ -132,6 +132,7 @@ def build_user_suffix(
     now_kst: datetime,
     milestones: Optional[Sequence[CampusMilestone]] = None,
     snapshot: Optional[AgentCampusSnapshot] = None,
+    watch_highlights: Optional[Sequence[str]] = None,
 ) -> str:
     local = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
     lines = ["[학생 개인 컨텍스트]"]
@@ -168,6 +169,11 @@ def build_user_suffix(
         for ms in milestones[:2]:
             lines.append(f"  · {ms.title}: {ms.summary}")
 
+    if watch_highlights:
+        lines.append("- 감시·루틴 현황:")
+        for wh in watch_highlights[:5]:
+            lines.append(f"  · {sanitize_text(str(wh))[:160]}")
+
     return "\n".join(lines)
 
 
@@ -203,6 +209,7 @@ async def synthesize_morning_briefing(
     memories: Optional[List[str]] = None,
     open_loops: Optional[List[AgentOpenLoop]] = None,
     snapshot: Optional[AgentCampusSnapshot] = None,
+    watch_highlights: Optional[List[str]] = None,
     llm_fn: Optional[BriefingLLMFn] = None,
 ) -> Optional[ComposedProactive]:
     """Prefix-Caching 구조로 아침 브리핑을 합성한다. 실패 시 결정적 템플릿으로 폴백한다."""
@@ -211,7 +218,9 @@ async def synthesize_morning_briefing(
     milestones = get_upcoming_milestones(local, profile.interest_tags, limit=2)
 
     snap_lines = _format_snapshot_lines(snapshot, local)
-    has_any_signal = bool(notices or open_loops or schedules or (weather and weather.strip()) or cafeteria or snap_lines)
+    has_any_signal = bool(
+        notices or open_loops or schedules or (weather and weather.strip()) or cafeteria or snap_lines or watch_highlights
+    )
     if not has_any_signal:
         return None
 
@@ -224,7 +233,7 @@ async def synthesize_morning_briefing(
         memories=memories,
         open_loops=open_loops,
     )
-    if fallback is None and (cafeteria or snap_lines):
+    if fallback is None and (cafeteria or snap_lines or watch_highlights):
         title = f"{local.month}/{local.day} 아침 브리핑"
         parts = []
         if hctx.note:
@@ -232,6 +241,8 @@ async def synthesize_morning_briefing(
         if cafeteria:
             parts.append(f"오늘 학식 중식: {sanitize_text(cafeteria)}")
         parts.extend(snap_lines)
+        if watch_highlights:
+            parts.extend(watch_highlights[:3])
         fallback = ComposedProactive(
             title=title,
             body="\n".join(parts),
@@ -255,6 +266,7 @@ async def synthesize_morning_briefing(
         local,
         milestones=milestones,
         snapshot=snapshot,
+        watch_highlights=watch_highlights,
     )
     user_prompt = f"{prefix}\n\n{suffix}"
 

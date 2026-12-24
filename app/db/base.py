@@ -113,6 +113,16 @@ async def init_db(url: Optional[str] = None) -> bool:
                 "CREATE INDEX IF NOT EXISTS ix_agent_messages_scheduled_for ON agent_messages (scheduled_for)",
                 "CREATE INDEX IF NOT EXISTS idx_notice_cache_embedding_hnsw ON notice_structured_cache USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)",
                 "CREATE INDEX IF NOT EXISTS idx_agent_memories_embedding_hnsw ON agent_memories USING hnsw (embedding halfvec_cosine_ops) WITH (m = 16, ef_construction = 64)",
+                # Stage 4 universal watch engine idempotent schema expansion
+                "ALTER TABLE agent_jobs ADD COLUMN IF NOT EXISTS execution_side VARCHAR(16) NOT NULL DEFAULT 'SERVER'",
+                "ALTER TABLE agent_jobs ADD COLUMN IF NOT EXISTS interval_minutes INTEGER",
+                "ALTER TABLE agent_jobs ADD COLUMN IF NOT EXISTS weekdays_json JSONB NOT NULL DEFAULT '[]'::jsonb",
+                "ALTER TABLE agent_jobs ADD COLUMN IF NOT EXISTS one_shot BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE agent_jobs ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ",
+                "ALTER TABLE agent_jobs ADD COLUMN IF NOT EXISTS last_digest_hash VARCHAR(64)",
+                "ALTER TABLE agent_jobs ADD COLUMN IF NOT EXISTS last_summary VARCHAR(300)",
+                "ALTER TABLE agent_jobs ADD COLUMN IF NOT EXISTS last_triggered_at TIMESTAMPTZ",
+                "CREATE INDEX IF NOT EXISTS ix_agent_jobs_expires_at ON agent_jobs (expires_at)",
             ):
                 await conn.execute(text(stmt))
             await conn.execute(

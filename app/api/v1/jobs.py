@@ -16,8 +16,11 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from datetime import timedelta, timezone
+
 from app.agent.jobs.recipe import TARGET_TOOL, validate_recipe
 from app.agent.jobs.runner import JobRunRequest, run_job
+from app.core.anonymizer import sanitize_text
 from app.core.auth_token import first_token
 from app.core.config import settings
 from app.core.http_client import http_client_manager
@@ -38,7 +41,12 @@ class CreateJobRequest(BaseModel):
     goal: Optional[str] = Field(default=None, max_length=300)
     recipe: Dict[str, Any]
     targetTime: str = Field(default="08:00")
-    repeatType: Literal["EVERYDAY", "WEEKDAYS", "ONCE"] = "EVERYDAY"
+    repeatType: Literal["EVERYDAY", "WEEKDAYS", "WEEKLY", "INTERVAL", "ONCE"] = "EVERYDAY"
+    executionSide: Literal["SERVER", "DEVICE"] = "SERVER"
+    intervalMinutes: Optional[int] = Field(default=None, ge=15, le=1440)
+    weekdays: List[int] = Field(default_factory=list)
+    oneShot: bool = False
+    ttlDays: Optional[int] = Field(default=None, ge=1, le=30)
 
     model_config = {"extra": "ignore"}
 
@@ -49,6 +57,24 @@ class CreateJobRequest(BaseModel):
         if not _HHMM_RE.match(s):
             raise ValueError("targetTime 형식은 HH:MM 이어야 합니다.")
         return s
+
+    @field_validator("weekdays")
+    @classmethod
+    def _check_weekdays(cls, v: List[int]) -> List[int]:
+        return sorted({int(d) for d in v if 0 <= int(d) <= 6})
+
+
+class DeviceWatchReportRequest(BaseModel):
+    """단말기 감시 결과 보고 (성적·금액·학번 원문 필드 금지, 비민감 요약만 수신)."""
+
+    changed: bool = False
+    digestHash: str = Field(default="", max_length=64)
+    summaryTitle: Optional[str] = Field(default=None, max_length=120)
+    summaryBody: Optional[str] = Field(default=None, max_length=300)
+    status: Literal["OK", "ERROR"] = "OK"
+    localNotified: bool = False
+
+    model_config = {"extra": "ignore", "str_strip_whitespace": True}
 
 
 def _headers(token: str) -> Dict[str, str]:
@@ -150,6 +176,8 @@ async def execute_and_record_job(
                 return {"status": "skipped", "reason": decision.reason, "notify": False, "job": job.to_public_dict()}
 
         job.last_status = "SENT"
+        job.last_triggered_at = now
+        job.last_summary = sanitize_text((result.title or result.body or job.title).strip())[:300]
         msg = AgentMessage(
             user_id=job.user_id,
             role="PROACTIVE",
@@ -184,10 +212,13 @@ async def execute_and_record_job(
                     sent_at=now,
                 )
             )
+        if not manual and job.one_shot:
+            job.enabled = False
+            job.last_status = "COMPLETED"
     else:
         job.last_status = "EMPTY"
 
-    if not manual and job.repeat_type == "ONCE":
+    if not manual and job.repeat_type == "ONCE" and job.last_status != "COMPLETED":
         job.enabled = False
 
     await session.commit()
@@ -243,9 +274,16 @@ async def create_job(
         raise HTTPException(status_code=400, detail=f"예약 작업은 최대 {MAX_JOBS_PER_USER}개까지 만들 수 있어요.")
 
     try:
-        validated = validate_recipe(body.recipe)
+        raw_recipe = dict(body.recipe or {})
+        raw_recipe.setdefault("execution_side", body.executionSide)
+        validated = validate_recipe(raw_recipe)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"유효하지 않은 작업 레시피입니다: {exc}")
+
+    expires_at = None
+    if validated.execution_side == "DEVICE" or body.repeatType == "INTERVAL" or body.ttlDays is not None:
+        ttl_days = int(body.ttlDays) if body.ttlDays is not None else 14
+        expires_at = utcnow() + timedelta(days=ttl_days)
 
     job = AgentJob(
         user_id=agent_user_id,
@@ -254,12 +292,140 @@ async def create_job(
         recipe_json=validated.model_dump(),
         target_time=body.targetTime,
         repeat_type=body.repeatType,
+        execution_side=validated.execution_side,
+        interval_minutes=body.intervalMinutes if body.repeatType == "INTERVAL" else None,
+        weekdays_json=body.weekdays if body.repeatType == "WEEKLY" else [],
+        one_shot=bool(body.oneShot or body.repeatType == "ONCE"),
+        expires_at=expires_at,
         enabled=True,
     )
     session.add(job)
     await session.commit()
     await session.refresh(job)
     return {"job": job.to_public_dict()}
+
+
+@router.get("/agent/jobs/device", summary="단말기(DEVICE) 감시 작업 목록 조회")
+async def list_device_jobs(
+    x_agent_auth: str = Header(default="", alias="X-Agent-Auth"),
+    authorization: str = Header(default="", alias="Authorization"),
+    session: AsyncSession = Depends(get_db_session),
+):
+    agent_user_id = verify_agent_jwt(x_agent_auth) or verify_agent_jwt(authorization)
+    if not agent_user_id:
+        raise HTTPException(status_code=401, detail="에이전트 로그인이 필요합니다.")
+    now = utcnow()
+    rows = (
+        await session.execute(
+            select(AgentJob)
+            .where(
+                AgentJob.user_id == agent_user_id,
+                AgentJob.execution_side == "DEVICE",
+                AgentJob.enabled.is_(True),
+            )
+            .order_by(AgentJob.id.asc())
+        )
+    ).scalars().all()
+    watches: List[Dict[str, Any]] = []
+    for job in rows:
+        if job.expires_at is not None:
+            exp = job.expires_at.astimezone(timezone.utc) if job.expires_at.tzinfo else job.expires_at.replace(tzinfo=timezone.utc)
+            if exp <= now:
+                job.enabled = False
+                job.last_status = "EXPIRED"
+                continue
+        watches.append(
+            {
+                "id": job.id,
+                "title": job.title,
+                "goal": job.goal or job.title,
+                "recipe": job.recipe_json if isinstance(job.recipe_json, dict) else {},
+                "intervalMinutes": int(job.interval_minutes or 60),
+                "lastDigestHash": job.last_digest_hash or "",
+                "lastRunAt": job.last_run_at.isoformat() if job.last_run_at else None,
+                "expiresAt": job.expires_at.isoformat() if job.expires_at else None,
+                "oneShot": bool(job.one_shot),
+            }
+        )
+    await session.commit()
+    return {"watches": watches}
+
+
+@router.post("/agent/jobs/{job_id}/device-report", summary="단말기 감시 결과 보고 (비민감 요약 전용)")
+async def report_device_job(
+    job_id: int,
+    body: DeviceWatchReportRequest,
+    x_agent_auth: str = Header(default="", alias="X-Agent-Auth"),
+    authorization: str = Header(default="", alias="Authorization"),
+    session: AsyncSession = Depends(get_db_session),
+):
+    agent_user_id = verify_agent_jwt(x_agent_auth) or verify_agent_jwt(authorization)
+    if not agent_user_id:
+        raise HTTPException(status_code=401, detail="에이전트 로그인이 필요합니다.")
+    job = (
+        await session.execute(
+            select(AgentJob).where(
+                AgentJob.id == job_id,
+                AgentJob.user_id == agent_user_id,
+                AgentJob.execution_side == "DEVICE",
+            )
+        )
+    ).scalar_one_or_none()
+    if job is None:
+        raise HTTPException(status_code=404, detail="기기 감시 작업을 찾을 수 없습니다.")
+
+    now = utcnow()
+    job.last_run_at = now
+    if body.status == "ERROR":
+        job.last_status = "ERROR"
+        await session.commit()
+        await session.refresh(job)
+        return {"ok": True, "job": job.to_public_dict()}
+
+    if body.digestHash:
+        job.last_digest_hash = body.digestHash[:64]
+
+    if body.changed:
+        safe_title = sanitize_text((body.summaryTitle or job.title).strip())[:120]
+        safe_body = sanitize_text((body.summaryBody or "").strip())[:300]
+        job.last_triggered_at = now
+        job.last_summary = (safe_title if not safe_body else f"{safe_title} · {safe_body}")[:300]
+
+        msg = AgentMessage(
+            user_id=agent_user_id,
+            role="PROACTIVE",
+            source_type="RECIPE",
+            content="\n".join(p for p in (safe_title, safe_body) if p),
+        )
+        session.add(msg)
+        await session.flush()
+
+        # 단말기에서 이미 로컬 알림을 띄운 경우 중복 FCM 푸시를 보내지 않는다.
+        if not body.localNotified:
+            channels = (
+                await session.execute(
+                    select(AgentDeliveryChannel).where(
+                        AgentDeliveryChannel.user_id == agent_user_id,
+                        AgentDeliveryChannel.enabled.is_(True),
+                    )
+                )
+            ).scalars().all()
+            for ch in channels:
+                adapter = DEFAULT_ADAPTERS.get(ch.channel_type)
+                if adapter is not None:
+                    await adapter.send(ch.external_target_id, safe_title, safe_body, msg.id)
+
+        if job.one_shot:
+            job.enabled = False
+            job.last_status = "COMPLETED"
+        else:
+            job.last_status = "SENT"
+    else:
+        job.last_status = "EMPTY"
+
+    await session.commit()
+    await session.refresh(job)
+    return {"ok": True, "job": job.to_public_dict()}
 
 
 @router.patch("/agent/jobs/{job_id}/toggle", summary="예약 작업 켜기·끄기")
