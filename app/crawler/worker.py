@@ -399,7 +399,11 @@ class CrawlerWorker:
         if new_notice_candidates:
             from app.proactive.crawler_bridge import dispatch_crawled_notices
 
-            await dispatch_crawled_notices(self.sessionmaker, new_notice_candidates)
+            await dispatch_crawled_notices(
+                self.sessionmaker,
+                new_notice_candidates,
+                embedder=self.embedder,
+            )
         return processed
 
     async def run(

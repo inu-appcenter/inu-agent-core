@@ -539,14 +539,34 @@ async def run_briefings_for_time(
     return {"time": hhmm, "targeted": len(profiles), "sent": sent, "skipped": skipped}
 
 
-async def poll_council_notices(session: AsyncSession, now_kst: Optional[datetime] = None) -> Dict[str, Any]:
+async def poll_council_notices(
+    session: AsyncSession,
+    now_kst: Optional[datetime] = None,
+    embedder=None,
+) -> Dict[str, Any]:
     """총학생회 최신 공지를 폴링해 선톡 엔진에 투입한다."""
+    used_embedder = embedder
+    if used_embedder is None and settings.LLM_BASE_URL:
+        try:
+            from app.rag.embedder import default_embedder
+
+            used_embedder = default_embedder()
+        except Exception as exc:
+            logger.debug(f"[PROACTIVE] council embedder init skipped ({type(exc).__name__})")
+            used_embedder = None
+
     notices = await get_recent_council_notices(limit=10)
     processed = 0
     sent = 0
     for raw in notices:
         try:
-            res = await ingest_and_dispatch_notice(session, raw, now_kst=now_kst, llm_fn=default_llm_extract)
+            res = await ingest_and_dispatch_notice(
+                session,
+                raw,
+                now_kst=now_kst,
+                llm_fn=default_llm_extract,
+                embedder=used_embedder,
+            )
             processed += 1
             sent += int(res.get("sent", 0))
         except Exception as exc:
