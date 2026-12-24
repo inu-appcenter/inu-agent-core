@@ -10,7 +10,7 @@ import argparse
 import asyncio
 from datetime import datetime, timedelta, timezone
 import signal
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 
 import httpx
@@ -399,7 +399,11 @@ class CrawlerWorker:
         if new_notice_candidates:
             from app.proactive.crawler_bridge import dispatch_crawled_notices
 
-            await dispatch_crawled_notices(self.sessionmaker, new_notice_candidates)
+            await dispatch_crawled_notices(
+                self.sessionmaker,
+                new_notice_candidates,
+                embedder=self.embedder,
+            )
         return processed
 
     async def run(

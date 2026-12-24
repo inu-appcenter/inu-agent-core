@@ -170,3 +170,144 @@ def test_auto_memory_vector_match_result_notice_and_drip_tips(stage2_db):
             assert "TIP" in source_types
 
     asyncio.run(_run())
+
+
+def test_crawler_hook_and_council_poller_pass_embedder(stage2_db, monkeypatch):
+    class _FixedEmbedder:
+        def __init__(self):
+            self.calls = 0
+
+        async def embed(self, texts):
+            self.calls += 1
+            return [[1.0] + [0.0] * 1023 for _ in texts]
+
+    fake_embedder = _FixedEmbedder()
+
+    async def fake_notice_llm(_prompt: str) -> str:
+        return json.dumps(
+            {
+                "category": "EXTRACURRICULAR",
+                "targetDepartments": ["전체"],
+                "targetGrades": [],
+                "deadlineAt": None,
+                "requiredDocs": [],
+                "isResultNotice": False,
+                "urgency": "MEDIUM",
+                "actionable": True,
+                "summary": "인천대 AI 경진대회 참가자 모집",
+            },
+            ensure_ascii=False,
+        )
+
+    async def fake_council_notices(limit: int = 10):
+        return [
+            RawNotice(
+                title="총학생회 AI 경진대회 안내",
+                url="https://council.inu.ac.kr/notice/777",
+                body="총학생회 주관 AI 경진대회 안내입니다.",
+                source="council",
+            )
+        ]
+
+    from sqlalchemy import select
+    from app.db.models import NoticeStructuredCache
+    from app.proactive import crawler_bridge, service as proactive_service
+
+    monkeypatch.setattr(proactive_service, "get_recent_council_notices", fake_council_notices)
+    monkeypatch.setattr(proactive_service, "default_llm_extract", fake_notice_llm)
+
+    async def _run():
+        sm = get_sessionmaker()
+        assert sm is not None
+        now = datetime(2026, 12, 25, 14, 0, tzinfo=KST)
+
+        async with sm() as session:
+            user = AgentUser(identity_hash="hash-stage2-emb", status="ACTIVE")
+            session.add(user)
+            await session.flush()
+            session.add(
+                AgentProfile(
+                    user_id=user.id,
+                    proactive_opt_in=True,
+                    briefing_enabled=True,
+                    max_daily_proactive=5,
+                )
+            )
+            session.add(
+                AgentMemory(
+                    user_id=user.id,
+                    fact_text="AI 경진대회 관심",
+                    category="extracurricular",
+                    source="AUTO_CHAT",
+                    memory_type="OPEN_INTENT",
+                    embedding=[1.0] + [0.0] * 1023,
+                )
+            )
+            await session.commit()
+            uid = user.id
+
+        dispatch_res = await crawler_bridge.dispatch_crawled_notices(
+            sm,
+            [
+                RawNotice(
+                    title="인천대 AI 경진대회 참가자 모집",
+                    url="https://www.inu.ac.kr/bbs/1234",
+                    body="AI 경진대회 신청 안내입니다.",
+                    source="inu_main",
+                )
+            ],
+            llm_fn=fake_notice_llm,
+            force_enabled=True,
+            embedder=fake_embedder,
+        )
+        assert dispatch_res["processed"] == 1
+        assert dispatch_res["errors"] == 0
+        assert fake_embedder.calls == 1
+
+        async with sm() as session:
+            cached = (
+                await session.execute(
+                    select(NoticeStructuredCache).where(
+                        NoticeStructuredCache.url == "https://www.inu.ac.kr/bbs/1234"
+                    )
+                )
+            ).scalar_one()
+            assert cached.embedding is not None and len(cached.embedding) == 1024
+
+            # 현재 시각이 방해금지 시간대(23~07시)여도 벡터 역매칭 대상자 탐지가 되는지 직접 검증
+            from app.proactive.vector_matcher import match_memories_for_notice
+
+            matched = await match_memories_for_notice(session, cached)
+            assert uid in {m.user_id for m in matched}
+
+            council_res = await proactive_service.poll_council_notices(
+                session, now_kst=now, embedder=fake_embedder
+            )
+            assert council_res["processed"] == 1
+            assert fake_embedder.calls == 2
+
+            council_cached = (
+                await session.execute(
+                    select(NoticeStructuredCache).where(
+                        NoticeStructuredCache.url == "https://council.inu.ac.kr/notice/777"
+                    )
+                )
+            ).scalar_one()
+            assert council_cached.embedding is not None and len(council_cached.embedding) == 1024
+            council_msgs = (
+                await session.execute(select(AgentMessage).where(AgentMessage.user_id == uid))
+            ).scalars().all()
+            assert len(council_msgs) >= 1
+
+            # embedder=None 경로가 app.crawler.embedder.default_embedder를 올바르게 import하는지 검증
+            import app.crawler.embedder as crawler_embedder
+
+            monkeypatch.setattr(crawler_embedder, "default_embedder", lambda: fake_embedder)
+            monkeypatch.setattr(settings, "CRAWLER_EMBEDDING_BASE_URL", "http://embed-test.local")
+            council_res_auto = await proactive_service.poll_council_notices(
+                session, now_kst=now, embedder=None
+            )
+            assert council_res_auto["processed"] == 1
+
+    asyncio.run(_run())
+
