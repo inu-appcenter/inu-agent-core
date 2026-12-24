@@ -354,6 +354,19 @@ def test_extract_page_meta_refresh_redirect():
     assert extracted.links[0][0] == "https://cse.inu.ac.kr/isis/index.do"
 
 
+def test_extract_page_prefers_k2web_view_title_over_generic_title():
+    html = (
+        '<html><head><title>인천대학교</title></head><body>'
+        '<div class="view-info">'
+        '<h2 class="view-title"><span class="hidden">분류</span><span>2026학년도 생활원 택배실 운영 안내</span></h2>'
+        '</div>'
+        '<p>택배실은 평일 오전 9시부터 오후 6시까지 운영합니다.</p>'
+        '</body></html>'
+    )
+    extracted = extract_page(html, "https://www.inu.ac.kr/bbs/dorm/1521/433156/artclView.do")
+    assert extracted.title == "2026학년도 생활원 택배실 운영 안내"
+
+
 def test_match_site_handles_k2web_sites_slug_and_bbs():
     sites = [
         CrawlSite(site_id="family_dorm", site_name="생활원", host="www.inu.ac.kr", path_prefix="/sites/dorm", seed_url="https://www.inu.ac.kr/sites/dorm/index.do", enabled=True),

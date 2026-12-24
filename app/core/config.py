@@ -86,7 +86,7 @@ class Settings(BaseSettings):
     PROACTIVE_CRAWLER_HOOK_ENABLED: bool = False
 
     # Campus Web Unified Search & Crawler
-    CAMPUS_SEARCH_ENABLED: bool = False
+    CAMPUS_SEARCH_ENABLED: bool = True
     CRAWLER_EMBEDDING_BASE_URL: str = ""
     CRAWLER_EMBEDDING_API_KEY: str = ""
     CRAWLER_EMBEDDING_MODEL: str = "nlpai-lab/KURE-v1"
