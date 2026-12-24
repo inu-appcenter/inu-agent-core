@@ -91,6 +91,60 @@ def test_auth_blocked_detected():
     assert blocked
 
 
+def test_campus_search_and_browser_click_extract_final_page_refs():
+    cs_content = json.dumps({
+        "count": 2,
+        "results": [
+            {"url": "https://cse.inu.ac.kr/isis/3523/subview.do"},
+            {"url": "https://www.inu.ac.kr/bbs/dorm/1521/433156/artclView.do"},
+        ],
+    }, ensure_ascii=False)
+    t_cs = make_task(tool="search_campus_web", args={"queries": ["컴공 졸업요건"]}, content=cs_content)
+    _, refs_cs, *_ = extract_refs(t_cs)
+    assert "page:cse.inu.ac.kr/isis/3523/subview.do" in refs_cs
+    assert not any("433156" in r for r in refs_cs)
+
+    t_click = make_task(
+        tool="browser_click",
+        args={"ref": "e3"},
+        content="[현재 페이지] 졸업요건\nURL: https://cse.inu.ac.kr/isis/3523/subview.do\n\n[본문]\n130학점",
+    )
+    _, refs_click, *_ = extract_refs(t_click)
+    assert refs_click == ["page:cse.inu.ac.kr/isis/3523/subview.do"]
+
+    # 잘린 JSON에서도 attachments[].url이 혼입되지 않아야 한다
+    truncated_cs = (
+        '{"count":2,"results":[{"site_id":"dept_cse","url":"https://cse.inu.ac.kr/isis/3523/subview.do",'
+        '"attachments":[{"name":"a.pdf","url":"https://cse.inu.ac.kr/files/a.pdf"}]},'
+        '{"site_id":"family_dorm","url":"https://www.inu.ac.kr/dorm/6520/subview.do",'
+    )
+    _, refs_trunc, *_ = extract_refs(make_task(tool="search_campus_web", content=truncated_cs))
+    assert refs_trunc == ["page:cse.inu.ac.kr/isis/3523/subview.do", "page:www.inu.ac.kr/dorm/6520/subview.do"]
+
+    # 비-dict JSON은 빈 ref 반환
+    for bad in ("[]", "null", '{"results": null}'):
+        _, refs_bad, *_ = extract_refs(make_task(tool="search_campus_web", content=bad))
+        assert refs_bad == []
+
+    # browser_inspect_image, browser_read는 page: 경로로 기록하지 않는다
+    _, refs_img, *_ = extract_refs(make_task(
+        tool="browser_inspect_image",
+        args={"url": "https://www.inu.ac.kr/upload/poster.png"},
+        content="[이미지 분석 결과]\nURL: https://www.inu.ac.kr/upload/poster.png\n\n내용",
+    ))
+    assert refs_img == []
+    _, refs_read, *_ = extract_refs(make_task(
+        tool="browser_read",
+        args={"offset": 0},
+        content="[본문 0~100자]\nURL: https://www.inu.ac.kr/fake/body.do",
+    ))
+    assert refs_read == []
+
+
+def test_route_memory_v2_default_enabled():
+    assert type(settings).model_fields["ROUTE_MEMORY_V2"].default is True
+
+
 def test_correction_phrases():
     assert implicit_signal_kind("아니 그게 아니라 복학 말이야") == "correction"
     assert implicit_signal_kind("틀렸어 다시 찾아봐") == "correction"

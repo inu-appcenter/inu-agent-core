@@ -43,6 +43,18 @@ _PERSONAL_TOOL_RE = re.compile(r"^(action_|api_get(All)?(Grade|My|Student)|porta
 _CONTROL_TOOLS = {"update_plan", "ask_user", "request_confirmation"}
 _AUTH_BLOCKED_RE = re.compile(r"NO_DEVICE|auth_required|LOGIN_REQUIRED|로그인이 필요|계정 연동")
 _ARTICLE_RE = re.compile(r"^(.+?제\d+조(?:의\d+)?)")
+_SNAPSHOT_URL_RE = re.compile(r"^URL:\s*(https?://\S+)", re.MULTILINE)
+_NAV_BROWSER_TOOLS = frozenset({
+    "browser_open", "browser_click", "browser_type", "browser_select", "browser_back",
+})
+
+
+def _append_page_ref(refs: List[str], url: str) -> bool:
+    path = _normalize_url_path(url) if url else ""
+    if path and not is_volatile_path(path):
+        refs.append(f"page:{path}")
+        return True
+    return False
 
 SignalKind = Literal[
     "feedback_up", "feedback_down",          # 학생이 직접 누른 평가
@@ -115,11 +127,35 @@ def _knowledge_refs(content: str) -> List[str]:
         if source == "admin" and title:
             refs.append(f"admin:{title[:40]}")
             continue
-        path = _normalize_url_path(url) if url else ""
-        if path and not is_volatile_path(path):
-            refs.append(f"page:{path}")
-        elif source in ("notice", "attachment"):
+        if not _append_page_ref(refs, url) and source in ("notice", "attachment"):
             refs.append("knowledge:notice")
+    return refs
+
+
+def _campus_web_refs(content: str) -> List[str]:
+    """search_campus_web 결과 JSON(또는 잘린 텍스트)에서 상위 3개 결과의 페이지 경로만 추출한다."""
+    urls: List[str] = []
+    try:
+        parsed = json.loads(content)
+        if not isinstance(parsed, dict):
+            return []
+        results = parsed.get("results")
+        if not isinstance(results, list):
+            return []
+        for item in results[:3]:
+            if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"]:
+                urls.append(item["url"])
+    except json.JSONDecodeError:
+        # 잘린 JSON에서는 결과 객체 경계별로 첫 "url"만 취해 attachments[].url 혼입을 막는다.
+        chunks = re.split(r'\{\s*"site_id"\s*:', content)[1:]
+        for chunk in chunks[:3]:
+            head = chunk.split('"attachments"', 1)[0]
+            url = _field(head, "url")
+            if url:
+                urls.append(url)
+    refs: List[str] = []
+    for url in urls:
+        _append_page_ref(refs, url)
     return refs
 
 
@@ -175,13 +211,16 @@ def extract_refs(task: Any) -> tuple[List[str], List[str], str, bool, bool]:
         args = call_args.get(str(m.get("tool_call_id")), {})
         if name == "search_knowledge":
             refs += _knowledge_refs(content)
+        elif name == "search_campus_web":
+            refs += _campus_web_refs(content)
         elif name == "search_notices":
             refs.append(_notice_ref(args))
-        elif name.startswith("browser_"):
-            url = str(args.get("url") or "")
-            path = _normalize_url_path(url) if url else ""
-            if path and not is_volatile_path(path):
-                refs.append(f"page:{path}")
+        elif name in _NAV_BROWSER_TOOLS:
+            m_url = _SNAPSHOT_URL_RE.search(content[:2000])
+            url = (m_url.group(1) if m_url else "") or str(args.get("url") or "")
+            _append_page_ref(refs, url)
+        elif name in ("browser_inspect_image", "browser_read"):
+            pass
         elif name == "read_site_guide":
             refs.append(f"guide:{args.get('site_id') or args.get('site') or ''}")
         else:
