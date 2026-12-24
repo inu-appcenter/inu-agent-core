@@ -120,11 +120,11 @@ async def test_schedule_agent_job_rejects_unsupported_repeat_type():
     tool = ScheduleAgentJobTool()
     res = await tool.execute(
         {
-            "goal": "매주 월요일 공지 요약",
+            "goal": "매달 1일 공지 요약",
             "targetTime": "09:00",
-            "repeatType": "WEEKLY",
+            "repeatType": "MONTHLY",
             "recipe": {
-                "goal": "매주 월요일 공지 요약",
+                "goal": "매달 1일 공지 요약",
                 "steps": [{"tool": "search_notices", "args": {"keywords": ["공지"]}}],
                 "condition": {"kind": "new_items", "key": "url"},
             },
