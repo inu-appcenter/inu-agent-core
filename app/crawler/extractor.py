@@ -28,6 +28,16 @@ _JS_REDIRECT_RE = re.compile(
 _LOGIN_TEXT_RE = re.compile(r"(?:통합로그인|포털\s*로그인|로그인이\s*필요|single\s*sign[- ]?on)", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"[ \t]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+_GENERIC_TITLES = frozenset({
+    "인천대학교",
+    "국립인천대학교",
+    "inu",
+    "incheon national university",
+    "게시판",
+    "공지사항",
+    "site move",
+})
+_ARTICLE_TITLE_CLASSES = ("view-title", "artclviewtitle")
 
 MAX_DISCOVERED_LINKS = 120
 MAX_RSS_BOARDS = 6
@@ -68,9 +78,12 @@ class _StructuredHtmlParser(HTMLParser):
         self._in_title = False
         self._in_heading = False
         self._in_a = False
+        self._article_title_depth = 0
+        self._hidden_depth = 0
         self._current_href: Optional[str] = None
         self._current_a_parts: List[str] = []
         self.title_parts: List[str] = []
+        self.article_title_parts: List[str] = []
         self.heading_parts: List[str] = []
         self.body_parts: List[str] = []
         self.attachments: List[Dict[str, str]] = []
@@ -96,6 +109,12 @@ class _StructuredHtmlParser(HTMLParser):
             return
         if t in self._BOILERPLATE_TAGS:
             self._boilerplate_depth += 1
+        cls_lower = attr_map.get("class", "").lower()
+        cls_tokens = set(cls_lower.split())
+        if self._hidden_depth > 0 or "hidden" in cls_tokens or "blind" in cls_tokens or "sr-only" in cls_tokens:
+            self._hidden_depth += 1
+        if self._article_title_depth > 0 or any(tok in cls_lower for tok in _ARTICLE_TITLE_CLASSES):
+            self._article_title_depth += 1
         if t == "input" and attr_map.get("type", "").lower() == "password":
             self.has_password_input = True
         if t == "title":
@@ -121,6 +140,10 @@ class _StructuredHtmlParser(HTMLParser):
             return
         if t in self._BOILERPLATE_TAGS and self._boilerplate_depth > 0:
             self._boilerplate_depth -= 1
+        if self._article_title_depth > 0:
+            self._article_title_depth -= 1
+        if self._hidden_depth > 0:
+            self._hidden_depth -= 1
         if t == "title":
             self._in_title = False
         elif t in self._HEADING_TAGS:
@@ -141,6 +164,8 @@ class _StructuredHtmlParser(HTMLParser):
             return
         if self._in_title:
             self.title_parts.append(data)
+        if self._article_title_depth > 0 and self._hidden_depth == 0:
+            self.article_title_parts.append(data)
         if self._in_heading and self._boilerplate_depth == 0:
             self.heading_parts.append(data)
         if self._in_a:
@@ -221,10 +246,18 @@ def extract_page(html: str, url: str) -> ExtractedPage:
     except Exception:
         pass
 
-    title = _WHITESPACE_RE.sub(" ", "".join(parser.title_parts)).strip()[:300]
-    headings = " | ".join(
-        h.strip() for h in "".join(parser.heading_parts).split("|") if h.strip()
-    )[:500]
+    raw_title = _WHITESPACE_RE.sub(" ", "".join(parser.title_parts)).strip()[:300]
+    article_title = _WHITESPACE_RE.sub(" ", "".join(parser.article_title_parts)).strip()[:300]
+    heading_list = [h.strip() for h in "".join(parser.heading_parts).split("|") if h.strip()]
+    headings = " | ".join(heading_list)[:500]
+
+    if article_title and article_title.lower() not in _GENERIC_TITLES:
+        title = article_title
+    elif raw_title and raw_title.lower() not in _GENERIC_TITLES:
+        title = raw_title
+    else:
+        fallback_heading = next((h for h in heading_list if h.lower() not in _GENERIC_TITLES), "")
+        title = (fallback_heading or raw_title)[:300]
 
     body = ""
     if trafilatura is not None and html:

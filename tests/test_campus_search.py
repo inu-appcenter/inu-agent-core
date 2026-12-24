@@ -191,3 +191,40 @@ async def test_internal_crawler_admin_api(monkeypatch):
     assert recrawl.json()["queued_count"] == 1
 
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_public_campus_search_api(monkeypatch):
+    from app.api.v1.campus_search import router as public_search_router
+
+    engine, sessionmaker, embedder = await _seed_search_db()
+    monkeypatch.setattr("app.crawler.search.default_embedder", lambda: embedder)
+
+    app = FastAPI()
+    app.include_router(public_search_router, prefix="/api/v1")
+
+    async def _override_session():
+        async with sessionmaker() as s:
+            yield s
+
+    app.dependency_overrides[get_db_session] = _override_session
+    client = TestClient(app)
+
+    empty = client.get("/api/v1/campus-search?q=")
+    assert empty.status_code == 200
+    assert empty.json()["count"] == 0
+
+    res = client.get("/api/v1/campus-search?q=졸업요건&site=컴공&limit=5")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["count"] >= 1
+    assert body["results"][0]["site_id"] == "dept_cse"
+    assert "took_ms" in body
+
+    sites_res = client.get("/api/v1/campus-search/sites")
+    assert sites_res.status_code == 200
+    site_ids = {s["site_id"] for s in sites_res.json()["sites"]}
+    assert {"dept_cse", "family_dorm"}.issubset(site_ids)
+    assert "disc_pending" not in site_ids
+
+    await engine.dispose()
