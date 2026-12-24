@@ -117,7 +117,10 @@ async def list_my_messages(
     user_id: str = Depends(get_current_agent_user_id),
     session: AsyncSession = Depends(get_db_session),
 ) -> Dict[str, Any]:
-    stmt = select(AgentMessage).where(AgentMessage.user_id == user_id)
+    stmt = select(AgentMessage).where(
+        AgentMessage.user_id == user_id,
+        AgentMessage.source_type != "CHAT_ROOM",
+    )
     if beforeId is not None:
         stmt = stmt.where(AgentMessage.id < beforeId)
     stmt = stmt.order_by(AgentMessage.id.desc()).limit(limit + 1)
@@ -345,13 +348,15 @@ async def create_onboarding_preview(
 
     interests = ", ".join(profile.interest_tags or ["학사", "장학"])
     briefing_time = profile.briefing_time or "08:00"
+    dept_prefix = f"{profile.department} 맞춤으로 " if profile.department else ""
     preview_text = (
-        f"연결을 마쳤어요. 내일부터 매일 {briefing_time}에 '{interests}' 위주로 아침 브리핑을 보내드릴게요.\n\n"
+        f"준비가 끝났어요. 내일부터 매일 {briefing_time}에 {dept_prefix}'{interests}' 소식과 마감을 먼저 골라 브리핑해드릴게요.\n\n"
         "아래 버튼으로 바로 첫 작업을 맡겨보실 수 있어요."
     )
     actions = [
-        {"type": "PROMPT", "label": "오늘 학사 일정 확인", "prompt": "이번 달 학사일정 알려줘"},
-        {"type": "PROMPT", "label": "최근 장학 공지 찾기", "prompt": "최근 장학금 공지 찾아줘"},
+        {"type": "PROMPT", "label": "이번 달 학사 일정", "prompt": "이번 달 학사일정 알려줘"},
+        {"type": "PROMPT", "label": "최근 장학 공지", "prompt": "최근 장학금 공지 찾아줘"},
+        {"type": "PROMPT", "label": "오늘 학식 메뉴", "prompt": "오늘 학식 메뉴 알려줘"},
     ]
     msg = AgentMessage(
         user_id=user_id,
