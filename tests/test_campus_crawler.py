@@ -73,7 +73,13 @@ def test_build_default_seeds_contains_unique_hosts_and_prefixes():
     assert len(keys) == len(set(keys))
     ids = {s["site_id"] for s in seeds}
     assert {"family_dorm", "family_global", "family_inucoop", "family_inugbcenter", "grad_main", "dept_cse"}.issubset(ids)
-    assert all(s["enabled"] is True and s["approved"] is True for s in seeds)
+    server_blocked = {"family_ctl", "family_intern"}
+    for s in seeds:
+        assert s["approved"] is True
+        if s["site_id"] in server_blocked:
+            assert s["enabled"] is False
+        else:
+            assert s["enabled"] is True
 
 
 def test_extract_page_and_chunking_and_rss_discovery():
