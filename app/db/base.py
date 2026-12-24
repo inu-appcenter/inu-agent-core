@@ -84,6 +84,18 @@ async def init_db(url: Optional[str] = None) -> bool:
         await conn.run_sync(Base.metadata.create_all)
         if dialect == "postgresql":
             await conn.execute(
+                text(
+                    "ALTER TABLE agent_profiles "
+                    "ADD COLUMN IF NOT EXISTS autonomy_level VARCHAR(24) NOT NULL DEFAULT 'confirm_all'"
+                )
+            )
+            await conn.execute(
+                text(
+                    "ALTER TABLE notice_structured_cache "
+                    "ADD COLUMN IF NOT EXISTS actionable BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
+            await conn.execute(
                 text("CREATE INDEX IF NOT EXISTS idx_crawl_pages_title_trgm ON crawl_pages USING GIN (title gin_trgm_ops)")
             )
             await conn.execute(
