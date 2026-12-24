@@ -9,7 +9,7 @@ from app.agent.control_tools import CONTROL_TOOL_NAMES
 from app.agent.episodes import turn_messages
 from app.agent.jobs.recipe import RecipeError, build_recipe, describe_condition, describe_steps, successful_calls
 from app.agent.jobs.runner import item_keys, parse_tool_items
-from app.agent.policy import check_rejection_guard, missing_intip_auth_result, tool_auth_kind
+from app.agent.policy import check_rejection_guard, has_required_auth, missing_intip_auth_result, tool_auth_kind
 from app.agent.state import AgentTask, PendingInterrupt
 from app.agent.turn_context import CallOutcome, RunContext, _browser_target, _user_turn
 from app.core.logging import logger
@@ -69,7 +69,7 @@ def preflight_mutation_gate(
     outcome: CallOutcome,
 ) -> Optional[List[AgentStreamEvent]]:
     """승인 카드를 띄우기 전에 인증 상태와 거절 원장을 검사한다."""
-    if tool_auth_kind(tool_name, tool) == "intip" and not rt.exec_context.get("auth"):
+    if tool_auth_kind(tool_name, tool) == "intip" and not has_required_auth(tool_name, tool, rt.exec_context):
         return build_intip_auth_required_events(task, rt, tool_name, outcome)
 
     blocked_reason = check_rejection_guard(task, _user_turn(task), tool_name, args)

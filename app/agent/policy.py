@@ -32,6 +32,9 @@ INTIP_AUTH_TOOLS = {
     "api_action_campus_watch",
 }
 
+# 자체 에이전트 세션(agent_user_id) 또는 인팁 계정 토큰(auth) 중 하나만 있으면 실행 가능한 도구
+AGENT_OR_INTIP_AUTH_TOOLS = {"schedule_agent_job"}
+
 _FALSE_COMPLETION_RE = re.compile(
     r"(?:등록|예약|설정|추가|변경|저장|신청|반납|연장|취소|삭제)\s*(?:했|해\s*드렸|완료|되었|됐)"
     r"|(?:빈\s*자리\s*(?:나면|생기면)\s*(?:바로\s*)?(?:알려\s*)?(?:드릴게요|드리겠습니다))"
@@ -50,6 +53,19 @@ def tool_auth_kind(tool_name: str, tool: Optional[BaseTool] = None) -> Optional[
     if isinstance(tool, ClientActionTool):
         return "device"
     return None
+
+
+def has_required_auth(
+    tool_name: str,
+    tool: Optional[BaseTool],
+    exec_context: Dict[str, Any],
+) -> bool:
+    """도구 실행에 필요한 인증(인팁 토큰 또는 자체 에이전트 세션)이 충족됐는지 반환."""
+    if tool_auth_kind(tool_name, tool) != "intip":
+        return True
+    if tool_name in AGENT_OR_INTIP_AUTH_TOOLS:
+        return bool(exec_context.get("auth") or exec_context.get("agent_user_id"))
+    return bool(exec_context.get("auth"))
 
 
 def missing_intip_auth_result(is_app: bool) -> Dict[str, Any]:
