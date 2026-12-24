@@ -7,6 +7,7 @@
 - request_confirmation: 학교 시스템을 바꾸는 작업을 실행 전 승인받기 → 승인 시 런타임이 그 호출을 그대로 실행
 """
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import ast
 import json
 import re
 
@@ -347,16 +348,41 @@ def call_signature(tool_name: str, arguments: Dict[str, Any]) -> str:
     return f"{tool_name}:{json.dumps(arguments or {}, sort_keys=True, ensure_ascii=False)}"
 
 
+def _flatten_option_values(item: Any) -> List[str]:
+    if isinstance(item, (list, tuple)):
+        out: List[str] = []
+        for sub in item:
+            out.extend(_flatten_option_values(sub))
+        return out
+    if isinstance(item, dict):
+        for key in ("label", "value", "text"):
+            val = item.get(key)
+            if val is not None and str(val).strip():
+                return [str(val).strip()]
+        return []
+    text = str(item).strip()
+    if not text:
+        return []
+    if text.startswith("[") and text.endswith("]"):
+        try:
+            parsed = ast.literal_eval(text)
+            if isinstance(parsed, (list, tuple)) and len(parsed) == 1:
+                return _flatten_option_values(parsed[0])
+        except (ValueError, SyntaxError):
+            pass
+    return [text]
+
+
 def normalize_options(raw: Any) -> List[str]:
     if not isinstance(raw, list):
         return []
-    out = []
+    out: List[str] = []
     for o in raw:
-        s = str(o).strip()
-        if s and s not in out:
-            out.append(s[:80])
-        if len(out) >= MAX_OPTIONS:
-            break
+        for s in _flatten_option_values(o):
+            if s and s not in out:
+                out.append(s[:80])
+            if len(out) >= MAX_OPTIONS:
+                return out
     return out
 
 
