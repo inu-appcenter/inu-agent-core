@@ -157,6 +157,94 @@ def needs_factual_tool_check(draft_answer: str) -> bool:
     return bool(_FAKE_OR_UNVERIFIED_FACT_RE.search(draft_answer or ""))
 
 
+_PURE_CHITCHAT_RE = re.compile(
+    r"^(?:안녕(?:하세요|하십니까)?|하이|헬로|ㅎㅇ|반가워(?:요)?|반갑습니다"
+    r"|고마워(?:요)?|고맙습니다|감사(?:해요|합니다|드립니다)?|땡큐|ㄳ|ㄱㅅ"
+    r"|수고(?:했어|했어요|하셨습니다|하세요)|잘\s*부탁(?:해|해요|드립니다)"
+    r"|응+|어+|네+|예+|넵|알겠(?:어|어요|습니다)|알았(?:어|어요)|오케이|ok|okay|좋아(?:요)?|굿|ㅋ+|ㅎ+"
+    r"|넌\s*누구(?:야|세요)?|누구(?:야|세요)|너는\s*뭐(?:야|하는\s*애야)?|뭐\s*할\s*수\s*있(?:어|나요|니)|뭘\s*할\s*수\s*있(?:어|나요|니))$",
+    re.IGNORECASE,
+)
+
+_REFORMAT_FOLLOWUP_RE = re.compile(
+    r"표로\s*(?:정리|만들어|바꿔)|요약\s*(?:해|좀)|짧게\s*(?:정리|요약|줄여|말해)"
+    r"|다시\s*설명|쉽게\s*설명|번역\s*(?:해|좀)|핵심만\s*(?:정리|말해|알려)",
+    re.IGNORECASE,
+)
+
+_PERSONAL_OR_REALTIME_RE = re.compile(
+    r"(?:내|제|이번\s*학기|다음\s*학기|지난\s*학기)\s*(?:시간표|성적|학점|학적|등록금|장학금|수강\s*내역|수강\s*과목|좌석|열람실|스터디룸|과제|출결)"
+    r"|좌석\s*(?:연장|반납|예약|배정|남은|취소)|열람실\s*(?:빈|좌석|예약)|스터디룸\s*(?:예약|취소|내역)"
+    r"|(?:오늘|내일|지금|이번\s*주)?\s*(?:학식|식당|메뉴|조식|중식|석식|날씨|미세먼지|기온|강수|버스|정류장|도착)"
+    r"|알림\s*(?:등록|추가|설정|목록|삭제|취소|해제)|리마인더|브리핑|선톡|방해금지|기억(?:해|목록|삭제)|잊어",
+    re.IGNORECASE,
+)
+
+_KNOWLEDGE_INTENT_OVERRIDE_RE = re.compile(
+    r"규정|기준|요건|졸업|방법|어떻게|앱|어플|장바구니|신청\s*방법|주의사항|학칙"
+    r"|가능(?:해|한가|하나요|합니까|할까)|되나요|돼요|수강\s*신청|수강신청",
+    re.IGNORECASE,
+)
+
+_ALLOWED_ZERO_TOOL_DRAFT_RE = re.compile(
+    r"인천대학교와\s*(?:관련|무관)|학교\s*관련\s*질문|범위\s*밖|도움을?\s*드리기\s*어렵"
+    r"|지원하지\s*않|확인하지\s*못했|확인할\s*수\s*없|자료에서\s*찾지\s*못했",
+    re.IGNORECASE,
+)
+
+
+def is_pure_chitchat_or_meta(user_message: str) -> bool:
+    """짧은 인사·감사·호응 및 순수 메타 질문인지 판별한다."""
+    normalized = re.sub(r"[\s!?.,~^]+", "", (user_message or "").strip())
+    if not normalized or len(normalized) > 28:
+        return False
+    return bool(_PURE_CHITCHAT_RE.match(normalized))
+
+
+def is_reformat_followup(user_message: str) -> bool:
+    """이전 턴 근거를 단순히 재정리·요약·번역해 달라는 요청인지 판별한다."""
+    return bool(_REFORMAT_FOLLOWUP_RE.search(user_message or ""))
+
+
+def is_personal_or_realtime_only_query(user_message: str) -> bool:
+    """규정/방법/앱 질의가 섞이지 않은 순수 개인·실시간 도구 전용 요청인지 판별한다."""
+    text = (user_message or "").strip()
+    if not text:
+        return False
+    if _KNOWLEDGE_INTENT_OVERRIDE_RE.search(text):
+        return False
+    return bool(_PERSONAL_OR_REALTIME_RE.search(text))
+
+
+def should_prefetch_knowledge(user_message: str, has_prior_evidence: bool = False) -> bool:
+    """0단계 병렬 지식 프리페치를 실행할 질문인지 결정론적으로 판별한다."""
+    text = (user_message or "").strip()
+    if not text:
+        return False
+    if is_pure_chitchat_or_meta(text):
+        return False
+    if is_personal_or_realtime_only_query(text):
+        return False
+    if has_prior_evidence and is_reformat_followup(text):
+        return False
+    return True
+
+
+def is_zero_tool_allowed_turn(
+    user_message: str,
+    draft_answer: str,
+    has_prior_evidence: bool = False,
+) -> bool:
+    """근거(evidence) 없이 도구 호출 0회로 답변을 내보내도 안전한 턴인지 판별한다."""
+    if is_pure_chitchat_or_meta(user_message):
+        return True
+    if has_prior_evidence and is_reformat_followup(user_message):
+        return True
+    if _ALLOWED_ZERO_TOOL_DRAFT_RE.search(draft_answer or ""):
+        return True
+    return False
+
+
 def has_date_reference(text: str) -> bool:
     """날짜·요일·일정 관련 표현이 포함됐는지 판별."""
     return bool(_DATE_REF_RE.search(text or ""))

@@ -108,7 +108,12 @@ class Settings(BaseSettings):
     # AI 서버 내부 검색 API(/inuchat/retrieve) 키. 비어 있으면 search_knowledge 도구를 노출하지 않는다.
     AI_SERVER_INTERNAL_API_KEY: str = ""
     # 규정 답은 서버가 근거와 대조해 다시 쓰므로, 켜면 첫 초안을 짧게(결론·근거 사실만) 쓰게 해 응답 시간을 줄인다
-    REVIEW_SHORT_DRAFT: bool = False
+    REVIEW_SHORT_DRAFT: bool = True
+    # 0단계 병렬 지식 프리페치 및 Default-Deny 근거화 정책
+    KNOWLEDGE_PREFETCH_ENABLED: bool = True
+    KNOWLEDGE_PREFETCH_TIMEOUT: float = 3.5
+    KNOWLEDGE_PREFETCH_LIMIT: int = 5
+    DEFAULT_DENY_UNGROUNDED_ENABLED: bool = True
     # 경로 기억 v2(app/agent/route_memory.py): 켜면 확정된 근거 경로를 힌트로 주고, 예전 브라우저 플레이북은 쓰지 않는다.
     # 꺼져 있어도 에피소드·신호·후보 경로는 쌓인다(행동만 바뀌지 않는다).
     ROUTE_MEMORY_V2: bool = True
