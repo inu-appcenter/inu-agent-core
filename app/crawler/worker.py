@@ -10,7 +10,7 @@ import argparse
 import asyncio
 from datetime import datetime, timedelta, timezone
 import signal
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
 
 import httpx

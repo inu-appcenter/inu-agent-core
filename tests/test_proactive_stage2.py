@@ -299,5 +299,15 @@ def test_crawler_hook_and_council_poller_pass_embedder(stage2_db, monkeypatch):
             ).scalars().all()
             assert len(council_msgs) >= 1
 
+            # embedder=None 경로가 app.crawler.embedder.default_embedder를 올바르게 import하는지 검증
+            import app.crawler.embedder as crawler_embedder
+
+            monkeypatch.setattr(crawler_embedder, "default_embedder", lambda: fake_embedder)
+            monkeypatch.setattr(settings, "CRAWLER_EMBEDDING_BASE_URL", "http://embed-test.local")
+            council_res_auto = await proactive_service.poll_council_notices(
+                session, now_kst=now, embedder=None
+            )
+            assert council_res_auto["processed"] == 1
+
     asyncio.run(_run())
 

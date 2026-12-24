@@ -546,9 +546,9 @@ async def poll_council_notices(
 ) -> Dict[str, Any]:
     """총학생회 최신 공지를 폴링해 선톡 엔진에 투입한다."""
     used_embedder = embedder
-    if used_embedder is None and settings.LLM_BASE_URL:
+    if used_embedder is None and (settings.CRAWLER_EMBEDDING_BASE_URL or settings.LLM_BASE_URL):
         try:
-            from app.rag.embedder import default_embedder
+            from app.crawler.embedder import default_embedder
 
             used_embedder = default_embedder()
         except Exception as exc:
