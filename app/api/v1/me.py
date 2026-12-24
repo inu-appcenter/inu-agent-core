@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.jwt_auth import get_current_agent_user_id
 from app.db.base import get_db_session
 from app.db.models import (
+    AgentCampusSnapshot,
     AgentDeliveryChannel,
     AgentDeviceToken,
     AgentMemory,
@@ -224,6 +225,8 @@ async def update_my_profile(
         profile.autonomy_level = body.autonomyLevel
     if body.campusSnapshotOptIn is not None:
         profile.campus_snapshot_opt_in = body.campusSnapshotOptIn
+        if not body.campusSnapshotOptIn:
+            await _delete_campus_snapshot_and_loops(session, user_id)
     if not profile.proactive_opt_in or not profile.briefing_enabled:
         from sqlalchemy import update
 
@@ -512,3 +515,230 @@ async def unregister_my_device(
         raise HTTPException(status_code=404, detail="등록된 기기를 찾을 수 없습니다.")
     await session.commit()
     return {"ok": True, "deleted": 1}
+
+
+
+async def _delete_campus_snapshot_and_loops(session: AsyncSession, user_id: str) -> None:
+    await session.execute(delete(AgentCampusSnapshot).where(AgentCampusSnapshot.user_id == user_id))
+    await session.execute(
+        delete(AgentOpenLoop).where(
+            AgentOpenLoop.user_id == user_id,
+            (AgentOpenLoop.source_key.startswith("lms:")) | (AgentOpenLoop.source_key.startswith("lib:")),
+        )
+    )
+
+
+class SnapshotTimetableItem(BaseModel):
+    dayOfWeek: str = Field(..., min_length=1, max_length=16)
+    startTime: str = Field(..., min_length=1, max_length=10)
+    endTime: str = Field(default="", max_length=10)
+    courseName: str = Field(..., min_length=1, max_length=100)
+    room: str = Field(default="", max_length=60)
+
+    model_config = {"extra": "ignore", "str_strip_whitespace": True}
+
+
+class SnapshotLmsTaskItem(BaseModel):
+    taskKey: str = Field(default="", max_length=80)
+    courseName: str = Field(default="", max_length=100)
+    title: str = Field(..., min_length=1, max_length=160)
+    dueAt: Optional[str] = Field(default=None, max_length=32)
+    submitted: bool = False
+
+    model_config = {"extra": "ignore", "str_strip_whitespace": True}
+
+
+class SnapshotLibraryLoanItem(BaseModel):
+    loanKey: str = Field(default="", max_length=80)
+    title: str = Field(..., min_length=1, max_length=160)
+    dueDate: str = Field(..., min_length=1, max_length=32)
+    renewable: bool = False
+
+    model_config = {"extra": "ignore", "str_strip_whitespace": True}
+
+
+class CampusSnapshotRequest(BaseModel):
+    timetable: Optional[List[SnapshotTimetableItem]] = None
+    lmsTasks: Optional[List[SnapshotLmsTaskItem]] = None
+    libraryLoans: Optional[List[SnapshotLibraryLoanItem]] = None
+
+    model_config = {"extra": "ignore"}
+
+
+def _parse_snapshot_dt(raw: Optional[str]) -> Optional[datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(s)
+        if len(s) == 10 and "T" not in s and " " not in s:
+            dt = dt.replace(hour=23, minute=59, second=59)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone(timedelta(hours=9)))
+    except ValueError:
+        return None
+
+
+async def _upsert_snapshot_loop(
+    session: AsyncSession,
+    *,
+    user_id: str,
+    source_key: str,
+    title: str,
+    category: str,
+    deadline_at: Optional[datetime],
+    mark_done: bool = False,
+) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    existing = (
+        await session.execute(
+            select(AgentOpenLoop).where(AgentOpenLoop.user_id == user_id, AgentOpenLoop.source_key == source_key)
+        )
+    ).scalar_one_or_none()
+    if mark_done:
+        if existing is not None and existing.status == "OPEN":
+            existing.status = "DONE"
+        return
+    if existing is not None:
+        existing.title = title
+        existing.deadline_at = deadline_at
+        if existing.status == "DONE":
+            existing.status = "OPEN"
+        return
+    loop = AgentOpenLoop(
+        user_id=user_id,
+        source_key=source_key,
+        title=title,
+        category=category,
+        deadline_at=deadline_at,
+        status="OPEN",
+    )
+    try:
+        async with session.begin_nested():
+            session.add(loop)
+            await session.flush()
+    except IntegrityError:
+        winner = (
+            await session.execute(
+                select(AgentOpenLoop).where(AgentOpenLoop.user_id == user_id, AgentOpenLoop.source_key == source_key)
+            )
+        ).scalar_one_or_none()
+        if winner is not None:
+            winner.title = title
+            winner.deadline_at = deadline_at
+            winner.status = "OPEN"
+
+
+@router.get("/campus-snapshot", summary="온디바이스 학사 요약 스냅샷 조회")
+async def get_my_campus_snapshot(
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    snap = (
+        await session.execute(select(AgentCampusSnapshot).where(AgentCampusSnapshot.user_id == user_id))
+    ).scalar_one_or_none()
+    return {"snapshot": snap.to_public_dict() if snap is not None else None}
+
+
+@router.post("/campus-snapshot", summary="온디바이스 학사 요약 스냅샷 동기화 (비민감 요약 전용)")
+async def sync_my_campus_snapshot(
+    body: CampusSnapshotRequest,
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    import hashlib
+
+    profile = await _ensure_profile(session, user_id)
+    if not profile.campus_snapshot_opt_in:
+        raise HTTPException(status_code=403, detail="학사 스냅샷 동기화에 먼저 동의해 주세요.")
+
+    now = utcnow()
+    snap = (
+        await session.execute(select(AgentCampusSnapshot).where(AgentCampusSnapshot.user_id == user_id))
+    ).scalar_one_or_none()
+    if snap is None:
+        snap = AgentCampusSnapshot(
+            user_id=user_id,
+            timetable_json=[],
+            lms_tasks_json=[],
+            library_loans_json=[],
+        )
+        session.add(snap)
+
+    if body.timetable is not None:
+        snap.timetable_json = [item.model_dump() for item in body.timetable[:60]]
+        snap.timetable_synced_at = now
+
+    if body.lmsTasks is not None:
+        cleaned_tasks = [item.model_dump() for item in body.lmsTasks[:50]]
+        snap.lms_tasks_json = cleaned_tasks
+        snap.tasks_synced_at = now
+        seen_lms_keys: set[str] = set()
+        for t in cleaned_tasks:
+            course = (t.get("courseName") or "").strip()
+            title = (t.get("title") or "").strip()
+            raw_key = (t.get("taskKey") or "").strip() or f"{course}:{title}"
+            skey = "lms:" + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]
+            if skey in seen_lms_keys:
+                continue
+            seen_lms_keys.add(skey)
+            label = (f"[과제] {course} - {title}" if course else f"[과제] {title}")[:200]
+            await _upsert_snapshot_loop(
+                session,
+                user_id=user_id,
+                source_key=skey,
+                title=label,
+                category="ACADEMIC",
+                deadline_at=_parse_snapshot_dt(t.get("dueAt")),
+                mark_done=bool(t.get("submitted")),
+            )
+
+    if body.libraryLoans is not None:
+        cleaned_loans = [item.model_dump() for item in body.libraryLoans[:30]]
+        snap.library_loans_json = cleaned_loans
+        snap.tasks_synced_at = now
+        seen_lib_keys: set[str] = set()
+        for l in cleaned_loans:
+            title = (l.get("title") or "").strip()
+            raw_key = (l.get("loanKey") or "").strip() or title
+            skey = "lib:" + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]
+            if skey in seen_lib_keys:
+                continue
+            seen_lib_keys.add(skey)
+            await _upsert_snapshot_loop(
+                session,
+                user_id=user_id,
+                source_key=skey,
+                title=f"[도서 반납] {title}"[:200],
+                category="GENERAL",
+                deadline_at=_parse_snapshot_dt(l.get("dueDate")),
+                mark_done=False,
+            )
+
+        prev_lib_loops = (
+            await session.execute(
+                select(AgentOpenLoop).where(
+                    AgentOpenLoop.user_id == user_id,
+                    AgentOpenLoop.source_key.startswith("lib:"),
+                    AgentOpenLoop.status == "OPEN",
+                )
+            )
+        ).scalars().all()
+        for lp in prev_lib_loops:
+            if lp.source_key not in seen_lib_keys:
+                lp.status = "DONE"
+
+    snap.updated_at = now
+    await session.commit()
+    await session.refresh(snap)
+    return {"ok": True, "snapshot": snap.to_public_dict()}
+
+
+@router.delete("/campus-snapshot", summary="온디바이스 학사 요약 스냅샷 삭제")
+async def delete_my_campus_snapshot(
+    user_id: str = Depends(get_current_agent_user_id),
+    session: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    await _delete_campus_snapshot_and_loops(session, user_id)
+    await session.commit()
+    return {"ok": True}
