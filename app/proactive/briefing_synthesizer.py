@@ -242,7 +242,7 @@ async def synthesize_morning_briefing(
             parts.append(f"오늘 학식 중식: {sanitize_text(cafeteria)}")
         parts.extend(snap_lines)
         if watch_highlights:
-            parts.extend(watch_highlights[:3])
+            parts.extend(sanitize_text(str(wh))[:160] for wh in watch_highlights[:3])
         fallback = ComposedProactive(
             title=title,
             body="\n".join(parts),

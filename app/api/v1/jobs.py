@@ -497,6 +497,8 @@ async def run_job_now(
             ).scalar_one_or_none()
             if job is None:
                 raise HTTPException(status_code=404, detail="예약 작업을 찾을 수 없습니다.")
+            if job.execution_side == "DEVICE":
+                raise HTTPException(status_code=400, detail="기기 감시 작업은 앱에서 자동으로 실행됩니다.")
             outcome = await execute_and_record_job(session, job, manual=True)
             return {"ok": True, **outcome, "note": "실행을 마쳤어요."}
 
