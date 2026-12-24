@@ -781,3 +781,112 @@ async def test_real_login_url_without_device_still_asks_for_link(fake_web):
     c = BrowserController({}, BrowserCapabilities(), "t")
     out = (await c.run("browser_open", {"url": "https://job.inu.ac.kr/sso/login"})).content
     assert "auth_required" in out
+
+
+def test_snapshot_collects_content_images_and_skips_ui_assets():
+    html = """
+    <html><head><title>행사 포스터</title></head><body>
+      <header><img src="/img/header_main.png"></header>
+      <div id="contents">
+        <p>포스터를 참고하세요.</p>
+        <img src="/upload/poster_2026.jpg" width="600" height="800">
+        <img src="/img/ico_new.png" width="16" height="16">
+        <img src="/img/logo_inu.png">
+        <img src="https://evil.example.com/ad.png">
+      </div>
+    </body></html>
+    """
+    snap = parse_html(html, "https://www.inu.ac.kr/bbs/dorm/1521/1/artclView.do")
+    assert snap["images"] == ["https://www.inu.ac.kr/upload/poster_2026.jpg"]
+
+
+async def test_format_snapshot_shows_images_only_when_text_is_short():
+    from app.agent.browser.controller import format_snapshot
+
+    short = format_snapshot({
+        "url": "https://www.inu.ac.kr/bbs/dorm/1521/1/artclView.do",
+        "title": "행사",
+        "text": "첨부 포스터 참고",
+        "elements": [],
+        "images": ["https://www.inu.ac.kr/upload/2026122415.jpg"],
+    })
+    assert "[본문 이미지]" in short
+    assert "2026122415.jpg" in short
+    assert "browser_inspect_image" in short
+
+    long_txt = format_snapshot({
+        "url": "https://www.inu.ac.kr/bbs/dorm/1521/2/artclView.do",
+        "title": "안내",
+        "text": "상세 안내 문구입니다. " * 30,
+        "elements": [],
+        "images": ["https://www.inu.ac.kr/upload/poster_2026.jpg"],
+    })
+    assert "[본문 이미지]" not in long_txt
+
+
+async def test_browser_open_extracts_hwpx_attachment(monkeypatch):
+    import io, zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "Contents/section0.xml",
+            '<hs:sec xmlns:hs="x" xmlns:hp="y"><hp:p><hp:run><hp:t>장학금 신청 마감 12월 31일</hp:t></hp:run></hp:p></hs:sec>'.encode("utf-8"),
+        )
+    hwpx_bytes = buf.getvalue()
+
+    async def fake_fetch_bounded(client, url, *, headers=None, method="GET", data=None, max_bytes=0):
+        return (
+            200,
+            url,
+            {
+                "content-type": "application/octet-stream",
+                "content-disposition": "attachment; filename=\"scholarship.hwpx\"",
+            },
+            None,
+            hwpx_bytes,
+        )
+
+    monkeypatch.setattr(controller_module, "fetch_inu_url_bounded", fake_fetch_bounded)
+    c = BrowserController({}, BrowserCapabilities(), "t")
+    out = (await c.run("browser_open", {"url": "https://cse.inu.ac.kr/bbs/cse/412/download.do?id=9"})).content
+    assert "[첨부파일] scholarship.hwpx" in out
+    assert "장학금 신청 마감 12월 31일" in out
+
+
+async def test_browser_inspect_image_validates_domain_and_calls_vision(monkeypatch):
+    from app.agent.browser import vision as vision_module
+
+    c = BrowserController({}, BrowserCapabilities(), "t")
+    blocked = (await c.run("browser_inspect_image", {"url": "https://evil.example.com/a.png"})).content
+    assert "학교 밖" in blocked
+
+    async def fake_fetch_bounded(client, url, *, headers=None, method="GET", data=None, max_bytes=0):
+        return (200, url, {"content-type": "image/png"}, None, b"\x89PNG\r\n\x1a\nfake")
+
+    class _FakeResp:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "신청기간: 2026-12-30까지"}}]}
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            return _FakeResp()
+
+    monkeypatch.setattr(vision_module, "fetch_inu_url_bounded", fake_fetch_bounded)
+    monkeypatch.setattr(vision_module.httpx, "AsyncClient", _FakeClient)
+
+    out = (await c.run("browser_inspect_image", {"url": "https://www.inu.ac.kr/upload/poster.png"})).content
+    assert "[이미지 분석 결과]" in out
+    assert "2026-12-30" in out

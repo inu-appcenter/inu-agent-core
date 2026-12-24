@@ -18,6 +18,11 @@ from app.tools.campus_web_fetch import validate_inu_url
 
 MAX_TEXT_CHARS = 30000
 MAX_ELEMENTS = 400
+MAX_CONTENT_IMAGES = 5
+_SKIP_IMAGE_RE = re.compile(
+    r"(?:logo|icon|ico_|btn_|button|bullet|arrow|bg_|sprite|banner|badge|sns_|spacer|blank|pixel|1x1)",
+    re.I,
+)
 
 _IGNORE_TAGS = {"script", "style", "noscript", "svg", "template"}
 _BLOCK_TAGS = {
@@ -114,6 +119,8 @@ class _SnapshotParser(HTMLParser):
         self.labels_by_id: Dict[str, str] = {}
         self.element_ids: Dict[str, Dict[str, Any]] = {}
         self.seen_hrefs: set = set()
+        self.seen_images: set = set()
+        self.images: List[str] = []
         self.k2_board: Optional[Tuple[str, str]] = None
 
     # ----------------------------------------------------------------- utils
@@ -196,10 +203,11 @@ class _SnapshotParser(HTMLParser):
                 self.seen_hrefs.add(src)
                 self._add({"kind": "link", "href": src,
                            "name": _name(f"(페이지 안 프레임) {a.get('title') or a.get('name') or ''}")})
-        elif t == "img" and self.open_link is not None:
+        elif t == "img":
             alt = a.get("alt", "")
-            if alt:
+            if self.open_link is not None and alt:
                 self.open_link["name_parts"].append(alt)
+            self._record_image(a)
         elif t == "input":
             self._handle_input(a)
         elif t == "button":
@@ -236,6 +244,25 @@ class _SnapshotParser(HTMLParser):
             }
         elif t == "label":
             self.open_label = {"for": a.get("for", ""), "parts": []}
+
+    def _record_image(self, a: Dict[str, str]) -> None:
+        if self.boiler_depth or len(self.images) >= MAX_CONTENT_IMAGES:
+            return
+        src = (a.get("src") or a.get("data-src") or "").strip()
+        if not src or src.startswith(("data:", "javascript:")):
+            return
+        # 작은 아이콘·장식 이미지는 제외
+        for dim_attr in ("width", "height"):
+            raw_dim = (a.get(dim_attr) or "").strip().lower().removesuffix("px")
+            if raw_dim.isdigit() and 0 < int(raw_dim) < 120:
+                return
+        resolved = urljoin(self.base_url, src)
+        if _SKIP_IMAGE_RE.search(urlparse(resolved).path):
+            return
+        if not validate_inu_url(resolved)[0] or resolved in self.seen_images:
+            return
+        self.seen_images.add(resolved)
+        self.images.append(resolved)
 
     def _handle_input(self, a: Dict[str, str]) -> None:
         typ = (a.get("type") or "").lower()
@@ -404,6 +431,7 @@ class _SnapshotParser(HTMLParser):
             "text": text[:MAX_TEXT_CHARS],
             "elements": ordered,
             "forms": self.forms,
+            "images": self.images,
             "has_password": self.has_password,
             "refresh": self.refresh,
         }

@@ -57,6 +57,7 @@ _BROWSER_STATUS_TITLES = {
     "browser_select": ("{site} 화면에서 항목을 고르는 중...", "{site} 화면 확인 완료"),
     "browser_back": ("이전 페이지로 돌아가는 중...", "이전 페이지 확인 완료"),
     "browser_read": ("페이지 내용을 자세히 읽는 중...", "페이지 내용 확인 완료"),
+    "browser_inspect_image": ("공지 이미지를 분석하는 중...", "공지 이미지 확인 완료"),
 }
 
 
