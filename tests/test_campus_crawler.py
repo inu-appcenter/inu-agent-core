@@ -341,3 +341,71 @@ async def test_piggyback_indexer_indexes_public_html_and_filters_noise(monkeypat
         assert len(chunks[0].embedding) == 1024
 
     await engine.dispose()
+
+
+def test_extract_page_meta_refresh_redirect():
+    html = (
+        '<html><head><title>site move</title>'
+        '<meta http-equiv="refresh" content="0;url=https://cse.inu.ac.kr:443/isis/index.do">'
+        '</head><body></body></html>'
+    )
+    extracted = extract_page(html, "https://cse.inu.ac.kr/")
+    assert extracted.redirect_url == "https://cse.inu.ac.kr/isis/index.do"
+    assert extracted.links[0][0] == "https://cse.inu.ac.kr/isis/index.do"
+
+
+def test_match_site_handles_k2web_sites_slug_and_bbs():
+    sites = [
+        CrawlSite(site_id="family_dorm", site_name="생활원", host="www.inu.ac.kr", path_prefix="/sites/dorm", seed_url="https://www.inu.ac.kr/sites/dorm/index.do", enabled=True),
+        CrawlSite(site_id="family_global", site_name="국제교류과", host="www.inu.ac.kr", path_prefix="/sites/global", seed_url="https://www.inu.ac.kr/sites/global/index.do", enabled=True),
+    ]
+    assert match_site("https://www.inu.ac.kr/sites/dorm/index.do", sites).site_id == "family_dorm"
+    assert match_site("https://www.inu.ac.kr/dorm/6521/subview.do", sites).site_id == "family_dorm"
+    assert match_site("https://www.inu.ac.kr/bbs/dorm/2003/artclView.do", sites).site_id == "family_dorm"
+    assert match_site("https://www.inu.ac.kr/global/123/subview.do", sites).site_id == "family_global"
+
+
+@pytest.mark.asyncio
+async def test_worker_follows_meta_refresh_without_indexing_stub():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sessionmaker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    root_url = "https://cse.inu.ac.kr/"
+    real_url = "https://cse.inu.ac.kr/isis/index.do"
+    pages = {
+        root_url: FetchResponse(
+            200,
+            root_url,
+            "text/html",
+            None,
+            None,
+            '<html><head><title>site move</title><meta http-equiv="refresh" content="0;url=https://cse.inu.ac.kr:443/isis/index.do"></head><body></body></html>',
+        ),
+        real_url: FetchResponse(
+            200,
+            real_url,
+            "text/html",
+            None,
+            None,
+            "<html><head><title>인천대학교 컴퓨터공학부</title></head><body><h1>컴퓨터공학부</h1><p>졸업요건은 130학점 이상입니다.</p></body></html>",
+        ),
+    }
+
+    worker = CrawlerWorker(sessionmaker, fetcher=_FakeFetcher(pages), embedder=MockCrawlerEmbedder(), batch_size=10)
+    await worker.bootstrap()
+    import httpx
+    async with httpx.AsyncClient() as client:
+        assert await worker.process_batch(client, site_id="dept_cse", limit=10) == 1
+        assert await worker.process_batch(client, site_id="dept_cse", limit=10) == 1
+
+    async with sessionmaker() as s:
+        stub = (await s.execute(select(CrawlPage).where(CrawlPage.url_hash == hash_url(root_url)))).scalar_one_or_none()
+        assert stub is None
+        real_page = (await s.execute(select(CrawlPage).where(CrawlPage.url_hash == hash_url(real_url)))).scalar_one()
+        assert "130학점" in real_page.body_text
+        fr_real = await s.get(CrawlFrontier, hash_url(real_url))
+        assert fr_real is not None and fr_real.depth == 0
+
+    await engine.dispose()
