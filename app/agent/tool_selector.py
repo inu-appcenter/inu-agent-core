@@ -97,7 +97,7 @@ _INTENT_TOOL_MAP = {
     ("학식", "식당", "메뉴", "점심", "저녁", "조식", "중식", "석식"): ["api_cafeteria"],
     ("등록금", "고지서", "납부"): ["action_portal_get_tuition"],
     ("장학금", "장학"): ["action_portal_get_scholarship"],
-    ("시간표", "수업시간표", "수강", "들은 과목", "듣는 과목", "들었던 과목", "학기 과목", "강의 목록"): [
+    ("시간표", "수업시간표", "수강 내역", "수강 과목", "수강중인", "들은 과목", "듣는 과목", "들었던 과목", "학기 과목", "강의 목록"): [
         "action_portal_get_student_timetable",
         "action_portal_get_semester_grades",
     ],

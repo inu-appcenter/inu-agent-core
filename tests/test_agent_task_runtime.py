@@ -87,6 +87,11 @@ def setup_runtime(monkeypatch):
         return []
 
     monkeypatch.setattr(runtime_module.AgentRuntime, "_select_tools", no_retrieval)
+
+    async def no_prefetch(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(runtime_module, "prefetch_knowledge", no_prefetch)
     # 테스트마다 메모리 저장소 사용
     agent_task_store._redis_unavailable = True
     agent_task_store._memory.clear()
@@ -350,6 +355,7 @@ def test_plan_is_completed_on_answer_but_not_after_a_declined_approval(monkeypat
 
 
 def test_leaked_template_token_is_hidden_and_the_step_is_retried(monkeypatch):
+    monkeypatch.setattr(runtime_module.settings, "DEFAULT_DENY_UNGROUNDED_ENABLED", False)
     llm = use_llm(monkeypatch, [
         answer_step("먼저 계획을 세워 진행하겠습니다.\n\n<|\"|>"),
         answer_step("학점교류 공지를 확인했습니다."),
@@ -371,6 +377,7 @@ def test_token_sanitizer_handles_tokens_split_across_chunks():
 
 
 def test_follow_up_message_keeps_server_side_history(monkeypatch):
+    monkeypatch.setattr(runtime_module.settings, "DEFAULT_DENY_UNGROUNDED_ENABLED", False)
     llm = use_llm(monkeypatch, [answer_step("첫 답변"), answer_step("두 번째 답변")])
     task_id = of_type(start("인천대 도서관 몇 시까지 해?"), "TASK")[0]["task_id"]
     start("주말에는?", task_id=task_id)

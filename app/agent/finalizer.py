@@ -58,9 +58,11 @@ async def stream_review_lines(
     shown: List[str],
     *,
     review_tokens_fn: Callable[..., AsyncGenerator[str, None]],
+    extra_evidence: str = "",
 ) -> AsyncGenerator[str, None]:
     """검토 답을 줄 단위로 흘리고, 흘린 줄은 shown에 담는다."""
-    evidence = _turn_evidence(task)
+    tool_evidence = _turn_evidence(task)
+    evidence = "\n".join(p for p in (extra_evidence, tool_evidence) if p)
     evidence_norm = _norm_menu(evidence)
 
     def clean(text: str) -> str:
@@ -123,12 +125,13 @@ async def finalize_without_tools_stream(
     note: str,
     *,
     stream_chat_fn: Callable[..., AsyncGenerator[str, None]],
+    extra_evidence: str = "",
 ) -> AsyncGenerator[AgentStreamEvent, None]:
     """도구 호출 예산 소진 또는 루프 종료 시 최종 답변만 생성해 스트리밍한다."""
     messages = [{"role": "system", "content": system_prompt}] + prompt_messages
     messages.append({"role": "system", "content": note + " 도구는 더 호출할 수 없으니 call: 형식을 쓰지 말고 답변 글만 쓰세요."})
     messages = compact_messages_to_budget(messages, max_context_tokens=settings.LLM_CONTEXT_WINDOW)
-    evidence = _turn_evidence(task)
+    evidence = "\n".join(p for p in (extra_evidence, _turn_evidence(task)) if p)
     chunks: List[str] = []
     try:
         async for ev, visible in stream_guarded_chat(messages, evidence, stream_chat_fn=stream_chat_fn):

@@ -73,6 +73,8 @@ class RunContext:
     started_at: float = field(default_factory=time.monotonic)
     offered_tools: set = field(default_factory=set)
     used_knowledge: bool = False
+    prefetched_knowledge: str = ""
+    prefetched_knowledge_hit: bool = False
     autonomy_level: str = "confirm_all"
 
 
@@ -188,8 +190,25 @@ def _user_turn(task: AgentTask) -> int:
     return sum(1 for m in task.messages if m.get("role") == "user")
 
 
-def _turn_evidence(task: AgentTask) -> str:
+def _has_prior_turn_evidence(task: AgentTask) -> bool:
+    """이번 턴 이전 대화에 실제 도구 근거가 있는지 확인한다."""
+    seen_current_user = False
+    for m in reversed(task.messages):
+        if m.get("role") == "user":
+            if not seen_current_user:
+                seen_current_user = True
+                continue
+            continue
+        if seen_current_user and m.get("role") == "tool" and m.get("name") not in CONTROL_TOOL_NAMES:
+            if str(m.get("content") or "").strip():
+                return True
+    return False
+
+
+def _turn_evidence(task: AgentTask, rt: Optional[RunContext] = None) -> str:
     parts: List[str] = []
+    if rt is not None and rt.prefetched_knowledge:
+        parts.append(rt.prefetched_knowledge)
     for m in reversed(task.messages):
         if m.get("role") == "user":
             break

@@ -19,7 +19,7 @@ from app.agent.guards import (
     _broad_question_note,
 )
 from app.agent.campus_search import campus_search_enabled, search_campus_web_schema
-from app.agent.knowledge_search import knowledge_search_enabled, search_knowledge_schema
+from app.agent.knowledge_search import SEARCH_KNOWLEDGE, knowledge_search_enabled, search_knowledge_schema
 from app.agent.notice_search import SEARCH_NOTICES, search_notices_schema
 from app.agent.output_guard import PROMPT_LEAK_REFUSAL, contains_prompt_leak
 from app.agent.playbook import playbook_store
@@ -27,6 +27,7 @@ from app.agent.policy import (
     find_date_weekday_mismatch,
     is_false_completion_after_decline,
     is_lms_query,
+    is_zero_tool_allowed_turn,
     needs_factual_tool_check,
 )
 from app.agent.skills import get_guide_body, match_relevant_guide_id
@@ -82,6 +83,21 @@ async def prepare_step_inputs(
         ls.playbook_hint_text,
         source_prompt_note(task),
     ]
+    if rt.prefetched_knowledge:
+        prefetch_block = (
+            "[사전 조회된 학교 공식 근거 — 최우선 참고]\n"
+            "아래는 질문에 대해 학교 공식 자료(학칙·공지·안내 페이지)에서 미리 조회한 근거입니다.\n"
+            "- 이 근거로 충분히 답할 수 있으면 근거의 정확한 명칭·수치·주의사항·출처 URL을 그대로 써서 답하세요.\n"
+            "- 근거에 없는 앱 이름·절차·메뉴 경로·권장사항을 지어내지 마세요.\n"
+            "- 개인 학적/성적/시간표 조회나 추가 공지·페이지 확인이 필요하면 필요한 도구를 이어서 호출하세요.\n"
+            f"{rt.prefetched_knowledge}"
+        )
+        if settings.REVIEW_SHORT_DRAFT:
+            prefetch_block += (
+                "\n[초안 작성]: 이 답은 서버가 근거와 대조해 다시 씁니다. 결론과 근거에서 찾은 사실"
+                "(명칭·숫자·조건·예외·주의사항·출처 URL)만 짧은 항목으로 쓰세요. 인사·꾸밈말은 쓰지 마세요."
+            )
+        notes.append(prefetch_block)
     if task.browser.get("refresh_pending"):
         notes.append(
             "[작업 화면] 사용자가 브라우저를 직접 조작한 뒤 돌려줬습니다. 화면이 바뀌었을 수 있으니 "
@@ -178,6 +194,7 @@ def evaluate_no_tool_guards(
     zero_tool_hold: bool,
     date_hold: bool,
     assign_call_ids_fn: Callable[[Dict[str, Any]], List[Dict[str, Any]]],
+    has_prior_evidence: bool = False,
 ) -> tuple[bool, str, List[Dict[str, Any]], List[str], bool]:
     """도구 호출 없이 끝난 응답을 검증해 재시도 여부 또는 강제 도구 호출을 반환한다."""
     if _SPECIAL_TOKEN_RE.search(content) and not ls.retried_broken_call:
@@ -215,14 +232,26 @@ def evaluate_no_tool_guards(
         logger.warning(f"[AGENT_TASK] blocked prompt leak in task={task.task_id}")
         return False, PROMPT_LEAK_REFUSAL, [], [], False
 
-    if zero_tool_hold and needs_factual_tool_check(cleaned):
+    if zero_tool_hold:
         user_q = task.latest_user_message()
-        inj_name = "read_site_guide" if is_lms_query(user_q) else SEARCH_NOTICES
-        inj_args: Dict[str, Any] = {"site_id": "lms"} if is_lms_query(user_q) else _followup_search_args(task)
-        logger.warning(f"[AGENT_TASK] blocked zero-tool factual claim in task={task.task_id}; forcing {inj_name}")
-        ls.retried_zero_tool_fact = True
-        forced = assign_call_ids_fn({"tool_calls": [{"type": "function", "function": {"name": inj_name, "arguments": inj_args}}]})
-        return False, "", forced, [], False
+        should_block = (
+            (settings.DEFAULT_DENY_UNGROUNDED_ENABLED and not is_zero_tool_allowed_turn(user_q, cleaned, has_prior_evidence))
+            or needs_factual_tool_check(cleaned)
+        )
+        if should_block:
+            if is_lms_query(user_q):
+                inj_name = "read_site_guide"
+                inj_args: Dict[str, Any] = {"site_id": "lms"}
+            elif knowledge_search_enabled():
+                inj_name = SEARCH_KNOWLEDGE
+                inj_args = {"queries": [user_q]}
+            else:
+                inj_name = SEARCH_NOTICES
+                inj_args = _followup_search_args(task)
+            logger.warning(f"[AGENT_TASK] blocked zero-tool ungrounded claim in task={task.task_id}; forcing {inj_name}")
+            ls.retried_zero_tool_fact = True
+            forced = assign_call_ids_fn({"tool_calls": [{"type": "function", "function": {"name": inj_name, "arguments": inj_args}}]})
+            return False, "", forced, [], False
 
     if date_hold:
         mismatch = find_date_weekday_mismatch(cleaned)

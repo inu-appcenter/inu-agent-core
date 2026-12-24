@@ -285,6 +285,51 @@ async def search_knowledge(args: Dict[str, Any], context: Optional[Dict[str, Any
     return await KnowledgeSearcher().search(args, context=context)
 
 
+async def prefetch_knowledge(
+    query: str,
+    *,
+    limit: Optional[int] = None,
+    timeout: Optional[float] = None,
+    context: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """0단계 병렬 프리페치용 단건 지식 검색.
+
+    지연 방지를 위해 `/inuchat/chat` 폴백은 호출하지 않고,
+    실패·타임아웃·0건 시 예외 없이 None을 반환한다.
+    """
+    if not knowledge_search_enabled():
+        return None
+    cleaned = str(query or "").strip()[:200]
+    if not cleaned:
+        return None
+    resolved_limit = max(1, min(MAX_LIMIT, int(limit if limit is not None else settings.KNOWLEDGE_PREFETCH_LIMIT)))
+    resolved_timeout = float(timeout if timeout is not None else settings.KNOWLEDGE_PREFETCH_TIMEOUT)
+    expanded = expand_query(cleaned)
+    body: Dict[str, Any] = {"queries": [expanded], "limit": resolved_limit, "include_expired": False}
+    url = f"{settings.INUCHAT_BASE_URL.rstrip('/')}/inuchat/retrieve"
+    headers = {"Authorization": f"Bearer {settings.AI_SERVER_INTERNAL_API_KEY}"}
+    try:
+        async with httpx.AsyncClient(timeout=resolved_timeout) as client:
+            resp = await client.post(url, json=body, headers=headers)
+    except httpx.TimeoutException:
+        logger.warning(f"[KNOWLEDGE_PREFETCH] timeout ({resolved_timeout}s) for query={cleaned[:60]}")
+        return None
+    except httpx.HTTPError as e:
+        logger.warning(f"[KNOWLEDGE_PREFETCH] connection error ({type(e).__name__}) for query={cleaned[:60]}")
+        return None
+    if resp.status_code != 200:
+        logger.warning(f"[KNOWLEDGE_PREFETCH] HTTP {resp.status_code} for query={cleaned[:60]}")
+        return None
+    try:
+        payload = resp.json()
+    except ValueError:
+        return None
+    formatted = format_results(payload)
+    if not formatted.get("count"):
+        return None
+    return json.dumps({"queries": [expanded], "prefetched": True, **formatted}, ensure_ascii=False)
+
+
 def search_knowledge_schema() -> Dict[str, Any]:
     return {"type": "function", "function": {
         "name": SEARCH_KNOWLEDGE,
