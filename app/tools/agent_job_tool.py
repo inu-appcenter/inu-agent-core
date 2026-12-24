@@ -107,9 +107,9 @@ class ScheduleAgentJobTool(BaseTool):
         self.description = (
             "정해진 시각·주기마다 서버 또는 사용자 기기(앱)가 대신 확인하고 조건이 맞을 때만 푸시로 알리는 '범용 감시·루틴'을 만듭니다. "
             "공개 감시(SERVER): 공지, 학교 웹페이지, 도서관 열람실 빈자리, 학식·날씨·정기 요약. "
-            "개인 기기 감시(DEVICE, Zero-Credential): executionSide='DEVICE'와 deviceActionId("
+            "개인 기기 감시(DEVICE, Zero-Credential, 최소 주기 30분·유저당 활성 최대 5개): executionSide='DEVICE'와 deviceActionId("
             + ", ".join(sorted(DEVICE_SAFE_ACTIONS))
-            + ")를 지정해 포털 성적·장학금·등록금·시간표, LMS 과제·강좌, 도서관 대출·좌석을 단말기에서 안전하게 감시할 수 있습니다. "
+            + ")를 지정해 단말기에서 안전하게 감시할 수 있습니다. 성적 공개 감시 기본 규칙은 PORTAL_GET_PROVISIONAL_GRADES(확정전 성적조회)입니다. "
             "읽기 전용(QUERY) 작업만 등록할 수 있습니다."
         )
         self.parameters_schema = {
@@ -208,7 +208,8 @@ class ScheduleAgentJobTool(BaseTool):
                 iv = int(raw_interval) if raw_interval is not None else 60
             except (TypeError, ValueError):
                 iv = 60
-            interval_minutes = max(15, min(1440, iv))
+            min_iv = 30 if execution_side == "DEVICE" else 15
+            interval_minutes = max(min_iv, min(1440, iv))
 
         weekdays: List[int] = []
         if repeat == "WEEKLY":
@@ -250,6 +251,18 @@ class ScheduleAgentJobTool(BaseTool):
                         ).scalar_one()
                         if int(cnt or 0) >= 15:
                             return {"error": "예약 작업은 최대 15개까지 만들 수 있어요. 안 쓰는 작업을 먼저 지워 주세요."}
+                        if execution_side == "DEVICE":
+                            dev_cnt = (
+                                await session.execute(
+                                    select(func.count(AgentJob.id)).where(
+                                        AgentJob.user_id == agent_user_id,
+                                        AgentJob.execution_side == "DEVICE",
+                                        AgentJob.enabled.is_(True),
+                                    )
+                                )
+                            ).scalar_one()
+                            if int(dev_cnt or 0) >= 5:
+                                return {"error": "활성 기기 감시는 최대 5개까지 등록할 수 있어요. 기존 감시를 끄거나 삭제한 뒤 다시 등록해 주세요."}
                         job = AgentJob(
                             user_id=agent_user_id,
                             title=recipe.goal[:120],

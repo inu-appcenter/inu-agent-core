@@ -310,3 +310,101 @@ def test_notice_extractor_backfills_missing_embedding_on_cache_hit(stage4_db):
             assert third.embedding is not None
 
     asyncio.run(_run())
+
+
+def test_stage45_erp_rules_guardrails_and_self_heal(stage4_db):
+    from app.rules.catalog import DEFAULT_ACTION_RULES
+
+    new_five = (
+        "PORTAL_GET_PROVISIONAL_GRADES",
+        "PORTAL_GET_COURSE_EVAL_STATUS",
+        "PORTAL_GET_GRADUATION_PROGRESS",
+        "PORTAL_GET_ATTENDANCE_APPEALS",
+        "PORTAL_GET_DORM_APPLICATION",
+    )
+    for aid in new_five:
+        assert aid in DEFAULT_ACTION_RULES
+        assert DEFAULT_ACTION_RULES[aid].action_type == "QUERY"
+        rec = validate_recipe(
+            {
+                "execution_side": "DEVICE",
+                "goal": f"{aid} 감시",
+                "steps": [{"tool": aid, "args": {}}],
+                "fallback": "none",
+            }
+        )
+        assert rec.execution_side == "DEVICE"
+
+    async def _seed_user():
+        sm = get_sessionmaker()
+        assert sm is not None
+        async with sm() as session:
+            user = AgentUser(identity_hash="hash-stage45-guard", status="ACTIVE")
+            session.add(user)
+            await session.commit()
+            return user.id
+
+    uid = asyncio.run(_seed_user())
+    tool = ScheduleAgentJobTool()
+
+    # 1) DEVICE 최소 주기 30분 강제 (15분 요청 -> 30분 보정)
+    created = asyncio.run(
+        tool.execute(
+            {
+                "goal": "확정전 성적 공개 알림",
+                "executionSide": "DEVICE",
+                "deviceActionId": "PORTAL_GET_PROVISIONAL_GRADES",
+                "repeatType": "INTERVAL",
+                "intervalMinutes": 15,
+            },
+            {"agent_user_id": uid},
+        )
+    )
+    assert created["ok"] is True
+    assert created["saved"]["intervalMinutes"] == 30
+    first_id = created["saved"]["id"]
+
+    # 2) 유저당 활성 DEVICE 감시 최대 5개 제한
+    for idx in range(4):
+        r = asyncio.run(
+            tool.execute(
+                {
+                    "goal": f"감시 {idx}",
+                    "executionSide": "DEVICE",
+                    "deviceActionId": new_five[idx + 1],
+                    "repeatType": "INTERVAL",
+                    "intervalMinutes": 60,
+                },
+                {"agent_user_id": uid},
+            )
+        )
+        assert r["ok"] is True
+
+    sixth = asyncio.run(
+        tool.execute(
+            {
+                "goal": "초과 감시",
+                "executionSide": "DEVICE",
+                "deviceActionId": "PORTAL_GET_PROVISIONAL_GRADES",
+                "repeatType": "INTERVAL",
+                "intervalMinutes": 60,
+            },
+            {"agent_user_id": uid},
+        )
+    )
+    assert "error" in sixth and "최대 5개" in sixth["error"]
+
+    # 3) 연속 3회 ERROR 보고 시 STOPPED + enabled=False 자동 전환
+    token, _ = issue_agent_jwt(uid)
+    headers = {"X-Agent-Auth": f"Bearer {token}"}
+    with TestClient(app) as client:
+        for expected_status, expected_enabled in (("ERROR", True), ("ERROR", True), ("STOPPED", False)):
+            res = client.post(
+                f"/api/v1/agent/jobs/{first_id}/device-report",
+                headers=headers,
+                json={"changed": False, "digestHash": "", "status": "ERROR"},
+            )
+            assert res.status_code == 200
+            assert res.json()["job"]["lastStatus"] == expected_status
+            assert res.json()["job"]["enabled"] is expected_enabled
+

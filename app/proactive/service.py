@@ -542,6 +542,7 @@ async def run_briefings_for_time(
             matched_notices = [n for n in recent_notices if classify_delivery_tier(n, p, now) in ("immediate", "briefing")]
             user_schedules = (schedules_by_user or {}).get(p.user_id, [])
             user_memories, open_loops = await _load_user_memories_and_loops(session, p.user_id, now)
+            watch_highlights = await _load_watch_highlights(session, p.user_id, now)
             composed = compose_morning_briefing(
                 p,
                 matched_notices,
@@ -551,6 +552,25 @@ async def run_briefings_for_time(
                 memories=user_memories,
                 open_loops=open_loops,
             )
+            if composed is None and watch_highlights:
+                composed = ComposedProactive(
+                    title=f"{now.month}/{now.day} 아침 브리핑",
+                    body="\n".join(watch_highlights[:3]),
+                    cards=[],
+                    actions=[
+                        {"type": "PROMPT", "label": "오늘 일정 정리", "prompt": "오늘 챙겨야 할 학사 일정과 마감 정리해줘"},
+                    ],
+                    topic_tags=["BRIEFING"],
+                )
+            elif composed is not None and watch_highlights:
+                extra = "\n".join(watch_highlights[:2])
+                composed = ComposedProactive(
+                    title=composed.title,
+                    body=f"{composed.body}\n\n{extra}"[:1200],
+                    cards=composed.cards,
+                    actions=composed.actions,
+                    topic_tags=composed.topic_tags,
+                )
             if composed is None:
                 skipped["empty_briefing"] = skipped.get("empty_briefing", 0) + 1
                 continue

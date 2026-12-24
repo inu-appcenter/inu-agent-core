@@ -25,6 +25,7 @@ from app.core.auth_token import first_token
 from app.core.config import settings
 from app.core.http_client import http_client_manager
 from app.core.jwt_auth import verify_agent_jwt
+from app.core.logging import logger
 from app.db.base import get_db_session, is_db_enabled
 from app.db.models import AgentDeliveryChannel, AgentDeliveryLog, AgentJob, AgentMessage, AgentProfile, AgentUser, utcnow
 from app.proactive.nudge_guard import KST, evaluate_nudge
@@ -33,6 +34,9 @@ from app.proactive.service import DEFAULT_ADAPTERS
 router = APIRouter()
 
 MAX_JOBS_PER_USER = 15
+MAX_ACTIVE_DEVICE_WATCHES = 5
+MAX_CONSECUTIVE_DEVICE_ERRORS = 3
+MIN_DEVICE_INTERVAL_MINUTES = 30
 _HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
 
@@ -280,6 +284,28 @@ async def create_job(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"유효하지 않은 작업 레시피입니다: {exc}")
 
+    if validated.execution_side == "DEVICE":
+        active_dev_count = (
+            await session.execute(
+                select(func.count(AgentJob.id)).where(
+                    AgentJob.user_id == agent_user_id,
+                    AgentJob.execution_side == "DEVICE",
+                    AgentJob.enabled.is_(True),
+                )
+            )
+        ).scalar_one()
+        if int(active_dev_count or 0) >= MAX_ACTIVE_DEVICE_WATCHES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"활성 기기 감시는 최대 {MAX_ACTIVE_DEVICE_WATCHES}개까지 등록할 수 있어요.",
+            )
+
+    interval_minutes = None
+    if body.repeatType == "INTERVAL":
+        raw_iv = int(body.intervalMinutes or 60)
+        min_iv = MIN_DEVICE_INTERVAL_MINUTES if validated.execution_side == "DEVICE" else 15
+        interval_minutes = max(min_iv, min(1440, raw_iv))
+
     expires_at = None
     if validated.execution_side == "DEVICE" or body.repeatType == "INTERVAL" or body.ttlDays is not None:
         ttl_days = int(body.ttlDays) if body.ttlDays is not None else 14
@@ -293,7 +319,7 @@ async def create_job(
         target_time=body.targetTime,
         repeat_type=body.repeatType,
         execution_side=validated.execution_side,
-        interval_minutes=body.intervalMinutes if body.repeatType == "INTERVAL" else None,
+        interval_minutes=interval_minutes,
         weekdays_json=body.weekdays if body.repeatType == "WEEKLY" else [],
         one_shot=bool(body.oneShot or body.repeatType == "ONCE"),
         expires_at=expires_at,
@@ -376,11 +402,26 @@ async def report_device_job(
 
     now = utcnow()
     job.last_run_at = now
+    recipe_meta = dict(job.recipe_json) if isinstance(job.recipe_json, dict) else {}
     if body.status == "ERROR":
-        job.last_status = "ERROR"
+        err_count = int(recipe_meta.get("_consecutive_errors") or 0) + 1
+        recipe_meta["_consecutive_errors"] = err_count
+        job.recipe_json = recipe_meta
+        if err_count >= MAX_CONSECUTIVE_DEVICE_ERRORS:
+            job.last_status = "STOPPED"
+            job.enabled = False
+            logger.warning(
+                f"[WATCH_SELF_HEAL] device watch stopped job_id={job.id} user={agent_user_id} consecutive_errors={err_count}"
+            )
+        else:
+            job.last_status = "ERROR"
         await session.commit()
         await session.refresh(job)
         return {"ok": True, "job": job.to_public_dict()}
+
+    if recipe_meta.get("_consecutive_errors"):
+        recipe_meta["_consecutive_errors"] = 0
+        job.recipe_json = recipe_meta
 
     if body.digestHash:
         job.last_digest_hash = body.digestHash[:64]
