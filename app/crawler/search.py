@@ -1,6 +1,7 @@
 """인천대학교 통합 검색 하이브리드 검색기 (pg_trgm + pgvector halfvec RRF + 동의어 확장)."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -171,16 +172,12 @@ def _merge_rrf(
     return results
 
 
-async def _search_postgres(
+async def _run_postgres_kw(
     session: AsyncSession,
     raw_query: str,
     expanded_query: str,
     terms: Sequence[str],
-    query_vec: Optional[List[float]],
-    hint_site_ids: List[str],
-    limit: int,
 ) -> List[Dict[str, Any]]:
-    dim = int(settings.CRAWLER_EMBEDDING_DIM)
     like_patterns = [f"%{t}%" for t in terms[:6]] or [f"%{raw_query}%"]
     title_like_clauses = " OR ".join(f"p.title ILIKE :lk{i}" for i in range(len(like_patterns)))
     chunk_like_clauses = " OR ".join(f"c.chunk_text ILIKE :lk{i}" for i in range(len(like_patterns)))
@@ -259,37 +256,53 @@ async def _search_postgres(
         """
     )
     kw_res = await session.execute(kw_sql, params)
-    kw_rows = [dict(r) for r in kw_res.mappings().all()]
+    return [dict(r) for r in kw_res.mappings().all()]
 
-    vec_rows: List[Dict[str, Any]] = []
-    if query_vec:
-        vec_sql = text(
-            f"""
-            WITH top_vec AS (
-                SELECT c.id AS chunk_id, c.page_id, c.chunk_text,
-                       (c.embedding <=> CAST(:vec AS halfvec({dim}))) AS dist
-                FROM crawl_chunks c
-                WHERE c.embedding IS NOT NULL
-                ORDER BY c.embedding <=> CAST(:vec AS halfvec({dim}))
-                LIMIT :vec_k
-            )
-            SELECT tv.chunk_id, p.id AS page_id, p.site_id, s.site_name,
-                   p.title, p.canonical_url AS url, tv.chunk_text, p.published_at, p.attachments,
-                   tv.dist
-            FROM top_vec tv
-            JOIN crawl_pages p ON p.id = tv.page_id
-            JOIN crawl_sites s ON s.site_id = p.site_id
-            WHERE s.enabled = TRUE
-            ORDER BY tv.dist ASC
-            LIMIT :k
-            """
-        )
-        vec_res = await session.execute(
-            vec_sql,
-            {"vec": _format_pg_vector(query_vec), "k": CANDIDATE_K, "vec_k": CANDIDATE_K * 2},
-        )
-        vec_rows = [dict(r) for r in vec_res.mappings().all()]
 
+async def _run_postgres_vec(
+    session: AsyncSession,
+    query_vec: List[float],
+) -> List[Dict[str, Any]]:
+    dim = int(settings.CRAWLER_EMBEDDING_DIM)
+    vec_sql = text(
+        f"""
+        WITH top_vec AS (
+            SELECT c.id AS chunk_id, c.page_id, c.chunk_text,
+                   (c.embedding <=> CAST(:vec AS halfvec({dim}))) AS dist
+            FROM crawl_chunks c
+            WHERE c.embedding IS NOT NULL
+            ORDER BY c.embedding <=> CAST(:vec AS halfvec({dim}))
+            LIMIT :vec_k
+        )
+        SELECT tv.chunk_id, p.id AS page_id, p.site_id, s.site_name,
+               p.title, p.canonical_url AS url, tv.chunk_text, p.published_at, p.attachments,
+               tv.dist
+        FROM top_vec tv
+        JOIN crawl_pages p ON p.id = tv.page_id
+        JOIN crawl_sites s ON s.site_id = p.site_id
+        WHERE s.enabled = TRUE
+        ORDER BY tv.dist ASC
+        LIMIT :k
+        """
+    )
+    vec_res = await session.execute(
+        vec_sql,
+        {"vec": _format_pg_vector(query_vec), "k": CANDIDATE_K, "vec_k": CANDIDATE_K * 2},
+    )
+    return [dict(r) for r in vec_res.mappings().all()]
+
+
+async def _search_postgres(
+    session: AsyncSession,
+    raw_query: str,
+    expanded_query: str,
+    terms: Sequence[str],
+    query_vec: Optional[List[float]],
+    hint_site_ids: List[str],
+    limit: int,
+) -> List[Dict[str, Any]]:
+    kw_rows = await _run_postgres_kw(session, raw_query, expanded_query, terms)
+    vec_rows = await _run_postgres_vec(session, query_vec) if query_vec else []
     return _merge_rrf(
         kw_rows,
         vec_rows,
@@ -392,24 +405,36 @@ async def hybrid_search(
     expanded_query, highlight_terms = expand_query(raw_combined)
     effective_hint = (site_hint or "").strip() or infer_site_hint(raw_combined)
     hint_site_ids = await _resolve_hint_site_ids(session, effective_hint)
-    degraded = False
-    query_vec: Optional[List[float]] = None
-
     emb = embedder or default_embedder()
-    try:
-        vecs = await emb.embed([expanded_query])
-        if vecs and vecs[0]:
-            query_vec = vecs[0]
-    except Exception as exc:
-        degraded = True
-        logger.warning(f"[CAMPUS_SEARCH] embedding failed, falling back to keyword-only: {exc}")
+
+    async def _embed_safe() -> Tuple[Optional[List[float]], bool]:
+        try:
+            vecs = await emb.embed([expanded_query])
+            if vecs and vecs[0]:
+                return vecs[0], False
+            return None, False
+        except Exception as exc:
+            logger.warning(f"[CAMPUS_SEARCH] embedding failed, falling back to keyword-only: {exc}")
+            return None, True
 
     bind = session.get_bind()
     if bind is not None and bind.dialect.name == "postgresql":
-        results = await _search_postgres(
-            session, raw_combined, expanded_query, highlight_terms, query_vec, hint_site_ids, limit
+        # 임베딩 HTTP 호출과 키워드 SQL은 자원이 분리되어 있으므로 병렬 실행한다.
+        (query_vec, degraded), kw_rows = await asyncio.gather(
+            _embed_safe(),
+            _run_postgres_kw(session, raw_combined, expanded_query, highlight_terms),
+        )
+        vec_rows = await _run_postgres_vec(session, query_vec) if query_vec else []
+        results = _merge_rrf(
+            kw_rows,
+            vec_rows,
+            raw_query=raw_combined,
+            terms=highlight_terms,
+            hint_site_ids=set(hint_site_ids),
+            limit=limit,
         )
     else:
+        query_vec, degraded = await _embed_safe()
         results = await _search_sqlite(session, raw_combined, highlight_terms, query_vec, hint_site_ids, limit)
 
     return {
