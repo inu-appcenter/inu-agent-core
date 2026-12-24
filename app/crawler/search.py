@@ -1,9 +1,9 @@
-"""인천대학교 통합 검색 하이브리드 검색기 (pg_trgm + pgvector halfvec RRF)."""
+"""인천대학교 통합 검색 하이브리드 검색기 (pg_trgm + pgvector halfvec RRF + 동의어 확장)."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from sqlalchemy import select, text
@@ -13,14 +13,20 @@ from app.agent.campus_sites import _SHORT_NAMES, dept_site
 from app.core.config import settings
 from app.core.logging import logger
 from app.crawler.embedder import CrawlerEmbedder, default_embedder
+from app.crawler.extractor import strip_k2web_boilerplate
+from app.crawler.synonyms import expand_query, infer_site_hint
 from app.db.crawl_models import CrawlChunk, CrawlPage, CrawlSite
 
 CANDIDATE_K = 30
 RRF_K = 60
-RECENT_DAYS = 180
+RECENT_90_DAYS = 90
+RECENT_180_DAYS = 180
+RECENT_365_DAYS = 365
 OLD_DAYS = 730
-SNIPPET_CHARS = 500
+SNIPPET_BEFORE = 60
+SNIPPET_AFTER = 200
 _TOKEN_RE = re.compile(r"[가-힣a-zA-Z0-9]{2,}")
+_META_HEADER_RE = re.compile(r"^\[[^\]]+\][^\n]*\n?")
 
 
 def _utcnow() -> datetime:
@@ -47,22 +53,74 @@ async def _resolve_hint_site_ids(session: AsyncSession, site_hint: Optional[str]
     return list(dict.fromkeys(matched))
 
 
-def _freshness_boost(published_at: Optional[datetime], now: datetime) -> float:
+def _freshness_boost(published_at: Optional[datetime], url: str, now: datetime) -> float:
+    """inu-portal-server의 3단계 최신성 가중치(90/180/365일)를 RRF 스케일에 맞춰 반영한다."""
     if published_at is None:
         return 0.0
     pub = published_at if published_at.tzinfo is not None else published_at.replace(tzinfo=timezone.utc)
     age_days = (now - pub).days
-    if age_days <= RECENT_DAYS:
+    if age_days <= RECENT_90_DAYS:
+        return 0.008
+    if age_days <= RECENT_180_DAYS:
+        return 0.005
+    if age_days <= RECENT_365_DAYS:
         return 0.003
-    if age_days >= OLD_DAYS:
-        return -0.002
+    if age_days > OLD_DAYS:
+        return -0.006 if "artclview.do" in (url or "").lower() else -0.001
     return 0.0
+
+
+def _title_boost(title: str, raw_query: str, terms: Sequence[str]) -> float:
+    """제목에 검색어 구문이나 핵심 토큰이 그대로 들어가면 가산점을 준다."""
+    tl = (title or "").lower()
+    if not tl:
+        return 0.0
+    compact_title = tl.replace(" ", "")
+    compact_q = (raw_query or "").lower().replace(" ", "")
+    if compact_q and compact_q in compact_title:
+        return 0.015
+    hits = sum(1 for t in terms if t.lower() in compact_title)
+    if hits == 0:
+        return 0.0
+    return min(0.012, hits * 0.004)
+
+
+def _build_snippet(chunk_text: str, terms: Sequence[str]) -> str:
+    """메타 헤더와 K2Web UI 노이즈를 걷어내고 검색어 주변 문맥을 발췌한다."""
+    body = _META_HEADER_RE.sub("", chunk_text or "")
+    body = strip_k2web_boilerplate(body).replace("\n", " ")
+    body = re.sub(r"\s{2,}", " ", body).strip()
+    if not body:
+        return ""
+
+    low = body.lower()
+    match_pos = -1
+    for term in terms:
+        pos = low.find(term.lower())
+        if pos >= 0:
+            match_pos = pos
+            break
+
+    max_len = SNIPPET_BEFORE + SNIPPET_AFTER
+    if match_pos < 0:
+        return body[:max_len] + ("…" if len(body) > max_len else "")
+
+    start = max(0, match_pos - SNIPPET_BEFORE)
+    end = min(len(body), match_pos + SNIPPET_AFTER)
+    snippet = body[start:end].strip()
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(body):
+        snippet = snippet + "…"
+    return snippet
 
 
 def _merge_rrf(
     kw_rows: List[Dict[str, Any]],
     vec_rows: List[Dict[str, Any]],
     *,
+    raw_query: str,
+    terms: Sequence[str],
     hint_site_ids: set[str],
     limit: int,
 ) -> List[Dict[str, Any]]:
@@ -83,11 +141,11 @@ def _merge_rrf(
     for cid, row in by_chunk.items():
         if hint_site_ids and row["site_id"] in hint_site_ids:
             scores[cid] *= 1.3
-        scores[cid] += _freshness_boost(row.get("published_at"), now)
+        scores[cid] += _title_boost(str(row.get("title") or ""), raw_query, terms)
+        scores[cid] += _freshness_boost(row.get("published_at"), str(row.get("url") or ""), now)
 
     ranked = sorted(scores.items(), key=lambda kv: -kv[1])
 
-    # 같은 페이지는 최고 점수 청크 1개만 유지해 다양성을 확보한다.
     results: List[Dict[str, Any]] = []
     seen_pages: set[int] = set()
     for cid, score in ranked:
@@ -103,7 +161,7 @@ def _merge_rrf(
             "site_name": row["site_name"],
             "title": row["title"],
             "url": row["url"],
-            "snippet": str(row["chunk_text"] or "")[:SNIPPET_CHARS],
+            "snippet": _build_snippet(str(row["chunk_text"] or ""), terms),
             "published_at": pub_str,
             "attachments": list(row.get("attachments") or [])[:5],
             "score": round(score, 5),
@@ -115,27 +173,38 @@ def _merge_rrf(
 
 async def _search_postgres(
     session: AsyncSession,
-    combined_query: str,
+    raw_query: str,
+    expanded_query: str,
+    terms: Sequence[str],
     query_vec: Optional[List[float]],
     hint_site_ids: List[str],
     limit: int,
 ) -> List[Dict[str, Any]]:
     dim = int(settings.CRAWLER_EMBEDDING_DIM)
+    like_patterns = [f"%{t}%" for t in terms[:6]] or [f"%{raw_query}%"]
+    like_clauses = " OR ".join(
+        f"p.title ILIKE :lk{i} OR c.chunk_text ILIKE :lk{i}" for i in range(len(like_patterns))
+    )
+    params: Dict[str, Any] = {"q": raw_query, "eq": expanded_query, "k": CANDIDATE_K}
+    for i, pat in enumerate(like_patterns):
+        params[f"lk{i}"] = pat
+
     kw_sql = text(
-        """
+        f"""
         SELECT c.id AS chunk_id, p.id AS page_id, p.site_id, s.site_name,
                p.title, p.canonical_url AS url, c.chunk_text, p.published_at, p.attachments,
-               (similarity(p.title, :q) * 2.0 + similarity(c.chunk_text, :q)) AS kw_score
+               (GREATEST(similarity(p.title, :q), similarity(p.title, :eq)) * 5.0
+                + GREATEST(similarity(c.chunk_text, :q), similarity(c.chunk_text, :eq))) AS kw_score
         FROM crawl_chunks c
         JOIN crawl_pages p ON p.id = c.page_id
         JOIN crawl_sites s ON s.site_id = p.site_id
         WHERE s.enabled = TRUE
-          AND (p.title % :q OR c.chunk_text % :q OR p.title ILIKE :like_q OR c.chunk_text ILIKE :like_q)
+          AND (p.title % :q OR c.chunk_text % :q OR p.title % :eq OR {like_clauses})
         ORDER BY kw_score DESC
         LIMIT :k
         """
     )
-    kw_res = await session.execute(kw_sql, {"q": combined_query, "like_q": f"%{combined_query}%", "k": CANDIDATE_K})
+    kw_res = await session.execute(kw_sql, params)
     kw_rows = [dict(r) for r in kw_res.mappings().all()]
 
     vec_rows: List[Dict[str, Any]] = []
@@ -156,7 +225,14 @@ async def _search_postgres(
         vec_res = await session.execute(vec_sql, {"vec": _format_pg_vector(query_vec), "k": CANDIDATE_K})
         vec_rows = [dict(r) for r in vec_res.mappings().all()]
 
-    return _merge_rrf(kw_rows, vec_rows, hint_site_ids=set(hint_site_ids), limit=limit)
+    return _merge_rrf(
+        kw_rows,
+        vec_rows,
+        raw_query=raw_query,
+        terms=terms,
+        hint_site_ids=set(hint_site_ids),
+        limit=limit,
+    )
 
 
 def _cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
@@ -168,7 +244,8 @@ def _cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
 
 async def _search_sqlite(
     session: AsyncSession,
-    combined_query: str,
+    raw_query: str,
+    terms: Sequence[str],
     query_vec: Optional[List[float]],
     hint_site_ids: List[str],
     limit: int,
@@ -191,7 +268,7 @@ async def _search_sqlite(
         .where(CrawlSite.enabled.is_(True))
     )
     rows = (await session.execute(stmt)).all()
-    tokens = [t.lower() for t in _TOKEN_RE.findall(combined_query)] or [combined_query.lower()]
+    tokens = [t.lower() for t in terms] or [t.lower() for t in _TOKEN_RE.findall(raw_query)] or [raw_query.lower()]
 
     kw_scored: List[Tuple[float, Dict[str, Any]]] = []
     vec_scored: List[Tuple[float, Dict[str, Any]]] = []
@@ -211,7 +288,7 @@ async def _search_sqlite(
         }
         tl = (title or "").lower()
         cl = (ctext or "").lower()
-        kw_score = sum((2.0 if tok in tl else 0.0) + (1.0 if tok in cl else 0.0) for tok in tokens)
+        kw_score = sum((5.0 if tok in tl else 0.0) + (1.0 if tok in cl else 0.0) for tok in tokens)
         if kw_score > 0:
             kw_scored.append((kw_score, item))
         if q_arr is not None and isinstance(emb, list) and len(emb) == len(q_arr):
@@ -223,7 +300,14 @@ async def _search_sqlite(
     vec_scored.sort(key=lambda x: -x[0])
     kw_rows = [it for _, it in kw_scored[:CANDIDATE_K]]
     vec_rows = [it for _, it in vec_scored[:CANDIDATE_K]]
-    return _merge_rrf(kw_rows, vec_rows, hint_site_ids=set(hint_site_ids), limit=limit)
+    return _merge_rrf(
+        kw_rows,
+        vec_rows,
+        raw_query=raw_query,
+        terms=tokens,
+        hint_site_ids=set(hint_site_ids),
+        limit=limit,
+    )
 
 
 async def hybrid_search(
@@ -234,19 +318,21 @@ async def hybrid_search(
     limit: int = 6,
     embedder: Optional[CrawlerEmbedder] = None,
 ) -> Dict[str, Any]:
-    """키워드(pg_trgm) + 벡터(halfvec) RRF 하이브리드 검색을 수행한다. 임베딩 실패 시 키워드로 폴백한다."""
+    """키워드(pg_trgm + 동의어 확장) + 벡터(halfvec) RRF 하이브리드 검색을 수행한다."""
     cleaned_queries = [q.strip() for q in queries if q and q.strip()][:3]
     if not cleaned_queries:
-        return {"count": 0, "results": [], "degraded_keyword_only": False}
+        return {"count": 0, "results": [], "highlight_terms": [], "degraded_keyword_only": False}
 
-    combined = " ".join(cleaned_queries)
-    hint_site_ids = await _resolve_hint_site_ids(session, site_hint)
+    raw_combined = " ".join(cleaned_queries)
+    expanded_query, highlight_terms = expand_query(raw_combined)
+    effective_hint = (site_hint or "").strip() or infer_site_hint(raw_combined)
+    hint_site_ids = await _resolve_hint_site_ids(session, effective_hint)
     degraded = False
     query_vec: Optional[List[float]] = None
 
     emb = embedder or default_embedder()
     try:
-        vecs = await emb.embed([combined])
+        vecs = await emb.embed([expanded_query])
         if vecs and vecs[0]:
             query_vec = vecs[0]
     except Exception as exc:
@@ -255,14 +341,17 @@ async def hybrid_search(
 
     bind = session.get_bind()
     if bind is not None and bind.dialect.name == "postgresql":
-        results = await _search_postgres(session, combined, query_vec, hint_site_ids, limit)
+        results = await _search_postgres(
+            session, raw_combined, expanded_query, highlight_terms, query_vec, hint_site_ids, limit
+        )
     else:
-        results = await _search_sqlite(session, combined, query_vec, hint_site_ids, limit)
+        results = await _search_sqlite(session, raw_combined, highlight_terms, query_vec, hint_site_ids, limit)
 
     return {
         "count": len(results),
         "queries": cleaned_queries,
-        "site_hint": site_hint,
+        "site_hint": effective_hint,
+        "highlight_terms": highlight_terms,
         "degraded_keyword_only": degraded,
         "results": results,
     }

@@ -228,3 +228,73 @@ async def test_public_campus_search_api(monkeypatch):
     assert "disc_pending" not in site_ids
 
     await engine.dispose()
+
+
+def test_synonyms_expand_and_infer_site_hint():
+    from app.crawler.synonyms import expand_query, infer_site_hint
+
+    expanded, terms = expand_query("국장 신청")
+    assert "국가장학금" in expanded
+    assert "국가장학금" in terms
+
+    expanded2, _ = expand_query("1긱 택배")
+    assert "생활원" in expanded2
+    assert infer_site_hint("1긱 택배") == "생활원"
+    assert infer_site_hint("컴공 졸업요건") == "컴퓨터공학부"
+
+
+def test_snippet_strips_k2web_boilerplate_and_centers_on_match():
+    from app.crawler.search import _build_snippet
+
+    raw = (
+        "[생활원(기숙사)] 기숙사 안내 | 풀팝업(1 개)\n"
+        "본문 바로가기\n"
+        "주메뉴 바로가기\n"
+        "/WEB-INF/jsp/k2web/com/cop/site/layout.jsp\n"
+        + ("일반 안내 문장입니다. " * 10)
+        + "제1기숙사 택배실은 평일 오전 9시부터 오후 6시까지 운영합니다."
+    )
+    snippet = _build_snippet(raw, ["택배실"])
+    assert "본문 바로가기" not in snippet
+    assert "/WEB-INF/jsp" not in snippet
+    assert "풀팝업" not in snippet
+    assert "택배실" in snippet
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_synonyms_and_recency_ranking():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sessionmaker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    embedder = MockCrawlerEmbedder()
+    now = datetime.now(timezone.utc)
+
+    async with sessionmaker() as s:
+        s.add(CrawlSite(site_id="family_dorm", site_name="생활원(기숙사)", host="www.inu.ac.kr", path_prefix="/sites/dorm", seed_url="https://www.inu.ac.kr/sites/dorm/index.do", category="family", enabled=True, approved=True))
+        s.add_all([
+            CrawlFrontier(url_hash="old1", canonical_url="https://www.inu.ac.kr/bbs/dorm/1521/1/artclView.do", site_id="family_dorm", host="www.inu.ac.kr", status="fetched", next_crawl_at=now),
+            CrawlFrontier(url_hash="new1", canonical_url="https://www.inu.ac.kr/bbs/dorm/1521/2/artclView.do", site_id="family_dorm", host="www.inu.ac.kr", status="fetched", next_crawl_at=now),
+        ])
+        await s.flush()
+
+        p_old = CrawlPage(url_hash="old1", site_id="family_dorm", canonical_url="https://www.inu.ac.kr/bbs/dorm/1521/1/artclView.do", host="www.inu.ac.kr", title="생활원 택배실 운영 안내", body_text="생활원 택배실 운영", content_hash="co", published_at=now - timedelta(days=900))
+        p_new = CrawlPage(url_hash="new1", site_id="family_dorm", canonical_url="https://www.inu.ac.kr/bbs/dorm/1521/2/artclView.do", host="www.inu.ac.kr", title="생활원 택배실 운영 안내", body_text="생활원 택배실 운영", content_hash="cn", published_at=now - timedelta(days=15))
+        s.add_all([p_old, p_new])
+        await s.flush()
+
+        text_body = "[생활원(기숙사)] 생활원 택배실 운영 안내\n생활원 택배실 운영"
+        vec = (await embedder.embed([text_body]))[0]
+        s.add_all([
+            CrawlChunk(page_id=p_old.id, chunk_index=0, chunk_text=text_body, embedding=vec),
+            CrawlChunk(page_id=p_new.id, chunk_index=0, chunk_text=text_body, embedding=vec),
+        ])
+        await s.commit()
+
+    async with sessionmaker() as s:
+        res = await hybrid_search(s, ["1긱 택배실"], limit=2, embedder=embedder)
+        assert res["count"] == 2
+        assert res["results"][0]["url"].endswith("/2/artclView.do")  # 최신 공지 우선
+        assert "생활원" in res["highlight_terms"]
+
+    await engine.dispose()

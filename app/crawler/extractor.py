@@ -28,6 +28,14 @@ _JS_REDIRECT_RE = re.compile(
 _LOGIN_TEXT_RE = re.compile(r"(?:통합로그인|포털\s*로그인|로그인이\s*필요|single\s*sign[- ]?on)", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"[ \t]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+_BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:본문\s*바로가기|주메뉴\s*바로가기|바로가기\s*메뉴|즐겨찾는\s*메뉴|전체메뉴|사이트맵|TOP)$",
+    re.IGNORECASE,
+)
+_BOILERPLATE_INLINE_RE = re.compile(
+    r"(?:풀팝업\s*\(\s*\d+\s*개\s*\)|/WEB-INF/jsp/[^\s|]+|\b[a-z0-9_]+_JW_MS_K2WT\w*|처음\s+\d+\s+.*?다음\s+페이지\s+끝)",
+    re.IGNORECASE,
+)
 _GENERIC_TITLES = frozenset({
     "인천대학교",
     "국립인천대학교",
@@ -191,11 +199,22 @@ class _StructuredHtmlParser(HTMLParser):
         self.links.append((canon, anchor))
 
 
+def strip_k2web_boilerplate(text: str) -> str:
+    """K2Web CMS 공통 UI 문구(바로가기, 풀팝업, JSP 경로, 페이지네이션 꼬리)를 제거한다."""
+    if not text:
+        return ""
+    cleaned = _BOILERPLATE_INLINE_RE.sub(" ", text)
+    lines: List[str] = []
+    for raw_line in cleaned.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = _WHITESPACE_RE.sub(" ", raw_line).strip(" -|")
+        if not line or _BOILERPLATE_LINE_RE.match(line):
+            continue
+        lines.append(line)
+    return _MULTI_NEWLINE_RE.sub("\n\n", "\n".join(lines)).strip()
+
+
 def _normalize_text(text: str) -> str:
-    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
-    lines = [_WHITESPACE_RE.sub(" ", line).strip() for line in cleaned.split("\n")]
-    compact = "\n".join(line for line in lines if line)
-    return _MULTI_NEWLINE_RE.sub("\n\n", compact).strip()
+    return strip_k2web_boilerplate(text)
 
 
 def _extract_published_at(text: str) -> Optional[datetime]:

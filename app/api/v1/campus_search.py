@@ -27,6 +27,7 @@ async def search_campus(
         return {
             "query": "",
             "site_hint": site,
+            "highlight_terms": [],
             "count": 0,
             "took_ms": 0,
             "degraded_keyword_only": False,
@@ -44,7 +45,8 @@ async def search_campus(
 
     return {
         "query": cleaned,
-        "site_hint": (site or "").strip() or None,
+        "site_hint": payload.get("site_hint"),
+        "highlight_terms": list(payload.get("highlight_terms") or []),
         "count": int(payload.get("count", 0)),
         "took_ms": took_ms,
         "degraded_keyword_only": bool(payload.get("degraded_keyword_only", False)),
