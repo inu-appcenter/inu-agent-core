@@ -15,6 +15,17 @@ from app.db.base import get_sessionmaker, init_db, is_db_enabled
 from app.db.models import AgentMemory, AgentMessage, AgentProfile
 
 MAX_PROFILE_SUMMARY_CHARS = 900  # ~300 토큰 상한
+_bg_memory_tasks: set = set()
+
+
+def _on_bg_task_done(task) -> None:
+    _bg_memory_tasks.discard(task)
+    try:
+        exc = task.exception()
+        if exc is not None:
+            logger.debug(f"[PERSIST] bg memory extract failed ({type(exc).__name__})")
+    except Exception:
+        pass
 
 
 async def _ensure_sessionmaker():
@@ -142,13 +153,35 @@ async def wrap_stream_with_persistence(
                         pass
             elif ev_type == "DONE" and not saved:
                 saved = True
+                assistant_text = "".join(tokens).strip()
                 await save_agent_message(
                     user_id=user_id,
                     role="ASSISTANT",
-                    content="".join(tokens).strip(),
+                    content=assistant_text,
                     source_type="CHAT",
                     cards=cards,
                 )
+                try:
+                    import asyncio
+                    from app.crawler.embedder import default_embedder
+                    from app.proactive.memory_extractor import extract_memories_from_turn
+
+                    sm = get_sessionmaker()
+                    if sm is not None:
+                        task = asyncio.create_task(
+                            extract_memories_from_turn(
+                                sm,
+                                user_id,
+                                user_message,
+                                assistant_text,
+                                source="AUTO_CHAT",
+                                embedder=default_embedder(),
+                            )
+                        )
+                        _bg_memory_tasks.add(task)
+                        task.add_done_callback(_on_bg_task_done)
+                except Exception as exc:
+                    logger.debug(f"[PERSIST] bg memory task schedule skipped ({type(exc).__name__})")
             yield ev
     finally:
         if not saved and (tokens or cards):
