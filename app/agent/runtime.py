@@ -168,6 +168,39 @@ def _fix_said_weekday_arg(task: AgentTask, args: Dict[str, Any]) -> Dict[str, An
     return _guards_fix_said_weekday_arg(task, args, today_fn=today_kst)
 
 
+def _close_dangling_tool_calls(task: AgentTask) -> None:
+    """중단 시 응답이 없는 assistant.tool_calls에 취소 tool 결과를 채워 다음 턴 API 오류를 막는다."""
+    msgs = task.messages
+    if not msgs:
+        return
+    answered_ids = set()
+    idx = len(msgs) - 1
+    while idx >= 0 and msgs[idx].get("role") == "tool":
+        tc_id = msgs[idx].get("tool_call_id")
+        if tc_id:
+            answered_ids.add(tc_id)
+        idx -= 1
+    if idx < 0:
+        return
+    tail_msg = msgs[idx]
+    if tail_msg.get("role") != "assistant":
+        return
+    tool_calls = tail_msg.get("tool_calls") or []
+    for tc in tool_calls:
+        tc_id = tc.get("id")
+        if not tc_id or tc_id in answered_ids:
+            continue
+        msgs.append({
+            "role": "tool",
+            "tool_call_id": tc_id,
+            "name": (tc.get("function") or {}).get("name", ""),
+            "content": json.dumps(
+                {"cancelled": True, "reason": "사용자가 요청을 중단했습니다."},
+                ensure_ascii=False,
+            ),
+        })
+
+
 class AgentRuntime:
     def __init__(self) -> None:
         self._background: set = set()
@@ -237,8 +270,12 @@ class AgentRuntime:
             async for ev in self._run_loop(task, rt):
                 yield ev
         except asyncio.CancelledError:
-            if task is not None and task.status == "running":
-                task.status = "failed"
+            if task is not None:
+                _close_dangling_tool_calls(task)
+                if task.pending is not None:
+                    task.pending = None
+                if task.status == "running":
+                    task.status = "failed"
                 try:
                     await agent_task_store.save(task)
                 except Exception as save_err:
@@ -318,8 +355,12 @@ class AgentRuntime:
             async for ev in self._run_loop(task, rt):
                 yield ev
         except asyncio.CancelledError:
-            if task is not None and task.status == "running":
-                task.status = "failed"
+            if task is not None:
+                _close_dangling_tool_calls(task)
+                if task.pending is not None:
+                    task.pending = None
+                if task.status == "running":
+                    task.status = "failed"
                 try:
                     await agent_task_store.save(task)
                 except Exception as save_err:
