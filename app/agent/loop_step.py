@@ -12,6 +12,7 @@ from app.agent.control_tools import control_tool_schemas
 from app.agent.guards import (
     _ABSENCE_NOTE,
     _ABSENCE_RE,
+    _LEAKED_CALL_START_RE,
     _MenuPathGuard,
     _SPECIAL_TOKEN_RE,
     _TokenSanitizer,
@@ -197,7 +198,7 @@ def evaluate_no_tool_guards(
     has_prior_evidence: bool = False,
 ) -> tuple[bool, str, List[Dict[str, Any]], List[str], bool]:
     """도구 호출 없이 끝난 응답을 검증해 재시도 여부 또는 강제 도구 호출을 반환한다."""
-    if _SPECIAL_TOKEN_RE.search(content) and not ls.retried_broken_call:
+    if (_SPECIAL_TOKEN_RE.search(content) or _LEAKED_CALL_START_RE.search(content)) and not ls.retried_broken_call:
         logger.warning(f"[AGENT_TASK] broken tool call text in task={task.task_id}; retrying once")
         ls.retried_broken_call = True
         ls.retry_note = (

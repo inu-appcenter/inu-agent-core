@@ -11,13 +11,14 @@ INTERNAL_TOOL_RE = re.compile(
     r"action_[a-z0-9_]+"
     r"|api_[a-z0-9_]+"
     r"|browser_(?:open|click|type|select|read|back|inspect_image)"
-    r"|update_plan|request_confirmation|ask_user"
+    r"|update_plan|request_confirmation|ask_user|discover_tools"
     r"|search_notices|search_knowledge|search_campus_web|lookup_campus_sites|read_site_guide"
     r"|schedule_agent_job|campus_seat_sniper_and_watch|inuai_knowledge_search"
     r")\b"
 )
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^<>|\n]{0,24}\|?>|<\|>")
+_LEAKED_CALL_TEXT_RE = re.compile(r"call:\s*(?:[A-Za-z_]\w*|관련\s*기능)\s*\{[^}]*\}", re.S)
 _THOUGHT_LINE_RE = re.compile(r"(?:^|\n)\s*:thought\b[^\n]*\n?|^thought\s*\n", re.IGNORECASE)
 _INLINE_THOUGHT_RE = re.compile(r":thought\b", re.IGNORECASE)
 
@@ -47,7 +48,9 @@ def sanitize_user_facing_text(text: str) -> str:
     out = _SPECIAL_TOKEN_RE.sub("", text)
     out = _THOUGHT_LINE_RE.sub("\n", out)
     out = _INLINE_THOUGHT_RE.sub("", out)
+    out = _LEAKED_CALL_TEXT_RE.sub("", out)
     out = INTERNAL_TOOL_RE.sub("관련 기능", out)
+    out = _LEAKED_CALL_TEXT_RE.sub("", out)
     # 중복 공백 정리(줄바꿈 보존)
     out = re.sub(r"[ \t]{2,}", " ", out)
     return out.strip()
