@@ -57,6 +57,7 @@ class ProfileUpdateRequest(BaseModel):
     quietEnd: Optional[str] = None
     maxDailyProactive: Optional[int] = Field(default=None, ge=0, le=5)
     autonomyLevel: Optional[Literal["confirm_all", "auto_safe"]] = None
+    campusSnapshotOptIn: Optional[bool] = None
     department: Optional[str] = Field(default=None, max_length=80)
     admissionYear: Optional[int] = Field(default=None, ge=1990, le=2100)
     interestTags: Optional[List[str]] = None
@@ -120,6 +121,7 @@ async def list_my_messages(
     stmt = select(AgentMessage).where(
         AgentMessage.user_id == user_id,
         AgentMessage.source_type != "CHAT_ROOM",
+        AgentMessage.delivery_status == "DELIVERED",
     )
     if beforeId is not None:
         stmt = stmt.where(AgentMessage.id < beforeId)
@@ -220,6 +222,19 @@ async def update_my_profile(
         profile.max_daily_proactive = body.maxDailyProactive
     if body.autonomyLevel is not None:
         profile.autonomy_level = body.autonomyLevel
+    if body.campusSnapshotOptIn is not None:
+        profile.campus_snapshot_opt_in = body.campusSnapshotOptIn
+    if not profile.proactive_opt_in or not profile.briefing_enabled:
+        from sqlalchemy import update
+
+        await session.execute(
+            update(AgentMessage)
+            .where(
+                AgentMessage.user_id == user_id,
+                AgentMessage.delivery_status == "SCHEDULED",
+            )
+            .values(delivery_status="CANCELLED")
+        )
     if body.department is not None:
         profile.department = body.department.strip() or None
     if body.admissionYear is not None:

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import AgentOpenLoop, NoticeStructuredCache
@@ -43,6 +44,10 @@ async def upsert_open_loop_from_notice(
         )
     ).scalar_one_or_none()
     if existing is not None:
+        # 공지 본문 변경/연장으로 마감일이 바뀌었으면 Open-Loop 마감일도 함께 갱신한다.
+        if notice.deadline_at is not None and existing.deadline_at != notice.deadline_at:
+            existing.deadline_at = notice.deadline_at
+            await session.flush()
         return existing
     loop = AgentOpenLoop(
         user_id=user_id,
@@ -53,9 +58,20 @@ async def upsert_open_loop_from_notice(
         source_url=notice.url or None,
         status="OPEN",
     )
-    session.add(loop)
-    await session.flush()
-    return loop
+    try:
+        async with session.begin_nested():
+            session.add(loop)
+            await session.flush()
+        return loop
+    except IntegrityError:
+        return (
+            await session.execute(
+                select(AgentOpenLoop).where(
+                    AgentOpenLoop.user_id == user_id,
+                    AgentOpenLoop.source_key == source_key,
+                )
+            )
+        ).scalar_one_or_none()
 
 
 async def list_upcoming_open_loops(

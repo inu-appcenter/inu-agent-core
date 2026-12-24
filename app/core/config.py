@@ -80,10 +80,13 @@ class Settings(BaseSettings):
     # Direct FCM Push (Standalone App)
     FIREBASE_SERVICE_ACCOUNT_JSON: str = ""
 
-    # Proactive Personal Agent Scheduler (Phase 2)
-    PROACTIVE_SCHEDULER_ENABLED: bool = False
-    # 크롤러가 신규 게시글 감지 시 선톡 엔진을 자동 호출할지 여부 (초기 대량 색인 완료 후 true 권장)
-    PROACTIVE_CRAWLER_HOOK_ENABLED: bool = False
+    # Proactive Personal Agent Scheduler & Batch Controls (H100 x 4)
+    PROACTIVE_SCHEDULER_ENABLED: bool = True
+    PROACTIVE_CRAWLER_HOOK_ENABLED: bool = True
+    PROACTIVE_PRECOMPUTE_HOUR_KST: int = 4
+    PROACTIVE_BRIEFING_JITTER_MINUTES: int = 10
+    PROACTIVE_DAY_LLM_CONCURRENCY: int = 2
+    PROACTIVE_NIGHT_LLM_CONCURRENCY: int = 16
 
     # Campus Web Unified Search & Crawler
     CAMPUS_SEARCH_ENABLED: bool = True

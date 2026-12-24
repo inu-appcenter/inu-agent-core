@@ -348,7 +348,7 @@ class CrawlerWorker:
                     await session.execute(select(CrawlPage.id).where(CrawlPage.url_hash == item.url_hash))
                 ).scalar_one_or_none() is not None
 
-                await index_html_page(
+                index_result = await index_html_page(
                     session,
                     site=site,
                     frontier_item=item,
@@ -357,18 +357,32 @@ class CrawlerWorker:
                     now=now,
                 )
 
-                if not existed_before:
-                    from app.proactive.crawler_bridge import is_proactive_candidate
+                if (not existed_before) or index_result.changed:
+                    from app.proactive.crawler_bridge import is_proactive_candidate, is_result_notice_title
                     from app.proactive.notice_extractor import RawNotice
 
                     if is_proactive_candidate(item.canonical_url, extracted.title, extracted.published_at, now):
+                        # 본문 + PII 명단이 아닌 첨부파일 텍스트 병합
+                        att_parts: List[str] = []
+                        for att in (extracted.attachments or [])[:3]:
+                            fname = str(att.get("filename") or att.get("name") or "") if isinstance(att, dict) else ""
+                            if "명단" in fname.replace(" ", ""):
+                                continue
+                            att_text = str(att.get("text") or "") if isinstance(att, dict) else ""
+                            if att_text.strip():
+                                att_parts.append(f"[첨부: {fname}]\n{att_text.strip()[:1200]}")
+                        merged_body = (extracted.body_text or "")[:4000]
+                        if att_parts:
+                            merged_body = (merged_body + "\n\n" + "\n\n".join(att_parts))[:7000]
                         new_notice_candidates.append(
                             RawNotice(
                                 title=extracted.title[:300],
                                 url=item.canonical_url[:600],
-                                body=(extracted.body_text or "")[:6000],
+                                body=merged_body,
                                 source=site.category or site.site_id,
                                 department=site.site_name if site.category == "department" else None,
+                                content_hash=(extracted.content_hash or "")[:64],
+                                is_result_notice=is_result_notice_title(extracted.title),
                             )
                         )
 
