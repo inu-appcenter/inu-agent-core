@@ -43,6 +43,7 @@ _FAMILY_AND_GRAD_SEEDS: List[Dict[str, Any]] = [
         "tier": 1,
         "crawl_interval_hours": 48,
         "max_pages": 2000,
+        "enabled": False,  # 서버 IP/WAF HTTP 403 차단 — 에이전트 단말기 브라우저로 조회
     },
     {
         "site_id": "family_intern",
@@ -54,6 +55,7 @@ _FAMILY_AND_GRAD_SEEDS: List[Dict[str, Any]] = [
         "tier": 1,
         "crawl_interval_hours": 48,
         "max_pages": 1500,
+        "enabled": False,  # 서버 IP/WAF HTTP 403 차단 — 에이전트 단말기 브라우저로 조회
     },
     {
         "site_id": "family_service",
@@ -271,8 +273,8 @@ def build_default_seeds() -> List[Dict[str, Any]]:
             "max_pages": entry["max_pages"],
             "allow_patterns": list(entry.get("allow_patterns") or []),
             "deny_patterns": list(entry.get("deny_patterns") or []),
-            "enabled": True,
-            "approved": True,
+            "enabled": bool(entry.get("enabled", True)),
+            "approved": bool(entry.get("approved", True)),
         })
 
     for idx, (name, raw_url) in enumerate(DEPT_SITES):

@@ -890,3 +890,25 @@ async def test_browser_inspect_image_validates_domain_and_calls_vision(monkeypat
     out = (await c.run("browser_inspect_image", {"url": "https://www.inu.ac.kr/upload/poster.png"})).content
     assert "[이미지 분석 결과]" in out
     assert "2026-12-30" in out
+
+
+async def test_device_preferred_hosts_route_to_client_or_explain_block(fake_web):
+    web = fake_web({})
+    c_dev = BrowserController({}, BrowserCapabilities(client_actions=True), "t1")
+    res_dev = await c_dev.run("browser_open", {"url": "https://ctl.inu.ac.kr/ko/main"})
+    assert res_dev.action is not None
+    assert res_dev.op == "open"
+    assert web.requests == []
+
+    c_snap = BrowserController({}, BrowserCapabilities(snapshot=True), "t2")
+    res_snap = await c_snap.run("browser_open", {"url": "https://ctl.inu.ac.kr./ko/main"})
+    assert res_snap.action is not None
+    assert res_snap.action.protocol == "BROWSER_SNAPSHOT"
+    assert web.requests == []
+
+    c_srv = BrowserController({}, BrowserCapabilities(), "t3")
+    res_srv = await c_srv.run("browser_open", {"url": "https://intern.inu.ac.kr/"})
+    data = json.loads(res_srv.content)
+    assert "보안 정책" in data["error"]
+    assert not data.get("auth_required")
+    assert web.requests == []

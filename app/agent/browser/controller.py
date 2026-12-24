@@ -101,10 +101,20 @@ class BrowserResult:
 # 사이트 전체가 로그인 뒤에 있는 호스트 (서버로 열어 봐야 로그인 화면뿐이라 바로 단말기로 보낸다).
 # 그 밖의 사이트(취업경력개발원, 도서관 등)는 서버로 먼저 열고, 로그인 화면이나 자바스크립트 화면을 만나면 단말기로 넘긴다.
 LOGIN_ONLY_HOSTS = {"portal.inu.ac.kr", "erp.inu.ac.kr", "lms.inu.ac.kr", "starinu.inu.ac.kr", "cyber.inu.ac.kr"}
+# 서버 IP/WAF에서 HTTP 403을 반환해 단말기 브라우저로 우선 열어야 하는 공개 사이트
+DEVICE_PREFERRED_HOSTS = {"ctl.inu.ac.kr", "intern.inu.ac.kr"}
+
+
+def _host(url: str) -> str:
+    return (urlparse(url).hostname or "").strip().lower().rstrip(".")
 
 
 def requires_login(url: str) -> bool:
-    return (urlparse(url).hostname or "").lower() in LOGIN_ONLY_HOSTS
+    return _host(url) in LOGIN_ONLY_HOSTS
+
+
+def prefers_device(url: str) -> bool:
+    return _host(url) in DEVICE_PREFERRED_HOSTS
 
 
 # --------------------------------------------------------------------------- #
@@ -374,6 +384,17 @@ class BrowserController:
             ))
         return await self._server_interact(name, args, el)
 
+    def _open_device_preferred(self, url: str) -> BrowserResult:
+        if self.caps.client_actions:
+            return self._client_action("open", {"url": url})
+        if self.caps.snapshot:
+            return self._snapshot_action(url)
+        return BrowserResult(content=_err(
+            "이 사이트는 학교 보안 정책으로 서버 직접 조회가 차단되어 있습니다. "
+            "사용자 단말기(앱/확장 프로그램)를 연동하거나 안내된 링크를 직접 열어 확인해 주세요.",
+            url=url,
+        ))
+
     # ------------------------------------------------------------------ open
     async def _open(self, url: str, force_client: bool = False) -> BrowserResult:
         ok, err = validate_inu_url(url)
@@ -388,6 +409,8 @@ class BrowserController:
             if force_client:
                 return BrowserResult(content=_err(self._no_device_message(), url=url))
             # 단말기가 없으면 공개 부분이라도 서버에서 시도
+        elif prefers_device(url):
+            return self._open_device_preferred(url)
 
         snap, error = await self._fetch(url)
         for _ in range(2):  # <meta refresh>로 옮겨 가는 페이지는 따라간다
@@ -406,6 +429,8 @@ class BrowserController:
                 note="이 페이지는 자바스크립트로 화면을 그려서 서버에서는 내용이 보이지 않습니다. "
                      "사용자 단말기 브라우저(확장 프로그램 또는 최신 INTIP 앱)가 연결되어 있지 않아 직접 열 수 없으니, 같은 정보가 있는 다른 페이지나 정형 도구를 쓰세요.",
             ))
+        if snap.get("server_blocked"):
+            return self._open_device_preferred(snap.get("url") or url)
         if snap.get("login_wall"):
             if self.caps.client_actions:
                 return self._client_action("open", {"url": url})
@@ -468,6 +493,8 @@ class BrowserController:
         if not ok:
             return {}, f"학교 밖 사이트로 이동해서 중단했습니다: {err}"
         if status_code in (401, 403):
+            if status_code == 403 and prefers_device(final_url):
+                return {"url": final_url, "server_blocked": True, "title": "", "text": "", "elements": [], "forms": []}, ""
             return {"url": final_url, "login_wall": True, "title": "", "text": "", "elements": [], "forms": []}, ""
         if status_code >= 400:
             return {}, f"페이지 응답 오류 (HTTP {status_code})"
