@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import re
+import threading
 import time
 from collections import defaultdict, deque
 from typing import Deque, Dict
@@ -103,6 +105,33 @@ def _verify_dev_seed(student_id: str, password: str) -> bool:
     return hmac.compare_digest(expected.encode("utf-8"), password.encode("utf-8"))
 
 
+_oracle_client_lock = threading.Lock()
+_oracle_client_initialized = False
+
+
+def _init_oracle_thick_mode(oracledb_mod) -> None:
+    """ORACLE_CLIENT_LIB_DIR가 지정된 환경(운영 컨테이너)에서 Thick 모드를 1회 초기화한다."""
+    global _oracle_client_initialized
+    if _oracle_client_initialized:
+        return
+    lib_dir = (os.environ.get("ORACLE_CLIENT_LIB_DIR") or "").strip()
+    if not lib_dir or not os.path.isdir(lib_dir):
+        return
+    with _oracle_client_lock:
+        if _oracle_client_initialized:
+            return
+        try:
+            oracledb_mod.init_oracle_client(lib_dir=lib_dir)
+            _oracle_client_initialized = True
+            logger.info(f"[PORTAL_AUTH] Oracle Thick mode initialized (lib_dir={lib_dir})")
+        except Exception as exc:
+            # 이미 초기화되었거나 중복 호출된 경우 무시하고 진행
+            if "already been initialized" in str(exc).lower():
+                _oracle_client_initialized = True
+            else:
+                logger.warning(f"[PORTAL_AUTH] Oracle Thick mode init failed ({type(exc).__name__})")
+
+
 def _verify_oracle(student_id: str, password: str) -> bool:
     if not (settings.PORTAL_ORACLE_DSN and settings.PORTAL_ORACLE_USER and settings.PORTAL_ORACLE_PASSWORD):
         logger.warning("[PORTAL_AUTH] Oracle DSN/credentials not configured")
@@ -112,6 +141,8 @@ def _verify_oracle(student_id: str, password: str) -> bool:
     except ImportError:
         logger.error("[PORTAL_AUTH] oracledb package not installed")
         raise HTTPException(status_code=503, detail="포털 인증 드라이버가 설치되지 않았습니다.")
+
+    _init_oracle_thick_mode(oracledb)
 
     try:
         with oracledb.connect(
@@ -125,8 +156,8 @@ def _verify_oracle(student_id: str, password: str) -> bool:
                 row = cur.fetchone()
                 return bool(row and str(row[0]) == "Y")
     except Exception as exc:
-        match = re.search(r"\b(?:DPY|ORA)-\d{4,5}\b", str(exc))
-        code = match.group(0) if match else type(exc).__name__
+        codes = list(dict.fromkeys(re.findall(r"\b(?:DPY|ORA)-\d{4,5}\b", str(exc))))
+        code = "/".join(codes) if codes else type(exc).__name__
         logger.warning(f"[PORTAL_AUTH] Oracle login check failed (type={type(exc).__name__}, code={code})")
         raise HTTPException(status_code=503, detail=f"포털 인증 서버 연결에 실패했어요. ({code})")
 
