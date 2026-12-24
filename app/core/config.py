@@ -108,7 +108,7 @@ class Settings(BaseSettings):
     REVIEW_SHORT_DRAFT: bool = False
     # 경로 기억 v2(app/agent/route_memory.py): 켜면 확정된 근거 경로를 힌트로 주고, 예전 브라우저 플레이북은 쓰지 않는다.
     # 꺼져 있어도 에피소드·신호·후보 경로는 쌓인다(행동만 바뀌지 않는다).
-    ROUTE_MEMORY_V2: bool = False
+    ROUTE_MEMORY_V2: bool = True
     # 운영자용 기억 조회·삭제 API(/agent/memory) 키. 비어 있으면 API가 꺼진다.
     AGENT_ADMIN_API_KEY: str = ""
     INU_INTERNAL_S2S_SECRET: str = Field(
