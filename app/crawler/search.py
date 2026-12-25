@@ -15,6 +15,7 @@ from app.core.config import settings
 from app.core.logging import logger
 from app.crawler.embedder import CrawlerEmbedder, default_embedder
 from app.crawler.extractor import strip_k2web_boilerplate
+from app.crawler.reranker import CrawlerReranker, default_reranker
 from app.crawler.synonyms import expand_query, infer_site_hint
 from app.db.crawl_models import CrawlChunk, CrawlPage, CrawlSite
 
@@ -22,6 +23,7 @@ CANDIDATE_K = 30
 RRF_K = 60
 MAX_VECTOR_DISTANCE = 0.42
 STRICT_VECTOR_ONLY_DISTANCE = 0.35
+RERANK_STAGE1_VECTOR_DISTANCE = 0.48
 RECENT_90_DAYS = 90
 RECENT_180_DAYS = 180
 RECENT_365_DAYS = 365
@@ -174,6 +176,7 @@ def _merge_rrf(
     terms: Sequence[str],
     hint_site_ids: set[str],
     limit: int,
+    include_raw: bool = False,
 ) -> List[Dict[str, Any]]:
     now = _utcnow()
     by_chunk: Dict[int, Dict[str, Any]] = {}
@@ -207,7 +210,7 @@ def _merge_rrf(
         seen_pages.add(pid)
         pub = row.get("published_at")
         pub_str = pub.date().isoformat() if isinstance(pub, datetime) else None
-        results.append({
+        item: Dict[str, Any] = {
             "site_id": row["site_id"],
             "site_name": row["site_name"],
             "title": row["title"],
@@ -216,10 +219,53 @@ def _merge_rrf(
             "published_at": pub_str,
             "attachments": list(row.get("attachments") or [])[:5],
             "score": round(score, 5),
-        })
+        }
+        if include_raw:
+            item["_chunk_text"] = str(row["chunk_text"] or "")
+            item["_published_dt"] = pub
+        results.append(item)
         if len(results) >= limit:
             break
     return results
+
+
+def _strip_internal_fields(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [{k: v for k, v in item.items() if not k.startswith("_")} for item in items]
+
+
+async def _apply_reranker(
+    reranker: CrawlerReranker,
+    raw_query: str,
+    candidates: List[Dict[str, Any]],
+    *,
+    hint_site_ids: set[str],
+    limit: int,
+) -> List[Dict[str, Any]]:
+    """Cross-Encoder 리랭커로 1차 후보를 재채점해 정렬·0건 컷오프한다."""
+    if not candidates:
+        return []
+    docs = [f"[{c['site_name']}] {c['title']}\n{c.get('_chunk_text', c['snippet'])}" for c in candidates]
+    scores = await reranker.rerank(raw_query, docs)
+    now = _utcnow()
+    min_score = float(settings.CRAWLER_RERANKER_MIN_SCORE)
+    compact_q = (raw_query or "").lower().replace(" ", "")
+
+    reranked: List[Tuple[float, Dict[str, Any]]] = []
+    for cand, rel_score in zip(candidates, scores):
+        haystack_compact = f"{cand.get('title') or ''} {cand.get('_chunk_text') or ''}".lower().replace(" ", "")
+        has_exact_phrase = bool(len(compact_q) >= 3 and compact_q in haystack_compact)
+        if rel_score < min_score and not has_exact_phrase:
+            continue
+        final_score = float(rel_score)
+        if hint_site_ids and cand["site_id"] in hint_site_ids:
+            final_score += 0.08
+        final_score += _freshness_boost(cand.get("_published_dt"), str(cand.get("url") or ""), now)
+        out = {k: v for k, v in cand.items() if not k.startswith("_")}
+        out["score"] = round(final_score, 5)
+        reranked.append((final_score, out))
+
+    reranked.sort(key=lambda pair: -pair[0])
+    return [item for _, item in reranked[:limit]]
 
 
 async def _run_postgres_kw(
@@ -382,6 +428,8 @@ async def _search_sqlite(
     query_vec: Optional[List[float]],
     hint_site_ids: List[str],
     limit: int,
+    *,
+    reranker: Optional[CrawlerReranker] = None,
 ) -> List[Dict[str, Any]]:
     stmt = (
         select(
@@ -401,14 +449,14 @@ async def _search_sqlite(
         .where(CrawlSite.enabled.is_(True))
     )
     rows = (await session.execute(stmt)).all()
-    raw_tokens = _TOKEN_RE.findall(raw_query) or [raw_query]
+    raw_tokens = list(terms) or _TOKEN_RE.findall(raw_query) or [raw_query]
     raw_patterns = _compile_boundary_patterns(raw_tokens)
-    exp_patterns = _compile_boundary_patterns(terms)
-    tokens = [t.lower() for t in terms] or [t.lower() for t in raw_tokens] or [raw_query.lower()]
+    tokens = [t.lower() for t in raw_tokens]
 
     kw_scored: List[Tuple[float, Dict[str, Any]]] = []
     vec_scored: List[Tuple[float, Dict[str, Any]]] = []
     q_arr = np.asarray(query_vec, dtype=np.float32) if query_vec else None
+    max_vec_dist = RERANK_STAGE1_VECTOR_DISTANCE if reranker is not None else MAX_VECTOR_DISTANCE
 
     for cid, pid, sid, sname, title, url, ctext, pub, atts, emb in rows:
         item = {
@@ -426,7 +474,7 @@ async def _search_sqlite(
         chunk_str = ctext or ""
         kw_score = sum(
             (5.0 if pat.search(title_str) else 0.0) + (1.0 if pat.search(chunk_str) else 0.0)
-            for pat in (exp_patterns or raw_patterns)
+            for pat in raw_patterns
         )
         if kw_score > 0:
             item["kw_score"] = kw_score
@@ -434,7 +482,7 @@ async def _search_sqlite(
         if q_arr is not None and isinstance(emb, list) and len(emb) == len(q_arr):
             sim = _cosine_sim(q_arr, np.asarray(emb, dtype=np.float32))
             dist = 1.0 - sim
-            if dist <= MAX_VECTOR_DISTANCE:
+            if dist <= max_vec_dist:
                 item["dist"] = dist
                 vec_scored.append((dist, item))
 
@@ -445,10 +493,28 @@ async def _search_sqlite(
         raw_tokens=raw_tokens,
         expanded_terms=tokens,
     )
-    vec_rows = _filter_vec_rows(
-        [it for _, it in vec_scored[:CANDIDATE_K]],
-        has_kw_hits=bool(kw_rows),
-    )
+    all_vec_rows = [it for _, it in vec_scored[:CANDIDATE_K]]
+    hint_set = set(hint_site_ids)
+
+    if reranker is not None:
+        stage1 = _merge_rrf(
+            kw_rows,
+            all_vec_rows,
+            raw_query=raw_query,
+            terms=tokens,
+            hint_site_ids=hint_set,
+            limit=max(limit, int(settings.CRAWLER_RERANKER_TOP_N)),
+            include_raw=True,
+        )
+        if stage1:
+            try:
+                return await _apply_reranker(
+                    reranker, raw_query, stage1, hint_site_ids=hint_set, limit=limit
+                )
+            except Exception as exc:
+                logger.warning(f"[CAMPUS_SEARCH] reranker failed, falling back to RRF: {exc}")
+
+    vec_rows = _filter_vec_rows(all_vec_rows, has_kw_hits=bool(kw_rows))
     if not kw_rows and not vec_rows:
         return []
     return _merge_rrf(
@@ -456,7 +522,7 @@ async def _search_sqlite(
         vec_rows,
         raw_query=raw_query,
         terms=tokens,
-        hint_site_ids=set(hint_site_ids),
+        hint_site_ids=hint_set,
         limit=limit,
     )
 
@@ -468,8 +534,9 @@ async def hybrid_search(
     site_hint: Optional[str] = None,
     limit: int = 6,
     embedder: Optional[CrawlerEmbedder] = None,
+    reranker: Optional[CrawlerReranker] = None,
 ) -> Dict[str, Any]:
-    """키워드(pg_trgm + 동의어 확장) + 벡터(halfvec) RRF 하이브리드 검색을 수행한다."""
+    """키워드(pg_trgm + 동의어/불용어 정제) + 벡터(halfvec) 1차 추출 후 Cross-Encoder 리랭킹을 수행한다."""
     cleaned_queries = [q.strip() for q in queries if q and q.strip()][:3]
     if not cleaned_queries:
         return {"count": 0, "results": [], "highlight_terms": [], "degraded_keyword_only": False}
@@ -478,6 +545,7 @@ async def hybrid_search(
     expanded_query, highlight_terms = expand_query(raw_combined)
     effective_hint = (site_hint or "").strip() or infer_site_hint(raw_combined)
     hint_site_ids = await _resolve_hint_site_ids(session, effective_hint)
+    hint_set = set(hint_site_ids)
     emb = embedder or default_embedder()
 
     async def _embed_safe() -> Tuple[Optional[List[float]], bool]:
@@ -491,30 +559,64 @@ async def hybrid_search(
             return None, True
 
     bind = session.get_bind()
-    if bind is not None and bind.dialect.name == "postgresql":
+    is_pg = bind is not None and bind.dialect.name == "postgresql"
+    effective_reranker = reranker if reranker is not None else (
+        default_reranker() if is_pg and settings.CRAWLER_RERANKER_ENABLED else None
+    )
+
+    if is_pg:
         # 임베딩 HTTP 호출과 키워드 SQL은 자원이 분리되어 있으므로 병렬 실행한다.
-        raw_tokens = _TOKEN_RE.findall(raw_combined) or [raw_combined]
         (query_vec, degraded), kw_rows = await asyncio.gather(
             _embed_safe(),
             _run_postgres_kw(session, raw_combined, expanded_query, highlight_terms),
         )
-        kw_rows = _filter_kw_rows(kw_rows, raw_tokens=raw_tokens, expanded_terms=highlight_terms)
-        vec_rows = await _run_postgres_vec(session, query_vec) if query_vec else []
-        vec_rows = _filter_vec_rows(vec_rows, has_kw_hits=bool(kw_rows))
-        if not kw_rows and not vec_rows:
-            results = []
-        else:
-            results = _merge_rrf(
+        kw_rows = _filter_kw_rows(kw_rows, raw_tokens=highlight_terms, expanded_terms=highlight_terms)
+        raw_vec_rows = await _run_postgres_vec(session, query_vec) if query_vec else []
+
+        results: Optional[List[Dict[str, Any]]] = None
+        if effective_reranker is not None:
+            stage1_vec = [r for r in raw_vec_rows if float(r.get("dist", 1.0)) <= RERANK_STAGE1_VECTOR_DISTANCE]
+            stage1 = _merge_rrf(
                 kw_rows,
-                vec_rows,
+                stage1_vec,
                 raw_query=raw_combined,
                 terms=highlight_terms,
-                hint_site_ids=set(hint_site_ids),
-                limit=limit,
+                hint_site_ids=hint_set,
+                limit=max(limit, int(settings.CRAWLER_RERANKER_TOP_N)),
+                include_raw=True,
             )
+            if stage1:
+                try:
+                    results = await _apply_reranker(
+                        effective_reranker, raw_combined, stage1, hint_site_ids=hint_set, limit=limit
+                    )
+                except Exception as exc:
+                    logger.warning(f"[CAMPUS_SEARCH] reranker failed, falling back to RRF: {exc}")
+
+        if results is None:
+            vec_rows = _filter_vec_rows(raw_vec_rows, has_kw_hits=bool(kw_rows))
+            if not kw_rows and not vec_rows:
+                results = []
+            else:
+                results = _merge_rrf(
+                    kw_rows,
+                    vec_rows,
+                    raw_query=raw_combined,
+                    terms=highlight_terms,
+                    hint_site_ids=hint_set,
+                    limit=limit,
+                )
     else:
         query_vec, degraded = await _embed_safe()
-        results = await _search_sqlite(session, raw_combined, highlight_terms, query_vec, hint_site_ids, limit)
+        results = await _search_sqlite(
+            session,
+            raw_combined,
+            highlight_terms,
+            query_vec,
+            hint_site_ids,
+            limit,
+            reranker=effective_reranker,
+        )
 
     return {
         "count": len(results),

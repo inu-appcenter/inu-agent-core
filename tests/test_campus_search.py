@@ -346,3 +346,85 @@ async def test_hybrid_search_word_boundary_and_zero_results():
         assert r_exact["results"][0]["title"] == "편의/복지"
 
     await engine.dispose()
+
+
+def test_expand_query_strips_stopwords_and_korean_suffixes():
+    from app.crawler.synonyms import expand_query
+
+    _, terms1 = expand_query("휴학하고 싶은데 어떻게 신청해?")
+    assert "휴학" in terms1
+    assert "신청" in terms1
+    assert "어떻게" not in terms1
+    assert "싶은데" not in terms1
+
+    _, terms2 = expand_query("컴공 졸업하려면 몇 학점 들어야 해?")
+    assert "컴공" in terms2
+    assert "컴퓨터공학부" in terms2
+    assert "졸업" in terms2
+    assert "학점" in terms2
+    assert "들어야" not in terms2
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_two_stage_reranker_and_fallback():
+    from app.crawler.reranker import CrawlerReranker, MockCrawlerReranker
+
+    class _FailingReranker(CrawlerReranker):
+        def __init__(self) -> None:
+            pass
+
+        async def rerank(self, query, documents):
+            raise RuntimeError("reranker down")
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sessionmaker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    embedder = MockCrawlerEmbedder()
+    now = datetime.now(timezone.utc)
+
+    async with sessionmaker() as s:
+        s.add(CrawlSite(site_id="dept_cse", site_name="컴퓨터공학부", host="cse.inu.ac.kr", path_prefix="", seed_url="https://cse.inu.ac.kr/", category="dept", enabled=True, approved=True))
+        s.add_all([
+            CrawlFrontier(url_hash="r1", canonical_url="https://cse.inu.ac.kr/ai", site_id="dept_cse", host="cse.inu.ac.kr", status="fetched", next_crawl_at=now),
+            CrawlFrontier(url_hash="r2", canonical_url="https://cse.inu.ac.kr/leave", site_id="dept_cse", host="cse.inu.ac.kr", status="fetched", next_crawl_at=now),
+        ])
+        await s.flush()
+
+        p_ai = CrawlPage(url_hash="r1", site_id="dept_cse", canonical_url="https://cse.inu.ac.kr/ai", host="cse.inu.ac.kr", title="AI 시대, 우리는 어떻게 공부해야 할까?", body_text="특강 신청 안내", content_hash="ca", published_at=now - timedelta(days=1))
+        p_leave = CrawlPage(url_hash="r2", site_id="dept_cse", canonical_url="https://cse.inu.ac.kr/leave", host="cse.inu.ac.kr", title="휴학 및 복학", body_text="일반휴학은 포털에서 온라인으로 신청합니다.", content_hash="cl", published_at=None)
+        s.add_all([p_ai, p_leave])
+        await s.flush()
+
+        t_ai = "[컴퓨터공학부] AI 시대, 우리는 어떻게 공부해야 할까?\n특강 신청 안내"
+        t_leave = "[컴퓨터공학부] 휴학 및 복학\n일반휴학은 포털에서 온라인으로 신청합니다."
+        vecs = await embedder.embed([t_ai, t_leave])
+        s.add_all([
+            CrawlChunk(page_id=p_ai.id, chunk_index=0, chunk_text=t_ai, embedding=vecs[0]),
+            CrawlChunk(page_id=p_leave.id, chunk_index=0, chunk_text=t_leave, embedding=vecs[1]),
+        ])
+        await s.commit()
+
+    good_reranker = MockCrawlerReranker(lambda q, doc: 0.72 if "휴학 및 복학" in doc else 0.001)
+    low_reranker = MockCrawlerReranker(lambda q, doc: 0.001)
+
+    async with sessionmaker() as s:
+        res = await hybrid_search(
+            s, ["휴학하고 싶은데 어떻게 신청해?"], limit=2, embedder=embedder, reranker=good_reranker
+        )
+        assert res["count"] == 1
+        assert res["results"][0]["title"] == "휴학 및 복학"
+
+        # 모든 후보가 최소 점수 미만이면 억지 결과 대신 0건 반환
+        res_zero = await hybrid_search(
+            s, ["휴학하고 싶은데 어떻게 신청해?"], limit=2, embedder=embedder, reranker=low_reranker
+        )
+        assert res_zero["count"] == 0
+
+        # 리랭커 장애 시 1차 RRF 결과로 폴백
+        res_fb = await hybrid_search(
+            s, ["휴학하고 싶은데 어떻게 신청해?"], limit=2, embedder=embedder, reranker=_FailingReranker()
+        )
+        assert res_fb["count"] >= 1
+
+    await engine.dispose()
