@@ -373,16 +373,25 @@ def _flatten_option_values(item: Any) -> List[str]:
     return [text]
 
 
+def _parse_list_literal(text: str) -> Optional[Any]:
+    try:
+        return json.loads(text)
+    except ValueError:
+        try:
+            parsed = ast.literal_eval(text)
+            return parsed if isinstance(parsed, list) else None
+        except (ValueError, SyntaxError):
+            return None
+
+
 def normalize_options(raw: Any) -> List[str]:
     if isinstance(raw, str):
         stripped = raw.strip()
         if not stripped:
             return []
         if stripped.startswith("["):
-            try:
-                raw = json.loads(stripped)
-            except ValueError:
-                raw = [s.strip() for s in re.split(r"[,\n]", stripped) if s.strip()]
+            parsed = _parse_list_literal(stripped)
+            raw = parsed if isinstance(parsed, list) else [s.strip() for s in re.split(r"[,\n]", stripped) if s.strip()]
         else:
             raw = [s.strip() for s in re.split(r"[,\n]", stripped) if s.strip()]
     if not isinstance(raw, list):
@@ -401,10 +410,8 @@ def normalize_plan(raw: Any) -> List[Dict[str, str]]:
     if isinstance(raw, str):
         stripped = raw.strip()
         if stripped.startswith("["):
-            try:
-                raw = json.loads(stripped)
-            except ValueError:
-                return []
+            parsed = _parse_list_literal(stripped)
+            raw = parsed if isinstance(parsed, list) else []
         else:
             return []
     if not isinstance(raw, list):

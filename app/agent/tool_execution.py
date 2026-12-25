@@ -115,7 +115,16 @@ async def _discover_tools(
             scores[t.name] += 1.0
 
     ranked = sorted(
-        (t for t in candidates if scores.get(t.name, 0.0) >= 3.0 or (not query and scores.get(t.name, 0.0) > 0.0)),
+        (
+            t for t in candidates
+            if (not query and scores.get(t.name, 0.0) > 0.0)
+            or scores.get(t.name, 0.0) >= 9.0
+            or (
+                any(tok in f"{t.name} {t.category} {t.description}".lower() for tok in tokens)
+                if query
+                else False
+            )
+        ),
         key=lambda t: (-scores[t.name], t.name),
     )[:max_results]
 

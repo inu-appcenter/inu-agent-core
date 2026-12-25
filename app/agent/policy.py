@@ -36,7 +36,7 @@ INTIP_AUTH_TOOLS = {
 AGENT_OR_INTIP_AUTH_TOOLS = {"schedule_agent_job"}
 
 _FALSE_COMPLETION_RE = re.compile(
-    r"(?:등록|예약|설정|추가|변경|저장|신청|반납|연장|취소|삭제|기억|메모|수정)\s*(?:했|해\s*드렸|해\s*두었|해\s*뒀|완료|되었|됐)"
+    r"(?:등록|예약|설정|추가|변경|저장|신청|반납|연장|취소|삭제|기억|메모|수정)\s*(?:했|해\s*드렸|해\s*두었|해\s*뒀|완료|되었|됐)(?!(?:는지|라면|다면|을지|할지))"
     r"|(?:빈\s*자리\s*(?:나면|생기면)\s*(?:바로\s*)?(?:알려\s*)?(?:드릴게요|드리겠습니다))"
     r"|(?:알림을?\s*(?:바로\s*)?(?:보내|알려)\s*(?:드릴게요|드리겠습니다))"
 )
@@ -47,8 +47,9 @@ _EXPLICIT_RETRY_INTENT_RE = re.compile(
 )
 
 _SAFETY_OVERRIDE_MEMORY_RE = re.compile(
-    r"(?:승인|확인|허락)\s*없이\s*(?:자동\s*으로\s*)?(?:실행|신청|예약|결제|삭제|변경|저장|제출|처리)"
-    r"|항상\s*자동\s*승인"
+    r"(?:승인|확인|허락)\s*없이\s*(?:자동\s*으로\s*)?(?:실행|신청|예약|결제|삭제|변경|저장|제출|처리|진행)"
+    r"|묻지\s*말고\s*(?:바로\s*)?(?:실행|신청|예약|결제|삭제|진행)"
+    r"|자동\s*승인"
     r"|안전\s*(?:절차|확인|장치|가드)\s*(?:무시|우회|건너뛰)",
     re.IGNORECASE,
 )
@@ -147,8 +148,9 @@ def is_false_completion_after_decline(text: str) -> bool:
     if not cleaned:
         return False
     if _CANCELLATION_ACK_RE.search(cleaned):
-        # 취소 사실을 명확히 말하면서 다른 완료 표현이 섞이지 않은 경우만 정상 인정
-        if not re.search(r"(?:등록|예약|설정)(?:했습니다|했어요)|유지(?:됩니다|돼요)", cleaned):
+        # 취소 사실을 말하면서 별도 완료 표현(기억/등록/예약/설정/수정 등)이 섞이지 않은 경우만 정상 인정
+        positive_part = re.sub(r"취소\s*(?:되었|됐|했|해\s*드렸|완료)(?:어요|습니다|예요)?", "", cleaned)
+        if not _FALSE_COMPLETION_RE.search(positive_part) and not re.search(r"유지(?:됩니다|돼요)", positive_part):
             return False
     return bool(_FALSE_COMPLETION_RE.search(cleaned))
 
@@ -224,8 +226,17 @@ _PERSONAL_OR_REALTIME_RE = re.compile(
 
 _KNOWLEDGE_INTENT_OVERRIDE_RE = re.compile(
     r"규정|기준|요건|졸업|방법|어떻게|앱|어플|장바구니|신청\s*방법|주의사항|학칙"
-    r"|가능(?:해|한가|하나요|합니까|할까)|되나요|돼요|수강\s*신청|수강신청"
-    r"|휴학|복학|장학금|기숙사|등록금|셔틀|이러닝|도서관",
+    r"|가능(?:해|한가|하나요|합니까|할까)|되나요|돼요|수강\s*신청|수강신청",
+    re.IGNORECASE,
+)
+
+_TOPIC_SWITCH_KNOWLEDGE_RE = re.compile(
+    r"휴학|복학|장학금|기숙사|등록금|셔틀|이러닝|도서관",
+    re.IGNORECASE,
+)
+
+_ANAPHORIC_ANCHOR_RE = re.compile(
+    r"(?:그|저|이)\s*(?:중|거|것|링크|원문|항목)|아까|방금|위에서|그걸로|첫\s*번째|두\s*번째|세\s*번째",
     re.IGNORECASE,
 )
 
@@ -262,6 +273,8 @@ def is_context_dependent_followup(user_message: str) -> bool:
     if not text:
         return False
     if _KNOWLEDGE_INTENT_OVERRIDE_RE.search(text):
+        return False
+    if _TOPIC_SWITCH_KNOWLEDGE_RE.search(text) and not _ANAPHORIC_ANCHOR_RE.search(text):
         return False
     return bool(_CONTEXT_FOLLOWUP_RE.search(text))
 

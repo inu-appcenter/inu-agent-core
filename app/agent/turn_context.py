@@ -260,7 +260,7 @@ def _turn_called_tools(task: AgentTask) -> List[str]:
 
 
 _ERROR_ONLY_MARKER_RE = re.compile(
-    r'"status_code"\s*:\s*401|"auth_required"\s*:\s*true|"success"\s*:\s*false|\[시스템 오류 고지\]|\[인증 필요|LOGIN_REQUIRED|NO_DEVICE',
+    r'"status_code"\s*:\s*401|"auth_required"\s*:\s*true|"success"\s*:\s*false|\[시스템 오류 고지\]|\[도구 입력 형식 오류|\[인증 필요|LOGIN_REQUIRED|NO_DEVICE',
     re.IGNORECASE,
 )
 
@@ -270,7 +270,7 @@ def _is_error_tool_output(text: str) -> bool:
         return True
     if text.startswith("{"):
         try:
-            parsed = json.loads(text)
+            parsed, _end = json.JSONDecoder().raw_decode(text)
             if isinstance(parsed, dict) and parsed.get("error"):
                 return True
         except ValueError:
@@ -315,7 +315,7 @@ def should_review_answer(
 
 def _turn_auth_blocked(task: AgentTask) -> bool:
     ev = _turn_evidence(task)
-    return bool(re.search(r"NO_DEVICE|auth_required|LOGIN_REQUIRED|로그인이 필요", ev)) or bool(_LINK_NEEDED_RE.search(ev))
+    return bool(re.search(r"NO_DEVICE|auth_required|LOGIN_REQUIRED|\[인증 필요|\"status_code\"\s*:\s*401", ev)) or bool(_LINK_NEEDED_RE.search(ev))
 
 
 def _looked_up_this_turn(task: AgentTask) -> bool:

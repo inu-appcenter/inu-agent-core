@@ -285,10 +285,14 @@ def _form_method(state: Dict[str, Any], el: Dict[str, Any]) -> str:
     return "GET"
 
 
-def _element(state: Dict[str, Any], ref: Any) -> Optional[Dict[str, Any]]:
+def _normalize_ref(ref: Any) -> str:
     raw = str(ref or "").strip()
     m = re.match(r"^\[?(e\d+)\b", raw)
-    target = m.group(1) if m else raw.strip("[]")
+    return m.group(1) if m else raw.strip("[]")
+
+
+def _element(state: Dict[str, Any], ref: Any) -> Optional[Dict[str, Any]]:
+    target = _normalize_ref(ref)
     for el in state.get("elements") or []:
         if el.get("ref") == target:
             return el
@@ -633,6 +637,8 @@ class BrowserController:
                 body[key] = args[key]
         # 단말기 작업 화면의 강조 표시 문구용 요소 이름(개인정보는 스냅샷 단계에서 이미 가려짐)
         target = _element(self.state, args.get("ref")) if args.get("ref") else None
+        if "ref" in body and body["ref"] is not None:
+            body["ref"] = target["ref"] if target and target.get("ref") else _normalize_ref(body["ref"])
         if target and target.get("name"):
             body["label"] = str(target["name"])[:40]
         if approved:

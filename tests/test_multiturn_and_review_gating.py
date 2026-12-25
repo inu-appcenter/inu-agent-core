@@ -32,7 +32,10 @@ def test_prefetch_skips_context_dependent_followups_and_personal_actions():
     assert should_prefetch_knowledge("휴학 최대 기간은?", has_prior_evidence=True) is True
     # 개인화·감시·액션 요청은 프리페치 생략
     assert should_prefetch_knowledge("빈자리 감시 걸어줘", has_prior_evidence=False) is False
+    assert should_prefetch_knowledge("내 장학금 내역", has_prior_evidence=False) is False
+    assert should_prefetch_knowledge("기숙사 외박 신청", has_prior_evidence=False) is False
     assert should_prefetch_knowledge("메모해줘", has_prior_evidence=False) is False
+    assert is_context_dependent_followup("아까 도서관 좌석 그거 예약해줘") is True
 
 
 def test_turn_evidence_includes_prior_turns_when_requested_and_respects_budget():
