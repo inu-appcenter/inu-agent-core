@@ -42,7 +42,7 @@ _FALSE_COMPLETION_RE = re.compile(
 )
 
 _EXPLICIT_RETRY_INTENT_RE = re.compile(
-    r"다시\s*(?:해|진행|실행|신청|등록|예약|시도|띄워)",
+    r"다시\s*(?:\S+\s+){0,2}(?:해|진행|실행|신청|등록|예약|시도|띄워)",
     re.IGNORECASE,
 )
 

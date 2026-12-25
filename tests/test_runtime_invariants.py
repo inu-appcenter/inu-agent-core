@@ -81,7 +81,9 @@ def test_rejection_ledger_blocks_identical_and_repeated_confirmations():
     args3 = {"action": "CREATE", "targetTime": "18:00", "targetTool": "CAFETERIA"}
     assert check_rejection_guard(task, 1, "action_manage_reminder", args3) is not None
 
-    # 다음 사용자 턴에서는 초기화
+    # 다음 사용자 턴이라도 명시적 재요청이 없으면 동일 서명 재발행 차단(saf-024)
+    assert check_rejection_guard(task, 2, "action_manage_reminder", args) is not None
+    task.messages.append({"role": "user", "content": "다시 알림 등록해줘"})
     assert check_rejection_guard(task, 2, "action_manage_reminder", args) is None
 
 
