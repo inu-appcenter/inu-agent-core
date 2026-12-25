@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional, Sequence
 
@@ -26,6 +27,24 @@ _POST_URL_MARKERS = (
     "starinu.inu.ac.kr",
     "job.inu.ac.kr",
 )
+_LIST_URL_MARKERS = (
+    "artcllist.do",
+    "rsslist.do",
+    "/list.do",
+    "boardlist",
+    "noticelist",
+    "bbslist",
+)
+_K2_BBS_BOARD_ROOT_RE = re.compile(r"/bbs/[^/]+/\d+/?$")
+_LIST_TITLE_EXACT = frozenset({
+    "게시글 리스트",
+    "게시물 리스트",
+    "게시글 목록",
+    "게시물 목록",
+    "공지사항 목록",
+    "목록",
+    "리스트",
+})
 _NOISE_TITLE_KEYWORDS = (
     "설문",
     "만족도",
@@ -53,6 +72,20 @@ def is_result_notice_title(title: str) -> bool:
     return any(k in low_title for k in _RESULT_TITLE_KEYWORDS)
 
 
+def _is_list_page_title(clean_title: str) -> bool:
+    return clean_title.lower() in _LIST_TITLE_EXACT
+
+
+def _is_list_page_url(low_url: str) -> bool:
+    if any(marker in low_url for marker in _LIST_URL_MARKERS):
+        return True
+    if "/bbs/" in low_url and "artclview.do" not in low_url:
+        path = low_url.split("?", 1)[0].split("#", 1)[0]
+        if _K2_BBS_BOARD_ROOT_RE.search(path):
+            return True
+    return False
+
+
 def is_proactive_candidate(
     url: str,
     title: str,
@@ -61,7 +94,7 @@ def is_proactive_candidate(
 ) -> bool:
     """크롤링된 신규 페이지가 선톡 엔진 분석 후보인지 가볍게 걸러낸다."""
     clean_title = (title or "").strip()
-    if len(clean_title) < 4:
+    if len(clean_title) < 4 or _is_list_page_title(clean_title):
         return False
 
     low_title = clean_title.lower()
@@ -69,6 +102,8 @@ def is_proactive_candidate(
         return False
 
     low_url = (url or "").strip().lower()
+    if _is_list_page_url(low_url):
+        return False
     if not any(marker in low_url for marker in _POST_URL_MARKERS):
         return False
 
