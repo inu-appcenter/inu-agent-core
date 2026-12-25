@@ -40,7 +40,6 @@ DEVICE_SAFE_ACTIONS = frozenset({
     "LMS_GET_COURSES",
     "LIB_GET_MY_SEAT",
     "LIB_GET_MY_STUDY_ROOMS",
-    "LIB_GET_LOANS",
 })
 
 

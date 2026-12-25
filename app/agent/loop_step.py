@@ -26,15 +26,17 @@ from app.agent.output_guard import PROMPT_LEAK_REFUSAL, contains_prompt_leak
 from app.agent.playbook import playbook_store
 from app.agent.policy import (
     find_date_weekday_mismatch,
+    is_context_dependent_followup,
     is_false_completion_after_decline,
     is_lms_query,
+    is_reformat_followup,
     is_zero_tool_allowed_turn,
     needs_factual_tool_check,
 )
 from app.agent.skills import get_guide_body, match_relevant_guide_id
 from app.agent.state import AgentTask
 from app.agent.tool_selector import _followup_search_args, source_prompt_note
-from app.agent.turn_context import CallOutcome, RunContext, _user_turn, task_source
+from app.agent.turn_context import CallOutcome, RunContext, _turn_auth_blocked, _turn_has_only_errors, _user_turn, task_source
 from app.core.config import settings
 from app.core.logging import logger
 from app.llm.schemas import AgentStreamEvent
@@ -221,13 +223,20 @@ def evaluate_no_tool_guards(
         forced = assign_call_ids_fn({"tool_calls": [{"type": "function", "function": {"name": SEARCH_NOTICES, "arguments": args}}]})
         return False, "", forced, [], streamed_content
 
-    if declined_pending and is_false_completion_after_decline(cleaned):
+    failed_or_blocked = _turn_auth_blocked(task) or _turn_has_only_errors(task)
+    if (declined_pending or failed_or_blocked) and is_false_completion_after_decline(cleaned):
         if not ls.retried_decline_guard:
-            logger.warning(f"[AGENT_TASK] blocked false completion after decline in task={task.task_id}; retrying")
+            reason = "승인 요청이 취소" if declined_pending else "도구 실행이 실패했거나 인증이 필요해 완료되지 않"
+            logger.warning(f"[AGENT_TASK] blocked false completion ({reason}) in task={task.task_id}; retrying")
             ls.retried_decline_guard = True
-            ls.retry_note = "방금 승인 요청이 취소되었습니다. 절대 등록·예약되었다고 말하지 말고 취소 안내만 하세요."
+            ls.retry_note = f"방금 작업은 {reason}았습니다. 절대 저장·등록·수정·기억되었다고 말하지 말고 실패 또는 필요한 조치만 사실대로 안내하세요."
             return True, cleaned, [], held, streamed_content
-        return False, "요청하신 작업은 취소되어 실행되지 않았습니다. 조건을 바꿔서 다시 진행할까요?", [], [], False
+        fallback = (
+            "요청하신 작업은 취소되어 실행되지 않았습니다. 조건을 바꿔서 다시 진행할까요?"
+            if declined_pending
+            else "요청하신 작업을 처리하지 못해 변경이나 저장이 이뤄지지 않았어요. 로그인 상태나 입력 조건을 확인한 뒤 다시 시도해 주세요."
+        )
+        return False, fallback, [], [], False
 
     if contains_prompt_leak(cleaned, user_message=task.latest_user_message()):
         logger.warning(f"[AGENT_TASK] blocked prompt leak in task={task.task_id}")
@@ -235,9 +244,12 @@ def evaluate_no_tool_guards(
 
     if zero_tool_hold:
         user_q = task.latest_user_message()
+        prior_followup_allowed = has_prior_evidence and (
+            is_reformat_followup(user_q) or is_context_dependent_followup(user_q)
+        )
         should_block = (
             (settings.DEFAULT_DENY_UNGROUNDED_ENABLED and not is_zero_tool_allowed_turn(user_q, cleaned, has_prior_evidence))
-            or needs_factual_tool_check(cleaned)
+            or (needs_factual_tool_check(cleaned) and not prior_followup_allowed)
         )
         if should_block:
             if is_lms_query(user_q):

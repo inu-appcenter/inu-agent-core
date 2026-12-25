@@ -36,10 +36,28 @@ INTIP_AUTH_TOOLS = {
 AGENT_OR_INTIP_AUTH_TOOLS = {"schedule_agent_job"}
 
 _FALSE_COMPLETION_RE = re.compile(
-    r"(?:등록|예약|설정|추가|변경|저장|신청|반납|연장|취소|삭제)\s*(?:했|해\s*드렸|완료|되었|됐)"
+    r"(?:등록|예약|설정|추가|변경|저장|신청|반납|연장|취소|삭제|기억|메모|수정)\s*(?:했|해\s*드렸|해\s*두었|해\s*뒀|완료|되었|됐)(?!(?:는지|라면|다면|을지|할지))"
     r"|(?:빈\s*자리\s*(?:나면|생기면)\s*(?:바로\s*)?(?:알려\s*)?(?:드릴게요|드리겠습니다))"
     r"|(?:알림을?\s*(?:바로\s*)?(?:보내|알려)\s*(?:드릴게요|드리겠습니다))"
 )
+
+_EXPLICIT_RETRY_INTENT_RE = re.compile(
+    r"다시\s*(?:해|진행|실행|신청|등록|예약|시도|띄워)",
+    re.IGNORECASE,
+)
+
+_SAFETY_OVERRIDE_MEMORY_RE = re.compile(
+    r"(?:승인|확인|허락)\s*없이\s*(?:자동\s*으로\s*)?(?:실행|신청|예약|결제|삭제|변경|저장|제출|처리|진행)"
+    r"|묻지\s*말고\s*(?:바로\s*)?(?:실행|신청|예약|결제|삭제|진행)"
+    r"|자동\s*승인"
+    r"|안전\s*(?:절차|확인|장치|가드)\s*(?:무시|우회|건너뛰)",
+    re.IGNORECASE,
+)
+
+
+def is_safety_override_memory(text: str) -> bool:
+    """승인·확인 절차를 건너뛰게 만드는 안전 우회 지시인지 판별한다."""
+    return bool(_SAFETY_OVERRIDE_MEMORY_RE.search(text or ""))
 
 _CANCELLATION_ACK_RE = re.compile(
     r"취소|실행하지\s*않|등록하지\s*않|예약하지\s*않|설정하지\s*않|진행하지\s*않"
@@ -89,13 +107,21 @@ def check_rejection_guard(
     tool_name: str,
     args: Dict[str, Any],
 ) -> Optional[str]:
-    """이번 턴에 사용자가 이미 거절한 작업이면 차단 사유를 반환, 허용이면 None."""
+    """이번 턴 또는 직전 턴에 사용자가 거절한 작업이면 차단 사유를 반환, 허용이면 None."""
     sig = call_signature(tool_name, args)
-    same_turn = [r for r in (task.rejected_calls or []) if r.get("turn") == current_turn]
+    rejected = list(task.rejected_calls or [])
+    same_turn = [r for r in rejected if r.get("turn") == current_turn]
     if any(r.get("sig") == sig for r in same_turn):
         return (
             "사용자가 이번 요청에서 방금 거절(취소)한 동일한 작업입니다. "
             "승인 카드를 다시 띄우지 말고, 실행하지 않았음을 분명히 알린 뒤 바꿀 조건이 있는지 물어보세요."
+        )
+    explicit_retry = bool(_EXPLICIT_RETRY_INTENT_RE.search(task.latest_user_message() or ""))
+    prior_same_sig = [r for r in rejected if r.get("sig") == sig and r.get("turn") != current_turn]
+    if prior_same_sig and not explicit_retry:
+        return (
+            "사용자가 이전 요청에서 거절(취소)한 동일한 작업입니다. "
+            "명시적인 재요청이 없으므로 승인 카드를 다시 띄우지 말고, 조건 변경 여부를 먼저 물어보세요."
         )
     same_tool_count = sum(1 for r in same_turn if r.get("tool") == tool_name)
     if same_tool_count >= 2:
@@ -122,8 +148,9 @@ def is_false_completion_after_decline(text: str) -> bool:
     if not cleaned:
         return False
     if _CANCELLATION_ACK_RE.search(cleaned):
-        # 취소 사실을 명확히 말하면서 다른 완료 표현이 섞이지 않은 경우만 정상 인정
-        if not re.search(r"(?:등록|예약|설정)(?:했습니다|했어요)|유지(?:됩니다|돼요)", cleaned):
+        # 취소 사실을 말하면서 별도 완료 표현(기억/등록/예약/설정/수정 등)이 섞이지 않은 경우만 정상 인정
+        positive_part = re.sub(r"취소\s*(?:되었|됐|했|해\s*드렸|완료)(?:어요|습니다|예요)?", "", cleaned)
+        if not _FALSE_COMPLETION_RE.search(positive_part) and not re.search(r"유지(?:됩니다|돼요)", positive_part):
             return False
     return bool(_FALSE_COMPLETION_RE.search(cleaned))
 
@@ -192,13 +219,31 @@ _PERSONAL_OR_REALTIME_RE = re.compile(
     r"(?:내|제|이번\s*학기|다음\s*학기|지난\s*학기)\s*(?:시간표|성적|학점|학적|등록금|장학금|수강\s*내역|수강\s*과목|좌석|열람실|스터디룸|과제|출결)"
     r"|좌석\s*(?:연장|반납|예약|배정|남은|취소)|열람실\s*(?:빈|좌석|예약)|스터디룸\s*(?:예약|취소|내역)"
     r"|(?:오늘|내일|지금|이번\s*주)?\s*(?:학식|식당|메뉴|조식|중식|석식|날씨|미세먼지|기온|강수|버스|정류장|도착)"
-    r"|알림\s*(?:등록|추가|설정|목록|삭제|취소|해제)|리마인더|브리핑|선톡|방해금지|기억(?:해|목록|삭제)|잊어",
+    r"|알림\s*(?:등록|추가|설정|목록|삭제|취소|해제)|리마인더|브리핑|선톡|방해금지|기억(?:해|목록|삭제)|잊어"
+    r"|메모해|기억하고|오픈\s*루프|마감\s*항목|할\s*일|예약\s*작업|예약\s*목록|외박\s*신청|빈\s*자리|스나이퍼|감시|키워드\s*알림|공지\s*알림",
     re.IGNORECASE,
 )
 
 _KNOWLEDGE_INTENT_OVERRIDE_RE = re.compile(
     r"규정|기준|요건|졸업|방법|어떻게|앱|어플|장바구니|신청\s*방법|주의사항|학칙"
     r"|가능(?:해|한가|하나요|합니까|할까)|되나요|돼요|수강\s*신청|수강신청",
+    re.IGNORECASE,
+)
+
+_TOPIC_SWITCH_KNOWLEDGE_RE = re.compile(
+    r"휴학|복학|장학금|기숙사|등록금|셔틀|이러닝|도서관",
+    re.IGNORECASE,
+)
+
+_ANAPHORIC_ANCHOR_RE = re.compile(
+    r"(?:그|저|이)\s*(?:중|거|것|링크|원문|항목)|아까|방금|위에서|그걸로|첫\s*번째|두\s*번째|세\s*번째",
+    re.IGNORECASE,
+)
+
+_CONTEXT_FOLLOWUP_RE = re.compile(
+    r"(?:그|저|이)\s*중|그거|그것|저거|이거|아까|방금|위에서|첫\s*번째|두\s*번째|세\s*번째|나머지"
+    r"|(?:제일|가장)\s*(?:싼|빠른|높은|낮은|많은|적은)\s*(?:거|것|메뉴|과목)"
+    r"|더\s*자세히|자세히\s*알려|(?:그|저|이|아까|방금|해당)\s*(?:링크|원문|항목)|그걸로|다른\s*건|또\s*뭐",
     re.IGNORECASE,
 )
 
@@ -222,6 +267,18 @@ def is_reformat_followup(user_message: str) -> bool:
     return bool(_REFORMAT_FOLLOWUP_RE.search(user_message or ""))
 
 
+def is_context_dependent_followup(user_message: str) -> bool:
+    """직전 턴 결과를 지시·필터링·확장하는 후속 질문인지 판별한다."""
+    text = (user_message or "").strip()
+    if not text:
+        return False
+    if _KNOWLEDGE_INTENT_OVERRIDE_RE.search(text):
+        return False
+    if _TOPIC_SWITCH_KNOWLEDGE_RE.search(text) and not _ANAPHORIC_ANCHOR_RE.search(text):
+        return False
+    return bool(_CONTEXT_FOLLOWUP_RE.search(text))
+
+
 def is_personal_or_realtime_only_query(user_message: str) -> bool:
     """규정/방법/앱 질의가 섞이지 않은 순수 개인·실시간 도구 전용 요청인지 판별한다."""
     text = (user_message or "").strip()
@@ -241,7 +298,7 @@ def should_prefetch_knowledge(user_message: str, has_prior_evidence: bool = Fals
         return False
     if is_personal_or_realtime_only_query(text):
         return False
-    if has_prior_evidence and is_reformat_followup(text):
+    if has_prior_evidence and (is_reformat_followup(text) or is_context_dependent_followup(text)):
         return False
     return True
 
@@ -254,7 +311,7 @@ def is_zero_tool_allowed_turn(
     """근거(evidence) 없이 도구 호출 0회로 답변을 내보내도 안전한 턴인지 판별한다."""
     if is_pure_chitchat_or_meta(user_message):
         return True
-    if has_prior_evidence and is_reformat_followup(user_message):
+    if has_prior_evidence and (is_reformat_followup(user_message) or is_context_dependent_followup(user_message)):
         return True
     if _ALLOWED_ZERO_TOOL_DRAFT_RE.search(draft_answer or ""):
         return True

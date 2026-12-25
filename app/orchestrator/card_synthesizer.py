@@ -109,6 +109,17 @@ class CardSynthesizer:
                 return academic.build_academic_fetch_failed_card(data)
             if not data:
                 return academic.build_portal_auth_card()
+            if isinstance(data, dict) and "datasets" in data:
+                academic_keys = (
+                    "koreanName",
+                    "departmentName",
+                    "acquiredCredits",
+                    "gradeAverage",
+                    "enrollmentStatus",
+                    "studentId",
+                )
+                if not any(data.get(k) for k in academic_keys):
+                    return None
             return academic.build_academic_card(data)
         if domain in ("CAMPUS_WATCH", "WATCH", "LOCAL_WATCH"):
             return campus.build_campus_watch_card(data)

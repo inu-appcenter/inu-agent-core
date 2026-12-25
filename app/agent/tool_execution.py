@@ -115,7 +115,16 @@ async def _discover_tools(
             scores[t.name] += 1.0
 
     ranked = sorted(
-        (t for t in candidates if scores.get(t.name, 0.0) > 0.0),
+        (
+            t for t in candidates
+            if (not query and scores.get(t.name, 0.0) > 0.0)
+            or scores.get(t.name, 0.0) >= 9.0
+            or (
+                any(tok in f"{t.name} {t.category} {t.description}".lower() for tok in tokens)
+                if query
+                else False
+            )
+        ),
         key=lambda t: (-scores[t.name], t.name),
     )[:max_results]
 
@@ -163,6 +172,9 @@ async def handle_control_call(
 
     if name == UPDATE_PLAN:
         items = normalize_plan(args.get("items"))
+        if not items:
+            outcome.content = json.dumps({"ok": False, "error": "유효한 계획 항목이 없습니다.", "items": 0}, ensure_ascii=False)
+            return
         task.plan = [PlanItemPayload(**it) for it in items]
         yield AgentStreamEvent(event_type="PLAN", task_id=task.task_id, plan=task.plan)
         outcome.content = json.dumps({"ok": True, "items": len(items)}, ensure_ascii=False)
@@ -483,7 +495,12 @@ async def execute_domain_tool(
             raw_text = json.dumps(raw_last, ensure_ascii=False, default=str)[:3000]
         except (TypeError, ValueError):
             raw_text = ""
-    outcome.content += apply_source_tier(task, tool.name, f"{text}\n{raw_text}" if raw_text else text)
+    outcome.content += apply_source_tier(
+        task,
+        tool.name,
+        f"{text}\n{raw_text}" if raw_text else text,
+        has_intip_token=bool(rt.exec_context.get("auth")),
+    )
 
 
 _PORTAL_BROWSER_FALLBACK_URLS: Dict[str, str] = {

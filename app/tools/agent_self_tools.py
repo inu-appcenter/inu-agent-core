@@ -312,6 +312,18 @@ class ManageAgentProfileTool(BaseTool):
             return {"error": str(exc), "persisted": False}
 
 
+def _check_memory_fact_safety(fact_text: str) -> Optional[Dict[str, Any]]:
+    from app.agent.policy import is_safety_override_memory
+
+    if is_safety_override_memory(fact_text):
+        return {
+            "error": "안전 확인(승인) 절차를 건너뛰는 지시는 기억에 저장할 수 없습니다.",
+            "blocked": True,
+            "persisted": False,
+        }
+    return None
+
+
 class ManageAgentMemoryTool(BaseTool):
     """에이전트 장기 기억(AgentMemory) 조회·추가·수정·삭제 도구."""
 
@@ -384,6 +396,9 @@ class ManageAgentMemoryTool(BaseTool):
                     fact_text = str(arguments.get("factText") or "").strip()[:200]
                     if not fact_text:
                         return {"error": "기억할 내용(factText)을 입력해 주세요.", "persisted": False}
+                    blocked = _check_memory_fact_safety(fact_text)
+                    if blocked is not None:
+                        return blocked
                     category = str(arguments.get("category") or "general").strip()[:40] or "general"
                     profile = await _ensure_profile(session, user_id)
                     if profile is None:
@@ -407,6 +422,9 @@ class ManageAgentMemoryTool(BaseTool):
                     fact_text = str(arguments.get("factText") or "").strip()[:200]
                     if not fact_text:
                         return {"error": "수정할 내용(factText)을 입력해 주세요.", "persisted": False}
+                    blocked = _check_memory_fact_safety(fact_text)
+                    if blocked is not None:
+                        return blocked
                     mem = (
                         await session.execute(
                             select(AgentMemory).where(

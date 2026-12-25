@@ -57,8 +57,11 @@ MAIN_BOARDS: Dict[str, Tuple[str, str, int]] = {
 }
 # 생활원은 게시판이 둘이다: 입퇴사 공지(2003)와 생활지도·시설·행사 등 일반 공지(1521, 통금·벌점·택배실 등)
 DORM_BOARDS = [("생활원-입퇴사", "www.inu.ac.kr", "dorm", 2003), ("생활원-일반", "www.inu.ac.kr", "dorm", 1521)]
-_BOARD_ALIASES = {"장학": "장학금", "근로": "장학금", "일반/행사/모집": "일반", "행사": "일반", "모집": "일반",
-                  "기숙사": "생활원", "dorm": "생활원", "학산도서관": "도서관", "library": "도서관", "공지": "전체", "공지사항": "전체"}
+_BOARD_ALIASES = {
+    "장학": "장학금", "근로": "장학금", "일반/행사/모집": "일반", "행사": "일반", "모집": "일반",
+    "기숙사": "생활원", "dorm": "생활원", "학산도서관": "도서관", "library": "도서관",
+    "공지": "전체", "공지사항": "전체", "학교": "전체", "학교공지": "전체",
+}
 
 _PINNED_TITLES = [("장학", "국가장학금"), ("근로", "국가근로장학금")]
 
@@ -360,7 +363,22 @@ class NoticeSearcher:
     async def _resolve_board(self, spec: str) -> Tuple[List[Tuple[str, str, str, int]], str]:
         """게시판 이름이나 주소를 [(표시 이름, host, site, 번호)]로 바꾼다. 사이트 첫 화면이면 게시판 여러 개."""
         spec = spec.strip()
-        name = _BOARD_ALIASES.get(spec, spec)
+        if not spec:
+            supported = ", ".join((*MAIN_BOARDS.keys(), "생활원", "도서관"))
+            return [], f"게시판 이름이 비어 있습니다. 사용 가능한 게시판: {supported} 또는 학과명/인천대 URL"
+        compact = re.sub(r"\s+", "", spec)
+        lower = spec.lower()
+        stripped = re.sub(r"(?:공지사항|공지)$", "", compact).strip()
+        name = (
+            _BOARD_ALIASES.get(spec)
+            or _BOARD_ALIASES.get(lower)
+            or _BOARD_ALIASES.get(compact)
+            or _BOARD_ALIASES.get(compact.lower())
+            or _BOARD_ALIASES.get(stripped)
+            or _BOARD_ALIASES.get(stripped.lower())
+            or stripped
+            or spec
+        )
         if name == "도서관" or "lib.inu.ac.kr" in spec:
             return [("학산도서관 공지", "lib.inu.ac.kr", PYXIS, 1)], ""
         if name == "생활원":
@@ -368,8 +386,13 @@ class NoticeSearcher:
         if name in MAIN_BOARDS:
             host, site, no = MAIN_BOARDS[name]
             return [(f"학교 공지-{name}", host, site, no)], ""
-        if "." not in spec and dept_site(spec):  # '컴퓨터공학부'처럼 학과 이름만 넣은 경우
-            spec = dept_site(spec) or spec
+        if "." not in spec:
+            resolved_dept = dept_site(spec) or (dept_site(stripped) if stripped else None)
+            if resolved_dept:  # '컴퓨터공학부'처럼 학과 이름만 넣은 경우
+                spec = resolved_dept
+            else:
+                supported = ", ".join((*MAIN_BOARDS.keys(), "생활원", "도서관"))
+                return [], f"지원하지 않는 게시판 이름('{spec}')입니다. 사용 가능한 게시판: {supported} 또는 학과명/인천대 URL"
         if not spec.startswith("http"):
             spec = "https://" + spec
         ok, err = validate_inu_url(spec)

@@ -863,12 +863,22 @@ def normalize_action_callback_data(
                 None,
                 generic.get("errorMsg") or f"포털 ERP 요청 처리에 실패했습니다. (ErrorCode: {err_code})",
             )
-        return {
+        datasets = generic.get("datasets") or {}
+        row_count = sum(len(rows) for rows in datasets.values() if isinstance(rows, list))
+        result_payload: Dict[str, Any] = {
             "actionId": resolved_action_id,
             "errorCode": err_code or "0",
             "errorMsg": generic.get("errorMsg") or "",
-            "datasets": generic.get("datasets") or {},
-        }, None
+            "datasets": datasets,
+            "rowCount": row_count,
+            "empty": row_count == 0,
+        }
+        if row_count == 0:
+            result_payload["note"] = (
+                "학교 통합정보시스템 조회는 정상 완료됐지만 해당 조건으로 조회된 데이터가 없습니다. "
+                "사용자에게 조회된 내역이 없다는 사실을 먼저 명확히 안내하세요."
+            )
+        return result_payload, None
 
     if domain == "GRADE":
         parsed = parse_grade_report(data)

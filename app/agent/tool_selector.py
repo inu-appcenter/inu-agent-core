@@ -80,13 +80,13 @@ _INTENT_TOOL_MAP = {
         "manage_agent_profile",
         "action_daily_brief",
     ],
-    ("기억해", "기억 목록", "잊어", "장기 기억", "내 기억"): [
+    ("기억해", "기억 목록", "잊어", "장기 기억", "내 기억", "메모", "기억하고", "취향", "선호"): [
         "manage_agent_memory",
     ],
-    ("마감 항목", "열린 마감", "마감 정리", "오픈 루프"): [
+    ("마감 항목", "열린 마감", "마감 정리", "오픈 루프", "할 일", "투두", "챙겨야"): [
         "manage_agent_open_loops",
     ],
-    ("예약 작업", "예약 목록", "예약 취소", "예약 꺼", "자동 알림 목록"): [
+    ("예약 작업", "예약 목록", "예약 취소", "예약 꺼", "자동 알림 목록", "스케줄", "정기 알림", "매일 알림"): [
         "manage_agent_jobs",
         "schedule_agent_job",
     ],
@@ -236,7 +236,13 @@ def source_prompt_note(task: AgentTask) -> str:
     return ""
 
 
-def apply_source_tier(task: AgentTask, tool_name: str, text: str) -> str:
+def apply_source_tier(
+    task: AgentTask,
+    tool_name: str,
+    text: str,
+    *,
+    has_intip_token: bool = True,
+) -> str:
     hit = source_tiers.tier_for_tool(tool_name)
     src = task.source_tier
     if hit is None or hit[1] != "fast" or src.get("kind") != hit[0].kind or src.get("stage") != "fast":
@@ -248,7 +254,10 @@ def apply_source_tier(task: AgentTask, tool_name: str, text: str) -> str:
         for name in tier.canonical:
             if name not in task.pinned_tools:
                 task.pinned_tools.append(name)
-        return "\n" + source_tiers.fast_failed_note(tier, expired=source_tiers.auth_expired(text))
+        return "\n" + source_tiers.fast_failed_note(
+            tier,
+            expired=(has_intip_token and source_tiers.auth_expired(text)),
+        )
     src["offered"] = True
     return "\n" + source_tiers.fast_ok_note(tier)
 
@@ -300,6 +309,14 @@ async def select_tools_for_turn(task: AgentTask, rt: RunContext, *, retriever: A
     for name in reversed(task.pinned_tools):
         add(tool_registry.get_tool(name))
 
+    standalone_only = not _has_user_token(rt) and bool(rt.exec_context.get("agent_user_id"))
+    if standalone_only and any(
+        kw in q_lower
+        for kw in ("알림", "루틴", "리마인더", "키워드", "브리핑", "감시", "빈자리", "취소표", "스나이퍼", "매일", "평일")
+    ):
+        for name in (SCHEDULE_AGENT_JOB, "manage_agent_profile", "manage_agent_jobs"):
+            add(_exact_tool(name))
+
     try:
         retrieved = await retriever.retrieve(
             query=query,
@@ -322,7 +339,10 @@ async def select_tools_for_turn(task: AgentTask, rt: RunContext, *, retriever: A
     for name in ALWAYS_AVAILABLE_TOOLS:
         add(tool_registry.get_tool(name))
     if SCHEDULE_INTENT_RE.search(task.latest_user_message() or ""):
-        for name in (SCHEDULE_AGENT_JOB, *ALERT_TOOL_NOTES):
-            add(_exact_tool(name))
+        if standalone_only:
+            add(_exact_tool(SCHEDULE_AGENT_JOB))
+        else:
+            for name in (SCHEDULE_AGENT_JOB, *ALERT_TOOL_NOTES):
+                add(_exact_tool(name))
 
     return [t for t in selected if t.name not in hidden][:MAX_DOMAIN_TOOLS]
