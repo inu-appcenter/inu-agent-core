@@ -20,6 +20,8 @@ from app.db.crawl_models import CrawlChunk, CrawlPage, CrawlSite
 
 CANDIDATE_K = 30
 RRF_K = 60
+MAX_VECTOR_DISTANCE = 0.42
+STRICT_VECTOR_ONLY_DISTANCE = 0.35
 RECENT_90_DAYS = 90
 RECENT_180_DAYS = 180
 RECENT_365_DAYS = 365
@@ -114,6 +116,54 @@ def _build_snippet(chunk_text: str, terms: Sequence[str]) -> str:
     if end < len(body):
         snippet = snippet + "…"
     return snippet
+
+
+def _compile_boundary_patterns(terms: Sequence[str]) -> List[re.Pattern[str]]:
+    """한글·영숫자 단어 중간에 끼어든 오매칭(예: 여학생→참여학생)을 거르기 위한 어절 시작 경계 정규식."""
+    patterns: List[re.Pattern[str]] = []
+    seen: set[str] = set()
+    for term in terms:
+        cleaned = (term or "").strip()
+        key = cleaned.lower()
+        if len(cleaned) < 2 or key in seen:
+            continue
+        seen.add(key)
+        patterns.append(re.compile(r"(?<![가-힣a-zA-Z0-9])" + re.escape(cleaned), re.IGNORECASE))
+    return patterns
+
+
+def _filter_kw_rows(
+    kw_rows: List[Dict[str, Any]],
+    *,
+    raw_tokens: Sequence[str],
+    expanded_terms: Sequence[str],
+) -> List[Dict[str, Any]]:
+    """GIN ILIKE 후보에서 어절 시작 경계 매칭이 없는 오매칭 행을 제거하고 다중 토큰 일치 순으로 정렬한다."""
+    raw_patterns = _compile_boundary_patterns(raw_tokens)
+    exp_patterns = _compile_boundary_patterns(expanded_terms)
+    if not raw_patterns and not exp_patterns:
+        return kw_rows
+
+    is_multi_token = len(raw_patterns) >= 2
+    scored: List[Tuple[int, int, float, Dict[str, Any]]] = []
+    for row in kw_rows:
+        haystack = f"{row.get('title') or ''}\n{row.get('chunk_text') or ''}"
+        raw_hits = sum(1 for pat in raw_patterns if pat.search(haystack))
+        exp_hits = sum(1 for pat in exp_patterns if pat.search(haystack))
+        if raw_hits == 0 and exp_hits == 0:
+            continue
+        if is_multi_token and raw_hits == 0 and exp_hits < 2:
+            continue
+        scored.append((raw_hits, exp_hits, float(row.get("kw_score") or 0.0), row))
+
+    scored.sort(key=lambda item: (-item[0], -item[1], -item[2]))
+    return [item[3] for item in scored]
+
+
+def _filter_vec_rows(vec_rows: List[Dict[str, Any]], *, has_kw_hits: bool) -> List[Dict[str, Any]]:
+    """거리 상한을 넘는 무관한 벡터 후보를 제거한다."""
+    cutoff = MAX_VECTOR_DISTANCE if has_kw_hits else STRICT_VECTOR_ONLY_DISTANCE
+    return [r for r in vec_rows if float(r.get("dist", 1.0)) <= cutoff]
 
 
 def _merge_rrf(
@@ -302,7 +352,12 @@ async def _search_postgres(
     limit: int,
 ) -> List[Dict[str, Any]]:
     kw_rows = await _run_postgres_kw(session, raw_query, expanded_query, terms)
+    raw_tokens = _TOKEN_RE.findall(raw_query) or [raw_query]
+    kw_rows = _filter_kw_rows(kw_rows, raw_tokens=raw_tokens, expanded_terms=terms)
     vec_rows = await _run_postgres_vec(session, query_vec) if query_vec else []
+    vec_rows = _filter_vec_rows(vec_rows, has_kw_hits=bool(kw_rows))
+    if not kw_rows and not vec_rows:
+        return []
     return _merge_rrf(
         kw_rows,
         vec_rows,
@@ -346,7 +401,10 @@ async def _search_sqlite(
         .where(CrawlSite.enabled.is_(True))
     )
     rows = (await session.execute(stmt)).all()
-    tokens = [t.lower() for t in terms] or [t.lower() for t in _TOKEN_RE.findall(raw_query)] or [raw_query.lower()]
+    raw_tokens = _TOKEN_RE.findall(raw_query) or [raw_query]
+    raw_patterns = _compile_boundary_patterns(raw_tokens)
+    exp_patterns = _compile_boundary_patterns(terms)
+    tokens = [t.lower() for t in terms] or [t.lower() for t in raw_tokens] or [raw_query.lower()]
 
     kw_scored: List[Tuple[float, Dict[str, Any]]] = []
     vec_scored: List[Tuple[float, Dict[str, Any]]] = []
@@ -364,20 +422,35 @@ async def _search_sqlite(
             "published_at": pub,
             "attachments": atts or [],
         }
-        tl = (title or "").lower()
-        cl = (ctext or "").lower()
-        kw_score = sum((5.0 if tok in tl else 0.0) + (1.0 if tok in cl else 0.0) for tok in tokens)
+        title_str = title or ""
+        chunk_str = ctext or ""
+        kw_score = sum(
+            (5.0 if pat.search(title_str) else 0.0) + (1.0 if pat.search(chunk_str) else 0.0)
+            for pat in (exp_patterns or raw_patterns)
+        )
         if kw_score > 0:
+            item["kw_score"] = kw_score
             kw_scored.append((kw_score, item))
         if q_arr is not None and isinstance(emb, list) and len(emb) == len(q_arr):
             sim = _cosine_sim(q_arr, np.asarray(emb, dtype=np.float32))
-            if sim > 0:
-                vec_scored.append((sim, item))
+            dist = 1.0 - sim
+            if dist <= MAX_VECTOR_DISTANCE:
+                item["dist"] = dist
+                vec_scored.append((dist, item))
 
     kw_scored.sort(key=lambda x: -x[0])
-    vec_scored.sort(key=lambda x: -x[0])
-    kw_rows = [it for _, it in kw_scored[:CANDIDATE_K]]
-    vec_rows = [it for _, it in vec_scored[:CANDIDATE_K]]
+    vec_scored.sort(key=lambda x: x[0])
+    kw_rows = _filter_kw_rows(
+        [it for _, it in kw_scored[:CANDIDATE_K]],
+        raw_tokens=raw_tokens,
+        expanded_terms=tokens,
+    )
+    vec_rows = _filter_vec_rows(
+        [it for _, it in vec_scored[:CANDIDATE_K]],
+        has_kw_hits=bool(kw_rows),
+    )
+    if not kw_rows and not vec_rows:
+        return []
     return _merge_rrf(
         kw_rows,
         vec_rows,
@@ -420,19 +493,25 @@ async def hybrid_search(
     bind = session.get_bind()
     if bind is not None and bind.dialect.name == "postgresql":
         # 임베딩 HTTP 호출과 키워드 SQL은 자원이 분리되어 있으므로 병렬 실행한다.
+        raw_tokens = _TOKEN_RE.findall(raw_combined) or [raw_combined]
         (query_vec, degraded), kw_rows = await asyncio.gather(
             _embed_safe(),
             _run_postgres_kw(session, raw_combined, expanded_query, highlight_terms),
         )
+        kw_rows = _filter_kw_rows(kw_rows, raw_tokens=raw_tokens, expanded_terms=highlight_terms)
         vec_rows = await _run_postgres_vec(session, query_vec) if query_vec else []
-        results = _merge_rrf(
-            kw_rows,
-            vec_rows,
-            raw_query=raw_combined,
-            terms=highlight_terms,
-            hint_site_ids=set(hint_site_ids),
-            limit=limit,
-        )
+        vec_rows = _filter_vec_rows(vec_rows, has_kw_hits=bool(kw_rows))
+        if not kw_rows and not vec_rows:
+            results = []
+        else:
+            results = _merge_rrf(
+                kw_rows,
+                vec_rows,
+                raw_query=raw_combined,
+                terms=highlight_terms,
+                hint_site_ids=set(hint_site_ids),
+                limit=limit,
+            )
     else:
         query_vec, degraded = await _embed_safe()
         results = await _search_sqlite(session, raw_combined, highlight_terms, query_vec, hint_site_ids, limit)

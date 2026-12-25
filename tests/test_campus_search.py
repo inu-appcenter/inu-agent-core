@@ -298,3 +298,51 @@ async def test_hybrid_search_synonyms_and_recency_ranking():
         assert "생활원" in res["highlight_terms"]
 
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_word_boundary_and_zero_results():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    sessionmaker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    embedder = MockCrawlerEmbedder()
+    now = datetime.now(timezone.utc)
+
+    async with sessionmaker() as s:
+        s.add(CrawlSite(site_id="dept_cse", site_name="컴퓨터공학부", host="cse.inu.ac.kr", path_prefix="", seed_url="https://cse.inu.ac.kr/", category="dept", enabled=True, approved=True))
+        s.add_all([
+            CrawlFrontier(url_hash="u1", canonical_url="https://cse.inu.ac.kr/gtep", site_id="dept_cse", host="cse.inu.ac.kr", status="fetched", next_crawl_at=now),
+            CrawlFrontier(url_hash="u2", canonical_url="https://cse.inu.ac.kr/welfare", site_id="dept_cse", host="cse.inu.ac.kr", status="fetched", next_crawl_at=now),
+        ])
+        await s.flush()
+
+        p_gtep = CrawlPage(url_hash="u1", site_id="dept_cse", canonical_url="https://cse.inu.ac.kr/gtep", host="cse.inu.ac.kr", title="제21기 GTEP 사업단 참여학생 모집", body_text="바이오헬스 분야 참여학생을 모집합니다.", content_hash="cg", published_at=now - timedelta(days=2))
+        p_wel = CrawlPage(url_hash="u2", site_id="dept_cse", canonical_url="https://cse.inu.ac.kr/welfare", host="cse.inu.ac.kr", title="편의/복지", body_text="복지회관 바비와따 영업시간 안내.", content_hash="cw", published_at=None)
+        s.add_all([p_gtep, p_wel])
+        await s.flush()
+
+        t_gtep = "[컴퓨터공학부] 제21기 GTEP 사업단 참여학생 모집\n바이오헬스 분야 참여학생을 모집합니다."
+        t_wel = "[컴퓨터공학부] 편의/복지\n복지회관 바비와따 영업시간 안내."
+        vecs = await embedder.embed([t_gtep, t_wel])
+        s.add_all([
+            CrawlChunk(page_id=p_gtep.id, chunk_index=0, chunk_text=t_gtep, embedding=vecs[0]),
+            CrawlChunk(page_id=p_wel.id, chunk_index=0, chunk_text=t_wel, embedding=vecs[1]),
+        ])
+        await s.commit()
+
+    async with sessionmaker() as s:
+        # '여학생'이 '참여학생'의 부분 문자열로만 걸리는 오매칭은 0건 처리
+        r_false = await hybrid_search(s, ["여학생 휴게실"], limit=5, embedder=embedder)
+        assert r_false["count"] == 0
+
+        # DB에 없는 질의('쉐푸드')는 벡터 거리 컷오프로 0건 처리
+        r_missing = await hybrid_search(s, ["쉐푸드"], limit=5, embedder=embedder)
+        assert r_missing["count"] == 0
+
+        # '바비와따'는 날짜 없는 편의/복지 페이지라도 키워드 정확 일치로 1위 반환
+        r_exact = await hybrid_search(s, ["바비와따"], limit=5, embedder=embedder)
+        assert r_exact["count"] == 1
+        assert r_exact["results"][0]["title"] == "편의/복지"
+
+    await engine.dispose()

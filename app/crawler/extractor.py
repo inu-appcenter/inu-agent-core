@@ -36,6 +36,7 @@ _BOILERPLATE_INLINE_RE = re.compile(
     r"(?:풀팝업\s*\(\s*\d+\s*개\s*\)|/WEB-INF/jsp/[^\s|]+|\b[a-z0-9_]+_JW_MS_K2WT\w*|처음\s+\d+\s+.*?다음\s+페이지\s+끝)",
     re.IGNORECASE,
 )
+_VISUAL_WIDGET_TITLE_RE = re.compile(r"^비주얼\s*\(\s*\d+\s*개\s*\)$")
 _GENERIC_TITLES = frozenset({
     "인천대학교",
     "국립인천대학교",
@@ -71,6 +72,7 @@ class ExtractedPage:
     rss_urls: List[str] = field(default_factory=list)
     redirect_url: Optional[str] = None
     is_login_wall: bool = False
+    is_noise_page: bool = False
 
 
 class _StructuredHtmlParser(HTMLParser):
@@ -131,6 +133,13 @@ class _StructuredHtmlParser(HTMLParser):
             self._article_title_depth += 1
         if t == "input" and attr_map.get("type", "").lower() == "password":
             self.has_password_input = True
+        onclick = attr_map.get("onclick", "").strip()
+        if onclick:
+            js_m = _JS_REDIRECT_RE.search(onclick)
+            if js_m:
+                raw_target = (js_m.group(1) or js_m.group(2) or "").strip()
+                if raw_target:
+                    self._record_link(raw_target, "")
         if t == "title":
             self._in_title = True
         elif t in self._HEADING_TAGS and self._boilerplate_depth == 0:
@@ -304,6 +313,15 @@ def extract_page(html: str, url: str) -> ExtractedPage:
     is_login_wall = parser.has_password_input and (
         len(body) < 800 or bool(_LOGIN_TEXT_RE.search(f"{title} {body[:400]}"))
     )
+    raw_head = (html or "").lstrip().lower()
+    title_lower = title.lower()
+    is_noise_page = (
+        ("관리모드" in title and "알림메세지" in title)
+        or ("알림메세지" in title and len(body) < 300)
+        or title_lower.startswith("rss 게시판")
+        or raw_head.startswith(("<?xml", "<rss"))
+        or (bool(_VISUAL_WIDGET_TITLE_RE.match(title)) and len(body) < 120)
+    )
 
     content_hash = hashlib.sha256(f"{title}\n{headings}\n{body}".encode("utf-8")).hexdigest()
     published_at = _extract_published_at(f"{title}\n{body}")
@@ -332,6 +350,7 @@ def extract_page(html: str, url: str) -> ExtractedPage:
         rss_urls=rss_urls,
         redirect_url=redirect_url,
         is_login_wall=is_login_wall,
+        is_noise_page=is_noise_page,
     )
 
 

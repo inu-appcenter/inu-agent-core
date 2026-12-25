@@ -319,7 +319,7 @@ class CrawlerWorker:
                     continue
 
                 extracted = extract_page(resp.text, resp.final_url or item.canonical_url)
-                if extracted.is_login_wall:
+                if extracted.is_login_wall or extracted.is_noise_page:
                     item.status = "blocked"
                     item.next_crawl_at = now + timedelta(days=30)
                     processed += 1
