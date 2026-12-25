@@ -76,7 +76,7 @@ def _handle_tool_error_result(
     err_msg = res.get("error", "알 수 없는 통신 오류")
     is_val_err = res.get("is_validation_error") or ("올바르지 않습니다" in err_msg or "파라미터" in err_msg)
     is_auth_err = (
-        tool.category in ("REMINDER", "DAILY_BRIEF", "KEYWORD", "SETTINGS")
+        not (tt_tool or tool.category == "TIMETABLE")
         and (
             res.get("status_code") == 401
             or bool(res.get("auth_required"))

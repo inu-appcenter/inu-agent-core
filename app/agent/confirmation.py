@@ -127,6 +127,8 @@ def build_job_confirmation(
     tool_call_id: str,
     tool: BaseTool,
     args: Dict[str, Any],
+    *,
+    has_intip_token: bool = True,
 ) -> None:
     """이번 턴의 공개 조회로 예약 작업 레시피를 만들고 승인 카드를 구성한다."""
     turn = turn_messages(task)
@@ -149,7 +151,7 @@ def build_job_confirmation(
         outcome.content = json.dumps({"error": f"예약 작업을 만들 수 없습니다: {e}"}, ensure_ascii=False)
         return
 
-    alert_tool = alert_tool_for_recipe(recipe)
+    alert_tool = alert_tool_for_recipe(recipe) if has_intip_token else None
     if alert_tool:
         kws = next((st.args.get("keywords") for st in recipe.steps if st.args.get("keywords")), None) or []
         note = ALERT_TOOL_NOTES[alert_tool]

@@ -649,7 +649,14 @@ class AgentRuntime:
                 for ev in gate_events:
                     yield ev
                 return
-            self._request_job_confirmation(task, outcome, tc["id"], tool, args)
+            self._request_job_confirmation(
+                task,
+                outcome,
+                tc["id"],
+                tool,
+                args,
+                has_intip_token=bool(rt.exec_context.get("auth")),
+            )
             return
 
         if is_mutation_tool(tool, args, autonomy_level=rt.autonomy_level) and _needs_missing_device(rt, tool):
@@ -687,9 +694,23 @@ class AgentRuntime:
             task.approved_signatures.remove(executed_sig)
 
     def _request_job_confirmation(
-        self, task: AgentTask, outcome: CallOutcome, tool_call_id: str, tool: BaseTool, args: Dict[str, Any],
+        self,
+        task: AgentTask,
+        outcome: CallOutcome,
+        tool_call_id: str,
+        tool: BaseTool,
+        args: Dict[str, Any],
+        *,
+        has_intip_token: bool = True,
     ) -> None:
-        build_job_confirmation(task, outcome, tool_call_id, tool, args)
+        build_job_confirmation(
+            task,
+            outcome,
+            tool_call_id,
+            tool,
+            args,
+            has_intip_token=has_intip_token,
+        )
 
     def _request_confirmation(
         self,
@@ -857,8 +878,15 @@ class AgentRuntime:
     def _source_prompt_note(self, task: AgentTask) -> str:
         return source_prompt_note(task)
 
-    def _apply_source_tier(self, task: AgentTask, tool_name: str, text: str) -> str:
-        return apply_source_tier(task, tool_name, text)
+    def _apply_source_tier(
+        self,
+        task: AgentTask,
+        tool_name: str,
+        text: str,
+        *,
+        has_intip_token: bool = True,
+    ) -> str:
+        return apply_source_tier(task, tool_name, text, has_intip_token=has_intip_token)
 
     @staticmethod
     def _retrieval_query(task: AgentTask) -> str:

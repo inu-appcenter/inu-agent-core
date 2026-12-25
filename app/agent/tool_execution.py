@@ -483,7 +483,12 @@ async def execute_domain_tool(
             raw_text = json.dumps(raw_last, ensure_ascii=False, default=str)[:3000]
         except (TypeError, ValueError):
             raw_text = ""
-    outcome.content += apply_source_tier(task, tool.name, f"{text}\n{raw_text}" if raw_text else text)
+    outcome.content += apply_source_tier(
+        task,
+        tool.name,
+        f"{text}\n{raw_text}" if raw_text else text,
+        has_intip_token=bool(rt.exec_context.get("auth")),
+    )
 
 
 _PORTAL_BROWSER_FALLBACK_URLS: Dict[str, str] = {
