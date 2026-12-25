@@ -61,7 +61,7 @@ async def stream_review_lines(
     extra_evidence: str = "",
 ) -> AsyncGenerator[str, None]:
     """검토 답을 줄 단위로 흘리고, 흘린 줄은 shown에 담는다."""
-    tool_evidence = _turn_evidence(task)
+    tool_evidence = _turn_evidence(task, include_prior_turns=2)
     evidence = "\n".join(p for p in (extra_evidence, tool_evidence) if p)
     evidence_norm = _norm_menu(evidence)
 

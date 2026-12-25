@@ -205,16 +205,99 @@ def _has_prior_turn_evidence(task: AgentTask) -> bool:
     return False
 
 
-def _turn_evidence(task: AgentTask, rt: Optional[RunContext] = None) -> str:
+def _turn_evidence(
+    task: AgentTask,
+    rt: Optional[RunContext] = None,
+    *,
+    include_prior_turns: int = 0,
+    max_prior_chars: int = 4000,
+) -> str:
     parts: List[str] = []
     if rt is not None and rt.prefetched_knowledge:
         parts.append(rt.prefetched_knowledge)
+    cur_tools: List[str] = []
+    prior_tools: List[str] = []
+    seen_users = 0
+    for m in reversed(task.messages):
+        if m.get("role") == "user":
+            seen_users += 1
+            if seen_users > include_prior_turns:
+                break
+            continue
+        if m.get("role") == "tool":
+            if seen_users == 0:
+                cur_tools.append(str(m.get("content") or ""))
+            elif m.get("name") not in CONTROL_TOOL_NAMES:
+                text = str(m.get("content") or "").strip()
+                if text:
+                    prior_tools.append(f"[{m.get('name') or 'tool'}]\n{text}")
+    parts.extend(cur_tools)
+    if include_prior_turns > 0 and prior_tools and max_prior_chars > 0:
+        kept: List[str] = []
+        used = 0
+        for item in prior_tools:
+            if used >= max_prior_chars:
+                break
+            remain = max_prior_chars - used
+            piece = item if len(item) <= remain else item[:remain]
+            kept.append(piece)
+            used += len(piece)
+        if kept:
+            parts.append("[이전 턴 도구 근거]\n" + "\n\n".join(reversed(kept)))
+    return "\n".join(parts)
+
+
+def _turn_called_tools(task: AgentTask) -> List[str]:
+    names: List[str] = []
     for m in reversed(task.messages):
         if m.get("role") == "user":
             break
-        if m.get("role") == "tool":
-            parts.append(str(m.get("content") or ""))
-    return "\n".join(parts)
+        for tc in m.get("tool_calls") or []:
+            fn_name = str((tc.get("function") or {}).get("name") or "")
+            if fn_name and fn_name not in names:
+                names.append(fn_name)
+    return names
+
+
+_ERROR_ONLY_MARKER_RE = re.compile(
+    r'"error"\s*:|"status_code"\s*:\s*401|"auth_required"\s*:\s*true|"success"\s*:\s*false|\[시스템 오류 고지\]|\[인증 필요|LOGIN_REQUIRED|NO_DEVICE',
+    re.IGNORECASE,
+)
+
+
+def _turn_has_only_errors(task: AgentTask) -> bool:
+    tool_outputs: List[str] = []
+    for m in reversed(task.messages):
+        if m.get("role") == "user":
+            break
+        if m.get("role") == "tool" and m.get("name") not in CONTROL_TOOL_NAMES:
+            text = str(m.get("content") or "").strip()
+            if text:
+                tool_outputs.append(text)
+    if not tool_outputs:
+        return False
+    return all(_ERROR_ONLY_MARKER_RE.search(out) for out in tool_outputs)
+
+
+def should_review_answer(
+    task: AgentTask,
+    rt: RunContext,
+    *,
+    declined_pending: bool = False,
+) -> bool:
+    """현재 턴 응답을 학칙 근거 검토(answer_review)로 다시 쓸지 판별한다."""
+    if not rt.used_knowledge:
+        return False
+    if declined_pending or _turn_auth_blocked(task) or _turn_has_only_errors(task):
+        return False
+    called = _turn_called_tools(task)
+    if "search_knowledge" in called:
+        return True
+    if rt.prefetched_knowledge_hit:
+        non_control_other = [n for n in called if n not in CONTROL_TOOL_NAMES and n != "search_knowledge"]
+        if non_control_other:
+            return False
+    return True
 
 
 def _turn_auth_blocked(task: AgentTask) -> bool:

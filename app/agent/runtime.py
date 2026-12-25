@@ -125,6 +125,7 @@ from app.agent.turn_context import (
     _user_turn,
     assign_call_ids,
     build_run_context,
+    should_review_answer,
     task_source,
 )
 from app.core.config import settings
@@ -474,7 +475,7 @@ class AgentRuntime:
             )
             date_hold = not ls.retried_date_mismatch and has_date_reference(task.latest_user_message())
             hold = followup_hold or absence_hold or guard_hold or zero_tool_hold or date_hold
-            review = rt.used_knowledge
+            review = should_review_answer(task, rt, declined_pending=declined_pending)
 
             response: Dict[str, Any] = {}
             streamed_content = False

@@ -192,7 +192,15 @@ _PERSONAL_OR_REALTIME_RE = re.compile(
     r"(?:내|제|이번\s*학기|다음\s*학기|지난\s*학기)\s*(?:시간표|성적|학점|학적|등록금|장학금|수강\s*내역|수강\s*과목|좌석|열람실|스터디룸|과제|출결)"
     r"|좌석\s*(?:연장|반납|예약|배정|남은|취소)|열람실\s*(?:빈|좌석|예약)|스터디룸\s*(?:예약|취소|내역)"
     r"|(?:오늘|내일|지금|이번\s*주)?\s*(?:학식|식당|메뉴|조식|중식|석식|날씨|미세먼지|기온|강수|버스|정류장|도착)"
-    r"|알림\s*(?:등록|추가|설정|목록|삭제|취소|해제)|리마인더|브리핑|선톡|방해금지|기억(?:해|목록|삭제)|잊어",
+    r"|알림\s*(?:등록|추가|설정|목록|삭제|취소|해제)|리마인더|브리핑|선톡|방해금지|기억(?:해|목록|삭제)|잊어"
+    r"|메모해|기억하고|오픈\s*루프|마감\s*항목|할\s*일|예약\s*작업|예약\s*목록|외박\s*신청|빈\s*자리|스나이퍼|감시|키워드\s*알림|공지\s*알림",
+    re.IGNORECASE,
+)
+
+_CONTEXT_FOLLOWUP_RE = re.compile(
+    r"그\s*중|그거|그것|저거|이거|아까|방금|위에서|첫\s*번째|두\s*번째|세\s*번째|마지막|나머지"
+    r"|(?:제일|가장)\s*(?:싼|빠른|가까운|높은|낮은|많은|적은)"
+    r"|더\s*자세히|자세히\s*알려|원문|링크|그걸로|\b그럼\b|내일은|모레는|다른\s*건|또\s*뭐",
     re.IGNORECASE,
 )
 
@@ -222,6 +230,16 @@ def is_reformat_followup(user_message: str) -> bool:
     return bool(_REFORMAT_FOLLOWUP_RE.search(user_message or ""))
 
 
+def is_context_dependent_followup(user_message: str) -> bool:
+    """직전 턴 결과를 지시·필터링·확장하는 후속 질문인지 판별한다."""
+    text = (user_message or "").strip()
+    if not text:
+        return False
+    if _KNOWLEDGE_INTENT_OVERRIDE_RE.search(text):
+        return False
+    return bool(_CONTEXT_FOLLOWUP_RE.search(text))
+
+
 def is_personal_or_realtime_only_query(user_message: str) -> bool:
     """규정/방법/앱 질의가 섞이지 않은 순수 개인·실시간 도구 전용 요청인지 판별한다."""
     text = (user_message or "").strip()
@@ -241,7 +259,7 @@ def should_prefetch_knowledge(user_message: str, has_prior_evidence: bool = Fals
         return False
     if is_personal_or_realtime_only_query(text):
         return False
-    if has_prior_evidence and is_reformat_followup(text):
+    if has_prior_evidence and (is_reformat_followup(text) or is_context_dependent_followup(text)):
         return False
     return True
 
