@@ -105,9 +105,13 @@ def _heuristic_extract(raw: RawNotice) -> Dict[str, Any]:
     if is_noise:
         urgency = "LOW"
     else:
+        near_deadline = False
+        if deadline_dt is not None:
+            now_kst = datetime.now(KST)
+            near_deadline = deadline_dt <= now_kst + timedelta(days=7)
         urgency = (
             "HIGH"
-            if any(k in raw.title for k in _HIGH_URGENCY_KEYWORDS) or (category == "SCHOLARSHIP" and actionable)
+            if any(k in raw.title for k in _HIGH_URGENCY_KEYWORDS) or (category == "SCHOLARSHIP" and actionable and near_deadline)
             else "MEDIUM"
         )
     summary_body = re.sub(r"\s+", " ", sanitize_text(raw.title)).strip()[:240]

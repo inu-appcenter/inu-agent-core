@@ -26,10 +26,13 @@ from app.proactive.briefing_synthesizer import BriefingLLMFn, default_briefing_l
 from app.proactive.channels import ChannelAdapter, DirectFcmAdapter
 from app.proactive.composer import (
     ComposedProactive,
+    DeliveryMatchDecision,
     KnowledgeFn,
     classify_delivery_tier,
     compose_morning_briefing,
     compose_notice_alert,
+    evaluate_delivery_match,
+    personalize_notice_alert,
 )
 from app.proactive.notice_extractor import (
     LLMExtractFn,
@@ -181,6 +184,25 @@ async def _deliver_to_user(
     return True, pushed_channel
 
 
+async def _prefetch_memory_matches(
+    session: AsyncSession,
+    notice: NoticeStructuredCache,
+) -> Dict[str, Any]:
+    """공지 임베딩이 있을 때 유사 기억을 가진 유저 맵을 1회 선조회한다."""
+    if notice.embedding is None:
+        return {}
+    try:
+        from app.proactive.vector_matcher import match_memories_for_notice
+
+        matches = await match_memories_for_notice(session, notice)
+        return {m.user_id: m for m in matches}
+    except ImportError:
+        return {}
+    except Exception as exc:
+        logger.warning(f"[PROACTIVE] memory prefetch skipped ({type(exc).__name__})")
+        return {}
+
+
 async def ingest_and_dispatch_notice(
     session: AsyncSession,
     raw: RawNotice,
@@ -201,34 +223,43 @@ async def ingest_and_dispatch_notice(
     notice, cache_hit = await extract_and_cache_notice(session, raw, llm_fn=llm_fn, embedder=embedder)
     is_update = (not cache_hit and existed_before) or any(m in (notice.title or "") for m in _UPDATE_TITLE_MARKERS)
 
+    mem_by_uid = await _prefetch_memory_matches(session, notice)
+
     profiles = (
         await session.execute(select(AgentProfile).where(AgentProfile.proactive_opt_in.is_(True)))
     ).scalars().all()
 
-    immediate_users: List[AgentProfile] = []
+    immediate_entries: List[tuple[AgentProfile, DeliveryMatchDecision]] = []
     briefing_only = 0
     for p in profiles:
-        tier = classify_delivery_tier(notice, p, now)
-        if tier == "immediate":
-            immediate_users.append(p)
-        elif tier == "briefing":
+        mem = mem_by_uid.get(p.user_id)
+        decision = evaluate_delivery_match(
+            notice,
+            p,
+            now,
+            memory_hint=mem.fact_text if mem is not None else None,
+        )
+        if decision.tier == "immediate":
+            immediate_entries.append((p, decision))
+        elif decision.tier == "briefing":
             briefing_only += 1
 
     sent = 0
     skipped: Dict[str, int] = {}
     used_adapters = adapters if adapters is not None else DEFAULT_ADAPTERS
 
-    if immediate_users:
-        composed = await compose_notice_alert(notice, knowledge_fn=knowledge_fn)
+    if immediate_entries:
+        base_composed = await compose_notice_alert(notice, knowledge_fn=knowledge_fn)
         source_type = "RESULT_ALERT" if notice.is_result_notice else ("NOTICE_UPDATE" if is_update else "NOTICE_ALERT")
         event_suffix = f":{notice.content_hash[:8]}" if (is_update and notice.content_hash) else ""
         event_key = f"notice:{notice.notice_key}{event_suffix}"
-        for p in immediate_users:
+        for p, decision in immediate_entries:
             try:
+                personalized = personalize_notice_alert(base_composed, notice, decision)
                 await upsert_open_loop_from_notice(session, p.user_id, notice)
                 await session.commit()
                 ok, reason = await _deliver_to_user(
-                    session, p, event_key, source_type, composed, used_adapters, now
+                    session, p, event_key, source_type, personalized, used_adapters, now
                 )
                 if ok:
                     sent += 1
@@ -239,7 +270,7 @@ async def ingest_and_dispatch_notice(
                 logger.warning(f"[PROACTIVE] notice deliver failed user={p.user_id} ({type(exc).__name__})")
                 skipped["error"] = skipped.get("error", 0) + 1
 
-    # Stage 2 벡터 역매칭 훅 (모듈이 존재하고 임베딩이 있을 때만 자동 실행)
+    # Stage 2 벡터 역매칭 훅 (규칙 매칭에서 빠진 잔여 기억 매칭 유저를 커버)
     if notice.embedding is not None:
         try:
             from app.proactive.vector_matcher import dispatch_vector_matched_notice
@@ -247,7 +278,7 @@ async def ingest_and_dispatch_notice(
             vm_res = await dispatch_vector_matched_notice(
                 session=session,
                 notice=notice,
-                already_sent_user_ids={p.user_id for p in immediate_users},
+                already_sent_user_ids={p.user_id for p, _ in immediate_entries},
                 now_kst=now,
                 adapters=used_adapters,
             )
@@ -261,7 +292,7 @@ async def ingest_and_dispatch_notice(
         "noticeKey": notice.notice_key,
         "cacheHit": cache_hit,
         "isUpdate": is_update,
-        "matched": len(immediate_users),
+        "matched": len(immediate_entries),
         "briefingQueued": briefing_only,
         "sent": sent,
         "skipped": skipped,

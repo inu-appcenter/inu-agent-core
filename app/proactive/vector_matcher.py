@@ -16,7 +16,7 @@ from app.proactive.channels import ChannelAdapter
 from app.proactive.composer import ComposedProactive, _CATEGORY_KO
 from app.proactive.open_loops import upsert_open_loop_from_notice
 
-DEFAULT_MATCH_THRESHOLD = 0.80
+DEFAULT_MATCH_THRESHOLD = 0.75
 _EXPECTED_DIM = 1024
 
 

@@ -1,8 +1,9 @@
 """학과·학년·관심사 매칭 및 학칙 교차 조사 기반 선톡·아침 브리핑 생성기."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -23,6 +24,15 @@ _CATEGORY_KO = {
     "GENERAL": "일반",
 }
 _RULE_CHECK_CATEGORIES = {"SCHOLARSHIP", "ACADEMIC", "DORM"}
+_URGENT_UPDATE_KEYWORDS = ("연장", "변경", "취소", "정정")
+BRIEFING_COALESCE_WINDOW_MINUTES = 30
+
+
+@dataclass(frozen=True)
+class DeliveryMatchDecision:
+    tier: DeliveryTier
+    reasons: Tuple[str, ...] = ()
+    memory_hint: Optional[str] = None
 
 
 class ComposedProactive(BaseModel):
@@ -51,54 +61,162 @@ def _dept_matches(target_depts: List[str], user_dept: Optional[str]) -> bool:
 DeliveryTier = Literal["immediate", "briefing", "ignore"]
 
 
+def _is_just_before_briefing(
+    profile: AgentProfile,
+    now_kst: datetime,
+    window_minutes: int = BRIEFING_COALESCE_WINDOW_MINUTES,
+) -> bool:
+    """아침 브리핑 예정 시각 직전(window_minutes 이내)인지 판정한다."""
+    if not getattr(profile, "briefing_enabled", False):
+        return False
+    raw_time = (getattr(profile, "briefing_time", None) or "").strip()
+    parts = raw_time.split(":")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return False
+    h, m = int(parts[0]), int(parts[1])
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        return False
+    local = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
+    diff_min = (h * 60 + m) - (local.hour * 60 + local.minute)
+    return 0 < diff_min <= window_minutes
+
+
+def evaluate_delivery_match(
+    notice: NoticeStructuredCache,
+    profile: AgentProfile,
+    now_kst: datetime,
+    *,
+    memory_hint: Optional[str] = None,
+) -> DeliveryMatchDecision:
+    """공지와 학생 프로필·기억을 비교해 발송 티어와 개인화 판단 근거를 함께 반환한다."""
+    local = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
+
+    if notice.deadline_at is not None:
+        dl = notice.deadline_at if notice.deadline_at.tzinfo else notice.deadline_at.replace(tzinfo=KST)
+        if dl < local:
+            return DeliveryMatchDecision("ignore")
+
+    target_depts = list(notice.target_departments or [])
+    if not _dept_matches(target_depts, profile.department):
+        return DeliveryMatchDecision("ignore")
+
+    grades = list(notice.target_grades or [])
+    est: Optional[int] = None
+    if grades:
+        est = estimate_grade(profile.admission_year, local.year)
+        if est is None or est not in grades:
+            return DeliveryMatchDecision("ignore")
+
+    clean_memory_hint = sanitize_text(memory_hint).strip()[:60] if (memory_hint and memory_hint.strip()) else None
+    dept_targeted = bool(target_depts)
+    cat_ko = _CATEGORY_KO.get(notice.category, "일반")
+    interests = {t.strip().lower() for t in (profile.interest_tags or []) if t.strip()}
+    interest_hit = (cat_ko.lower() in interests) or (notice.category.lower() in interests)
+    near_deadline = False
+    dday: Optional[str] = None
+    if notice.deadline_at is not None:
+        dl = notice.deadline_at if notice.deadline_at.tzinfo else notice.deadline_at.replace(tzinfo=KST)
+        near_deadline = dl <= local + timedelta(days=7)
+        dday = format_dday(dl, local)
+
+    reasons: List[str] = []
+    if dept_targeted and profile.department:
+        reasons.append(f"{sanitize_text(profile.department)} 대상")
+    if grades and est is not None:
+        reasons.append(f"{est}학년 대상")
+    if interest_hit:
+        reasons.append(f"관심 분야({cat_ko})")
+    if near_deadline and dday:
+        reasons.append(f"마감 {dday}")
+    if bool(getattr(notice, "is_result_notice", False)):
+        reasons.append("결과 발표")
+
+    actionable = bool(getattr(notice, "actionable", False))
+    is_result = bool(getattr(notice, "is_result_notice", False))
+    has_urgent_update = any(kw in (notice.title or "") for kw in _URGENT_UPDATE_KEYWORDS)
+
+    rule_immediate = (
+        actionable
+        and (notice.urgency == "HIGH" or near_deadline)
+        and (dept_targeted or interest_hit or (notice.category == "ACADEMIC" and notice.urgency == "HIGH"))
+    )
+    memory_immediate = bool(clean_memory_hint) and (actionable or is_result)
+
+    if rule_immediate or memory_immediate:
+        # 브리핑 직전 30분 안의 비긴급 일반 공지는 아침 브리핑에 합쳐 중복 푸시를 줄인다.
+        if (
+            _is_just_before_briefing(profile, local)
+            and not near_deadline
+            and not is_result
+            and not clean_memory_hint
+            and not has_urgent_update
+        ):
+            return DeliveryMatchDecision("briefing", tuple(reasons), clean_memory_hint)
+        return DeliveryMatchDecision("immediate", tuple(reasons), clean_memory_hint)
+
+    if dept_targeted or interest_hit or (notice.category in ("ACADEMIC", "SCHOLARSHIP") and actionable):
+        return DeliveryMatchDecision("briefing", tuple(reasons), clean_memory_hint)
+
+    return DeliveryMatchDecision("ignore")
+
+
 def classify_delivery_tier(
     notice: NoticeStructuredCache,
     profile: AgentProfile,
     now_kst: datetime,
 ) -> DeliveryTier:
     """공지를 3단계 엄격 기준으로 분류한다: immediate(즉시 선톡) | briefing(아침 브리핑 합산) | ignore(미발송)."""
-    local = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
+    return evaluate_delivery_match(notice, profile, now_kst).tier
 
-    if notice.deadline_at is not None:
-        dl = notice.deadline_at if notice.deadline_at.tzinfo else notice.deadline_at.replace(tzinfo=KST)
-        if dl < local:
-            return "ignore"
 
-    target_depts = list(notice.target_departments or [])
-    if not _dept_matches(target_depts, profile.department):
-        return "ignore"
+def _format_reason_lead(decision: DeliveryMatchDecision) -> str:
+    """판단 근거(기억·학과·학년·관심사·마감)를 자연스러운 1문장으로 조합한다."""
+    reason_list = list(decision.reasons)
+    if decision.memory_hint:
+        if reason_list:
+            return f"지난번에 이야기하신 '{decision.memory_hint}'과 관련 있고, {', '.join(reason_list[:2])}이라 먼저 알려드려요."
+        return f"지난번에 이야기하신 '{decision.memory_hint}' 관련 공지가 올라왔어요."
+    if not reason_list:
+        return ""
+    if len(reason_list) == 1:
+        return f"{reason_list[0]} 공지라 먼저 알려드려요."
+    return f"{', '.join(reason_list[:2])} 조건에 해당해 먼저 알려드려요."
 
-    grades = list(notice.target_grades or [])
-    if grades:
-        est = estimate_grade(profile.admission_year, local.year)
-        if est is None or est not in grades:
-            return "ignore"
 
-    dept_targeted = bool(target_depts)
-    cat_ko = _CATEGORY_KO.get(notice.category, "일반")
-    interests = {t.strip().lower() for t in (profile.interest_tags or []) if t.strip()}
-    interest_hit = (cat_ko.lower() in interests) or (notice.category.lower() in interests)
-    near_deadline = False
-    if notice.deadline_at is not None:
-        dl = notice.deadline_at if notice.deadline_at.tzinfo else notice.deadline_at.replace(tzinfo=KST)
-        near_deadline = dl <= local + timedelta(days=7)
+def personalize_notice_alert(
+    base: ComposedProactive,
+    notice: NoticeStructuredCache,
+    decision: DeliveryMatchDecision,
+) -> ComposedProactive:
+    """공용 초안(base)을 변경하지 않고 유저별 판단 근거가 담긴 선톡을 반환한다."""
+    lead = _format_reason_lead(decision)
+    short_reason = (
+        f"근거: {decision.memory_hint}"
+        if decision.memory_hint
+        else (", ".join(decision.reasons[:2]) if decision.reasons else "")
+    )
+    if not lead and not short_reason:
+        return base
 
-    # 1) 즉시 선톡: 학생 행동이 필요하고(actionable), 긴급 또는 7일 내 마감이며, 개인 타깃이 정밀 일치할 때만
-    if (
-        bool(getattr(notice, "actionable", False))
-        and (notice.urgency == "HIGH" or near_deadline)
-        and (dept_targeted or interest_hit or (notice.category == "ACADEMIC" and notice.urgency == "HIGH"))
-    ):
-        return "immediate"
+    body = f"{lead}\n{base.body}" if lead else base.body
+    new_cards: List[Dict[str, Any]] = []
+    for idx, card in enumerate(base.cards):
+        copied_card = dict(card)
+        if idx == 0 and isinstance(card.get("items"), list) and card["items"]:
+            items = [dict(it) for it in card["items"]]
+            orig_sub = str(items[0].get("subtitle") or "").strip()
+            if short_reason:
+                items[0]["subtitle"] = f"{short_reason} · {orig_sub}" if orig_sub else short_reason
+            copied_card["items"] = items
+        new_cards.append(copied_card)
 
-    # 2) 아침 브리핑 합산: 즉시 푸시는 생략하고 캐시해 아침 브리핑에 묶어 전달
-    if dept_targeted or interest_hit or (
-        notice.category in ("ACADEMIC", "SCHOLARSHIP") and bool(getattr(notice, "actionable", False))
-    ):
-        return "briefing"
-
-    # 3) 전교생 일반 홍보·설문·비관련 공지 -> 미발송(검색 인덱스에 저장만)
-    return "ignore"
+    return ComposedProactive(
+        title=base.title,
+        body=body,
+        cards=new_cards,
+        actions=list(base.actions),
+        topic_tags=list(base.topic_tags),
+    )
 
 
 def matches_profile(notice: NoticeStructuredCache, profile: AgentProfile, now_kst: datetime) -> bool:

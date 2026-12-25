@@ -44,6 +44,12 @@ _GENERIC_TITLES = frozenset({
     "게시판",
     "공지사항",
     "site move",
+    "게시글 리스트",
+    "게시물 리스트",
+    "게시글 목록",
+    "게시물 목록",
+    "목록",
+    "리스트",
 })
 _ARTICLE_TITLE_CLASSES = ("view-title", "artclviewtitle")
 

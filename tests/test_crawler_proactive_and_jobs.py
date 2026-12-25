@@ -15,7 +15,12 @@ from app.core.config import settings
 from app.core.jwt_auth import issue_agent_jwt
 from app.db.base import close_db, get_sessionmaker, init_db
 from app.db.models import AgentJob, AgentMessage, AgentProfile, AgentUser, NoticeStructuredCache
-from app.proactive.composer import classify_delivery_tier
+from app.proactive.composer import (
+    ComposedProactive,
+    classify_delivery_tier,
+    evaluate_delivery_match,
+    personalize_notice_alert,
+)
 from app.proactive.crawler_bridge import dispatch_crawled_notices, is_proactive_candidate
 from app.proactive.notice_extractor import RawNotice
 from app.proactive.nudge_guard import KST
@@ -190,3 +195,75 @@ async def test_crawler_hook_toggle_and_agent_jobs_crud(monkeypatch):
             assert client.delete(f"/api/v1/agent/jobs/{job_id}", headers=h1).status_code == 200
     finally:
         await close_db()
+
+
+def test_list_page_urls_and_titles_blocked():
+    now = datetime(2026, 12, 25, 8, 0, tzinfo=KST)
+    assert is_proactive_candidate("https://cse.inu.ac.kr/bbs/cse/200/artclList.do", "2026 장학 신청 안내", now, now) is False
+    assert is_proactive_candidate("https://cse.inu.ac.kr/bbs/cse/200/rssList.do?row=100", "2026 장학 신청 안내", now, now) is False
+    assert is_proactive_candidate("https://cse.inu.ac.kr/bbs/cse/200/", "2026 장학 신청 안내", now, now) is False
+    assert is_proactive_candidate("https://cse.inu.ac.kr/bbs/cse/200/123/artclView.do", "게시글 리스트", now, now) is False
+    assert is_proactive_candidate("https://cse.inu.ac.kr/bbs/cse/200/123/artclView.do", "게시글 목록", now, now) is False
+
+
+def test_evaluate_delivery_match_reasons_and_briefing_coalescing():
+    now_before_brief = datetime(2026, 12, 25, 7, 40, tzinfo=KST)
+    profile = AgentProfile(
+        user_id="u1",
+        proactive_opt_in=True,
+        briefing_enabled=True,
+        briefing_time="08:00",
+        department="컴퓨터공학부",
+        admission_year=2023,
+        interest_tags=["장학"],
+    )
+
+    non_urgent = NoticeStructuredCache(
+        notice_key="k-nonurgent",
+        title="컴퓨터공학부 장학금 모집",
+        category="SCHOLARSHIP",
+        target_departments=["컴퓨터공학부"],
+        target_grades=[4],
+        urgency="HIGH",
+        actionable=True,
+        deadline_at=now_before_brief + timedelta(days=14),
+        summary="모집 안내",
+    )
+    dec_coalesced = evaluate_delivery_match(non_urgent, profile, now_before_brief)
+    assert dec_coalesced.tier == "briefing"
+    assert "컴퓨터공학부 대상" in dec_coalesced.reasons
+    assert "4학년 대상" in dec_coalesced.reasons
+    assert "관심 분야(장학)" in dec_coalesced.reasons
+
+    dec_with_memory = evaluate_delivery_match(non_urgent, profile, now_before_brief, memory_hint="근로장학금 알아보는 중")
+    assert dec_with_memory.tier == "immediate"
+    assert dec_with_memory.memory_hint == "근로장학금 알아보는 중"
+
+    urgent_near = NoticeStructuredCache(
+        notice_key="k-near",
+        title="컴퓨터공학부 장학금 신청",
+        category="SCHOLARSHIP",
+        target_departments=["컴퓨터공학부"],
+        target_grades=[],
+        urgency="MEDIUM",
+        actionable=True,
+        deadline_at=now_before_brief + timedelta(days=3),
+        summary="마감 임박",
+    )
+    dec_near = evaluate_delivery_match(urgent_near, profile, now_before_brief)
+    assert dec_near.tier == "immediate"
+    assert any(r.startswith("마감 D-") for r in dec_near.reasons)
+
+    base = ComposedProactive(
+        title="[장학] 컴퓨터공학부 장학금 모집",
+        body="모집 안내",
+        cards=[{"card_type": "LIST_CARD", "title": "장학 맞춤 공지", "items": [{"title": "컴퓨터공학부 장학금 모집", "subtitle": "모집 안내"}]}],
+        actions=[],
+        topic_tags=["SCHOLARSHIP", "장학"],
+    )
+    personalized = personalize_notice_alert(base, non_urgent, dec_with_memory)
+    assert base.body == "모집 안내"
+    assert base.cards[0]["items"][0]["subtitle"] == "모집 안내"
+    assert "지난번에 이야기하신 '근로장학금 알아보는 중'" in personalized.body
+    assert "근거: 근로장학금 알아보는 중" in personalized.cards[0]["items"][0]["subtitle"]
+
