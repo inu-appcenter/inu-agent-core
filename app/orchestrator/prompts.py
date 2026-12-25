@@ -13,13 +13,20 @@ def get_korean_weekday(dt: datetime) -> str:
 
 def get_current_semester(dt: datetime) -> str:
     """
-    인천대학교 학기 산출 (3월~8월: 1학기, 9월~다음해 2월: 2학기)
+    인천대학교 학기 산출 (3월~8월: 1학기, 9월~다음해 2월: 2학기, 방학·계절학기 경계 구분)
     """
     year = dt.year
     month = dt.month
-    if 3 <= month <= 8:
+    day = dt.day
+    if 3 <= month <= 6:
+        if month == 6 and day >= 22:
+            return f"{year}학년도 1학기 (여름계절/방학)"
         return f"{year}학년도 1학기"
-    elif month >= 9:
+    elif month in (7, 8):
+        return f"{year}학년도 1학기 (여름계절/방학)"
+    elif 9 <= month <= 12:
+        if month == 12 and day >= 22:
+            return f"{year}학년도 2학기 (겨울계절/방학)"
         return f"{year}학년도 2학기"
     else:
         return f"{year - 1}학년도 2학기 (겨울계절/방학)"
@@ -44,6 +51,7 @@ def classify_out_of_scope(msg: str) -> Optional[str]:
         is_academic_context = any(
             k in lower for k in [
                 "수강", "과목", "학점", "전공", "교수", "강의", "신청", "성적", "개설",
+                "계절학기", "동계", "하계", "학기", "분반", "시간표", "강의계획서", "실라버스", "교양", "수업",
                 "동아리", "학회", "소모임", "연구실", "랩실", "공모전", "대회", "센터", "학과", "학부",
                 "도서관", "책", "도서", "자료", "대출", "교재", "참고서"
             ]
