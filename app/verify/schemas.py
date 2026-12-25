@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class SourceSpec(BaseModel):
@@ -26,13 +26,25 @@ class VerifyJobRequest(BaseModel):
     domain: str = Field(..., min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
     mode: Literal["VERIFY", "DISCOVER", "BOTH"] = "BOTH"
     callbackUrl: str = Field(..., min_length=1, max_length=1024)
-    source: SourceSpec
+    source: Optional[SourceSpec] = None
+    sources: List[SourceSpec] = Field(default_factory=list, max_length=10)
     lastContentHash: Optional[str] = Field(default=None, max_length=128)
     itemSchema: Dict[str, Any]
     instructions: str = Field(..., min_length=1, max_length=6000)
     currentItems: List[Dict[str, Any]] = Field(default_factory=list, max_length=500)
     idField: str = Field(default="id", min_length=1, max_length=64)
     strictQuote: bool = False
+
+    @model_validator(mode="after")
+    def _ensure_source_present(self) -> "VerifyJobRequest":
+        if not self.sources and self.source is None:
+            raise ValueError("source 또는 sources 중 하나는 반드시 지정해야 합니다.")
+        return self
+
+    def resolved_sources(self) -> List[SourceSpec]:
+        if self.sources:
+            return list(self.sources)
+        return [self.source] if self.source is not None else []
 
 
 class VerifyEvidence(BaseModel):

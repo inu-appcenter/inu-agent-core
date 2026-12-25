@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from app.api.internal.verify import router as verify_router
 from app.core.config import settings
-from app.verify.corpus import compute_combined_hash, deduplicate_pages
+from app.verify.corpus import compute_combined_hash, deduplicate_pages, fetch_corpus_pages_multi
 from app.verify.extractor import build_messages, extract_proposals
 from app.verify.runner import execute_verify_job, post_callback, validate_callback_url
 from app.verify.schema_validator import validate_against_schema
@@ -113,7 +113,7 @@ async def test_execute_verify_job_skips_when_hash_unchanged():
 
     fake_client = SimpleNamespace(post=fake_post)
 
-    with patch("app.verify.runner.fetch_corpus_pages", new=AsyncMock(return_value=pages)), \
+    with patch("app.verify.runner.fetch_corpus_pages_multi", new=AsyncMock(return_value=pages)), \
          patch("app.verify.runner._save_job_status", new=AsyncMock()), \
          patch.object(settings, "INU_PORTAL_SERVER_URL", "http://localhost:8080"), \
          patch.object(settings, "INU_INTERNAL_S2S_SECRET", "s2s-secret"):
@@ -360,3 +360,63 @@ async def test_post_callback_uses_http_client_manager_without_await():
         )
     assert ok is True
     assert called is True
+
+
+@pytest.mark.asyncio
+async def test_fetch_corpus_pages_multi_preserves_order_and_deduplicates():
+    p_welfare = deduplicate_pages([_make_page(1, "https://www.inu.ac.kr/inu/642/subview.do", "www.inu.ac.kr", "h1", "복지")])[0]
+    p_notice = deduplicate_pages([_make_page(2, "https://www.inu.ac.kr/bbs/ui/1/artclView.do", "www.inu.ac.kr", "h2", "신규 입점")])[0]
+
+    side_effects = [[p_welfare], [p_welfare, p_notice]]
+    with patch("app.verify.corpus.fetch_corpus_pages", new=AsyncMock(side_effect=side_effects)):
+        merged = await fetch_corpus_pages_multi(
+            object(),
+            [
+                SourceSpec(pathPatterns=["%/inu/642/subview.do"], maxPages=1),
+                SourceSpec(pathPatterns=["%/bbs/%artclView.do%"], keywords=["입점"], maxPages=3),
+            ],
+        )
+    assert [p.id for p in merged] == [1, 2]
+
+
+def test_verify_job_request_requires_source_or_sources():
+    with pytest.raises(ValueError):
+        VerifyJobRequest(
+            jobId="j-missing-src",
+            domain="CAMPUS_MAP",
+            callbackUrl="http://localhost:8080/internal/data-proposals/callback",
+            itemSchema=SAMPLE_SCHEMA,
+            instructions="테스트",
+        )
+    req_multi = VerifyJobRequest(
+        jobId="j-multi-src",
+        domain="CAMPUS_MAP",
+        callbackUrl="http://localhost:8080/internal/data-proposals/callback",
+        sources=[SourceSpec(pathPatterns=["%/inu/642/subview.do"], maxPages=1)],
+        itemSchema=SAMPLE_SCHEMA,
+        instructions="테스트",
+    )
+    assert len(req_multi.resolved_sources()) == 1
+
+
+def test_validator_corrects_wrong_page_index_when_quote_exists_in_other_page():
+    page0 = _make_page(1, "https://www.inu.ac.kr/inu/642/subview.do", "www.inu.ac.kr", "hash-0", "학생식당 | 복지회관 1F")
+    page1 = _make_page(2, "https://www.inu.ac.kr/bbs/ui/642/999/artclView.do", "www.inu.ac.kr", "hash-1", "신규 입점 안내: 미유카페 29호관 지하1층")
+    pages = deduplicate_pages([page0, page1])
+    req = _make_req(mode="DISCOVER")
+    candidates = [
+        {
+            "action": "CREATE",
+            "targetId": None,
+            "pageIndex": 0,  # 의도적으로 잘못된 인덱스
+            "proposedValue": {"name": "미유카페", "locationLabel": "29호관 지하1층", "roomNumber": None, "phone": None},
+            "quote": "신규 입점 안내: 미유카페 29호관 지하1층",
+            "reason": "신규 입점 공지",
+            "confidence": "HIGH",
+        }
+    ]
+    out = validate_candidates(candidates, pages, req)
+    assert len(out) == 1
+    assert out[0].evidence.quoteVerified is True
+    assert out[0].evidence.sourceUrl == "https://www.inu.ac.kr/bbs/ui/642/999/artclView.do"
+    assert out[0].evidence.contentHash == "hash-1"

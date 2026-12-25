@@ -124,6 +124,15 @@ def validate_candidates(
 
         quote = str(cand.get("quote") or "").strip()
         quote_ok = is_quote_in_body(quote, page.body_text)
+        # LLM이 pageIndex를 잘못 적었더라도 다른 수집 페이지 본문에 정확히 일치하면 해당 페이지로 근거를 교정한다.
+        if not quote_ok and quote:
+            for other in pages:
+                if other.id == page.id:
+                    continue
+                if is_quote_in_body(quote, other.body_text):
+                    page = other
+                    quote_ok = True
+                    break
         if not quote_ok and req.strictQuote:
             logger.info(f"[VERIFY] job={req.jobId} drop unverified quote in strictQuote mode")
             continue

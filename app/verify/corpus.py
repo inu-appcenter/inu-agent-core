@@ -127,3 +127,19 @@ async def fetch_corpus_pages(session: AsyncSession, source: SourceSpec) -> List[
 
     rows = (await session.execute(stmt)).scalars().all()
     return deduplicate_pages(rows, max_pages=source.maxPages)
+
+
+async def fetch_corpus_pages_multi(session: AsyncSession, sources: Sequence[SourceSpec]) -> List[CorpusPage]:
+    """여러 SourceSpec 그룹을 각각 독립 조회하고 (path_key, content_hash) 중복을 제거해 순서를 유지한다."""
+    seen: set[tuple[str, str]] = set()
+    merged: List[CorpusPage] = []
+    for spec in sources:
+        group_pages = await fetch_corpus_pages(session, spec)
+        for page in group_pages:
+            dedup_hash = page.content_hash if page.content_hash else f"__empty__:{page.id}"
+            key = (page.path_key, dedup_hash)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(page)
+    return merged

@@ -120,10 +120,13 @@ def build_messages(
         f"현재 저장된 항목(currentItems, 식별자 키='{req.idField}'):\n{json.dumps(req.currentItems, ensure_ascii=False)}",
         f"수집된 공식 웹 페이지:\n{formatted_pages}",
         "출력 규칙:\n"
+        "- action은 절대 빈 문자열로 두지 말고 반드시 \"CREATE\", \"UPDATE\", \"ARCHIVE\" 중 하나를 넣으세요.\n"
         "- UPDATE/ARCHIVE는 targetId에 currentItems의 식별자 값을 문자열로 넣으세요.\n"
         "- CREATE는 targetId를 null로 두세요.\n"
         "- CREATE/UPDATE는 proposedValue를 반드시 위 JSON Schema에 맞춰 채우세요.\n"
         "- pageIndex는 근거를 발췌한 [PAGE index=N]의 N입니다.\n"
+        "- quote는 반드시 해당 페이지 body 안에 존재하는 원문 한 줄을 오탈자·생략·요약 없이 그대로 복사하세요.\n"
+        "- 출력 형식 예시: {\"proposals\":[{\"action\":\"UPDATE\",\"targetId\":\"53\",\"pageIndex\":0,\"proposedValue\":{...},\"quote\":\"원문 한 줄 그대로\",\"reason\":\"변경 사유\",\"confidence\":\"HIGH\"}]}\n"
         "- 변경 사항이 없으면 {\"proposals\": []}를 반환하세요.",
     ]
     if retry_feedback:

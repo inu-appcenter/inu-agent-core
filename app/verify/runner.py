@@ -12,7 +12,7 @@ from app.core.config import settings
 from app.core.http_client import http_client_manager
 from app.core.logging import logger
 from app.db.base import get_sessionmaker
-from app.verify.corpus import compute_combined_hash, fetch_corpus_pages
+from app.verify.corpus import compute_combined_hash, fetch_corpus_pages, fetch_corpus_pages_multi
 from app.verify.extractor import LLMCallFn, extract_proposals, select_prompt_pages
 from app.verify.schemas import VerifyCallbackPayload, VerifyJobRequest
 from app.verify.validator import validate_candidates
@@ -149,13 +149,13 @@ async def execute_verify_job(
     """단일 검증 잡을 실행하고 결과를 콜백으로 전송한다."""
     async def _run() -> VerifyCallbackPayload:
         if session_override is not None:
-            raw_pages = await fetch_corpus_pages(session_override, req.source)
+            raw_pages = await fetch_corpus_pages_multi(session_override, req.resolved_sources())
         else:
             sm = get_sessionmaker()
             if sm is None:
                 raise RuntimeError("DATABASE_URL이 설정되지 않았습니다.")
             async with sm() as session:
-                raw_pages = await fetch_corpus_pages(session, req.source)
+                raw_pages = await fetch_corpus_pages_multi(session, req.resolved_sources())
 
         pages = select_prompt_pages(raw_pages)
         if not pages:
