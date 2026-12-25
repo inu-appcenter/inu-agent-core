@@ -6,6 +6,8 @@ POST /api/v1/auth/exchange
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import timedelta
 from typing import Any, Dict, Literal, Optional, Tuple
 
@@ -27,6 +29,7 @@ from app.core.jwt_auth import (
 )
 from app.core.logging import logger
 from app.core.portal_auth import login_rate_limiter, verify_portal_credentials
+from app.core.redis_client import redis_manager
 from app.db.base import get_db_session
 from app.db.models import (
     AgentDeliveryChannel,
@@ -223,8 +226,49 @@ class PortalLoginRequest(BaseModel):
 class RefreshRequest(BaseModel):
     refreshToken: str = Field(..., min_length=16, max_length=256)
     deviceId: str = Field(..., min_length=4, max_length=64)
+    requestId: Optional[str] = Field(default=None, max_length=64)
 
     model_config = {"extra": "ignore"}
+
+
+def _normalize_request_id(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    return cleaned if len(cleaned) >= 8 else None
+
+
+def _refresh_idem_key(token_hash: str, device_id: str, request_id: str) -> str:
+    dev_h = hashlib.sha256(device_id.encode("utf-8")).hexdigest()[:32]
+    req_h = hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:32]
+    return f"auth:refresh:idem:{token_hash}:{dev_h}:{req_h}"
+
+
+async def _load_refresh_idempotency(key: str) -> Optional[Dict[str, Any]]:
+    client = await redis_manager.get_client()
+    if client is None:
+        return None
+    try:
+        raw = await client.get(key)
+        if not raw:
+            return None
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception as exc:
+        logger.warning(f"[AUTH] refresh idempotency load failed: {type(exc).__name__}")
+        return None
+
+
+async def _save_refresh_idempotency(key: str, payload: Dict[str, Any], ttl_seconds: int) -> None:
+    if ttl_seconds <= 0:
+        return
+    client = await redis_manager.get_client()
+    if client is None:
+        return
+    try:
+        await client.set(key, json.dumps(payload), ex=ttl_seconds)
+    except Exception as exc:
+        logger.warning(f"[AUTH] refresh idempotency save failed: {type(exc).__name__}")
 
 
 class LogoutRequest(BaseModel):
@@ -303,6 +347,16 @@ async def refresh_auth_token(
         raise HTTPException(status_code=503, detail="AGENT_JWT_SECRET이 설정되지 않았습니다.")
 
     token_hash = hash_refresh_token(body.refreshToken.strip())
+    normalized_device_id = body.deviceId.strip()
+    normalized_request_id = _normalize_request_id(body.requestId)
+    ttl_seconds = max(0, int(settings.AGENT_REFRESH_IDEMPOTENCY_TTL_SECONDS))
+    max_retries = max(0, int(settings.AGENT_REFRESH_IDEMPOTENCY_MAX_RETRIES))
+    idem_key = (
+        _refresh_idem_key(token_hash, normalized_device_id, normalized_request_id)
+        if normalized_request_id is not None and ttl_seconds > 0
+        else None
+    )
+
     rec = (
         await session.execute(select(AgentRefreshToken).where(AgentRefreshToken.token_hash == token_hash))
     ).scalar_one_or_none()
@@ -310,8 +364,76 @@ async def refresh_auth_token(
         raise HTTPException(status_code=401, detail="세션이 만료되었어요. 다시 로그인해 주세요.")
 
     now = utcnow()
-    # Replay Defense: 이미 폐기된 Refresh Token이 재사용되면 탈취로 간주하고 해당 유저 전체 세션을 폐기
+    exp = rec.expires_at if rec.expires_at.tzinfo else rec.expires_at.replace(tzinfo=now.tzinfo)
+    # Replay Defense: 이미 폐기된 Refresh Token이 재사용되면 탈취로 간주하고 해당 유저 전체 세션을 폐기.
+    # 단, 동일 requestId·deviceId·TTL 이내·재시도 상한 이내이고 직전 교체 토큰이 미사용인 응답 유실 재시도만 멱등 복구한다.
     if rec.revoked_at is not None:
+        revoked_at = rec.revoked_at if rec.revoked_at.tzinfo else rec.revoked_at.replace(tzinfo=now.tzinfo)
+        elapsed = (now - revoked_at).total_seconds()
+        if (
+            idem_key is not None
+            and max_retries > 0
+            and rec.device_id == normalized_device_id
+            and exp > now
+            and 0 <= elapsed <= ttl_seconds
+        ):
+            idem = await _load_refresh_idempotency(idem_key)
+            current_hash = idem.get("currentTokenHash") if idem else None
+            retry_count = int(idem.get("retryCount", 0)) if idem else max_retries
+            if (
+                idem is not None
+                and idem.get("userId") == rec.user_id
+                and idem.get("deviceId") == normalized_device_id
+                and isinstance(current_hash, str)
+                and current_hash
+                and retry_count < max_retries
+            ):
+                replace_res = await session.execute(
+                    update(AgentRefreshToken)
+                    .where(
+                        AgentRefreshToken.token_hash == current_hash,
+                        AgentRefreshToken.user_id == rec.user_id,
+                        AgentRefreshToken.device_id == normalized_device_id,
+                        AgentRefreshToken.revoked_at.is_(None),
+                    )
+                    .values(revoked_at=now)
+                )
+                if (replace_res.rowcount or 0) == 1:
+                    new_raw, new_hash = generate_refresh_token()
+                    session.add(
+                        AgentRefreshToken(
+                            user_id=rec.user_id,
+                            device_id=rec.device_id,
+                            token_hash=new_hash,
+                            expires_at=now + timedelta(days=max(1, int(settings.AGENT_REFRESH_TOKEN_EXPIRE_DAYS))),
+                        )
+                    )
+                    await session.commit()
+                    remaining_ttl = max(1, int(ttl_seconds - elapsed))
+                    await _save_refresh_idempotency(
+                        idem_key,
+                        {
+                            "userId": rec.user_id,
+                            "deviceId": rec.device_id,
+                            "currentTokenHash": new_hash,
+                            "retryCount": retry_count + 1,
+                        },
+                        remaining_ttl,
+                    )
+                    access_token, expires_in = issue_agent_jwt(
+                        rec.user_id, expire_minutes=settings.AGENT_ACCESS_JWT_EXPIRE_MINUTES
+                    )
+                    logger.info(
+                        f"[AUTH] refresh idempotency recovered user={rec.user_id} retry={retry_count + 1}"
+                    )
+                    return {
+                        "accessToken": access_token,
+                        "refreshToken": new_raw,
+                        "tokenType": "Bearer",
+                        "expiresIn": expires_in,
+                        "userId": rec.user_id,
+                    }
+
         await session.execute(
             update(AgentRefreshToken)
             .where(AgentRefreshToken.user_id == rec.user_id, AgentRefreshToken.revoked_at.is_(None))
@@ -321,8 +443,7 @@ async def refresh_auth_token(
         logger.warning(f"[AUTH] refresh token replay detected! revoked all sessions user={rec.user_id}")
         raise HTTPException(status_code=401, detail="보안을 위해 로그아웃되었어요. 다시 로그인해 주세요.")
 
-    exp = rec.expires_at if rec.expires_at.tzinfo else rec.expires_at.replace(tzinfo=now.tzinfo)
-    if exp <= now or rec.device_id != body.deviceId.strip():
+    if exp <= now or rec.device_id != normalized_device_id:
         await session.execute(
             update(AgentRefreshToken)
             .where(AgentRefreshToken.id == rec.id, AgentRefreshToken.revoked_at.is_(None))
@@ -357,6 +478,18 @@ async def refresh_auth_token(
         )
     )
     await session.commit()
+
+    if idem_key is not None:
+        await _save_refresh_idempotency(
+            idem_key,
+            {
+                "userId": rec.user_id,
+                "deviceId": rec.device_id,
+                "currentTokenHash": new_hash,
+                "retryCount": 0,
+            },
+            ttl_seconds,
+        )
 
     access_token, expires_in = issue_agent_jwt(rec.user_id, expire_minutes=settings.AGENT_ACCESS_JWT_EXPIRE_MINUTES)
     return {

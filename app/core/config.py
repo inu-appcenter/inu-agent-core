@@ -62,6 +62,8 @@ class Settings(BaseSettings):
     AGENT_JWT_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7일 (기존 교환 호환)
     AGENT_ACCESS_JWT_EXPIRE_MINUTES: int = 30  # 단독 앱 단기 Access JWT (30분)
     AGENT_REFRESH_TOKEN_EXPIRE_DAYS: int = 30  # 단독 앱 Refresh Token (30일)
+    AGENT_REFRESH_IDEMPOTENCY_TTL_SECONDS: int = 60  # 응답 유실 재시도 허용 창(초, 0 이하면 비활성)
+    AGENT_REFRESH_IDEMPOTENCY_MAX_RETRIES: int = 2  # 동일 requestId 최대 재시도 횟수
     AGENT_IDENTITY_PEPPER: str = Field(
         default="",
         description="Server-side pepper for HMAC-SHA256 student ID hashing (raw student ID is never stored)",
