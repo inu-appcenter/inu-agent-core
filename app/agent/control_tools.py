@@ -159,8 +159,8 @@ SETTINGS_CHANGE_TOOLS: Dict[str, Tuple[Callable[[Dict[str, Any]], bool], str]] =
     "campus_seat_sniper_and_watch": (lambda a: _action_of(a, "LIST") != "LIST", "도서관 빈자리 감시 변경"),
     "api_action_campus_watch": (lambda a: _action_of(a, "LIST") != "LIST", "도서관 빈자리 감시 변경"),
 }
-SETTINGS_CHANGE_SUMMARY = "인팁 계정의 알림 설정이 바뀝니다."
-SELF_SETTINGS_CHANGE_SUMMARY = "에이전트 개인 설정이 바뀝니다."
+SETTINGS_CHANGE_SUMMARY = "인팁 계정의 알림 설정이 바뀌어요."
+SELF_SETTINGS_CHANGE_SUMMARY = "에이전트 개인 설정이 바뀌어요."
 
 # 에이전트 자체 DB를 변경하는 도구: (변경 여부 판별 함수, 승인 카드 제목, always_confirm 여부)
 # always_confirm=False인 저위험 항목은 autonomy_level=="auto_safe"일 때 승인 없이 실행된다.

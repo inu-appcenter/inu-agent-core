@@ -246,7 +246,7 @@ async def _stream_failure_and_done(
         yield AgentStreamEvent(event_type="CARD", card=fail_card)
     yield AgentStreamEvent(
         event_type="TOKEN",
-        content=f"학교 시스템(ERP/포털) 연동 중 오류가 발생했습니다: {err_msg}\n잠시 후 다시 시도해 주세요.",
+        content=f"학교 시스템(ERP/포털) 연동 중 오류가 발생했어요: {err_msg}\n잠시 후 다시 시도해 주세요.",
     )
     yield AgentStreamEvent(event_type="DONE")
 
@@ -448,7 +448,7 @@ async def resume_stream_with_action_result(
     orig_query = callback.original_message or ""
 
     if not callback.success:
-        err_msg = callback.error_message or "학교 공식 시스템 연동 중 일시적인 오류가 발생했습니다."
+        err_msg = callback.error_message or "학교 공식 시스템 연동 중 일시적인 오류가 발생했어요."
         logger.warning(f"[ACTION_RESUME_FAILED] action_id={callback.action_id} error={err_msg}")
         async for ev in _stream_failure_and_done(
             domain, domain_display_name, orig_query, err_msg, callback.error_code or "", callback.client_context or {}
@@ -508,7 +508,7 @@ async def resume_stream_with_action_result(
 
     async for ev in stream_llm_synthesis(
         synthesis_messages,
-        empty_fallback_text="학교 시스템 데이터 조회를 완료하였습니다.",
+        empty_fallback_text="학교 시스템 데이터 조회를 마쳤어요.",
         error_log_prefix="[ACTION_RESUME_ERROR]",
     ):
         yield ev
@@ -549,7 +549,7 @@ def _pick_starinu_hop2_url(raw_snapshot: Dict[str, Any], orig_query: str, visite
 
 async def _handle_browse_failure(callback: ChatActionCallbackRequest) -> AsyncGenerator[AgentStreamEvent, None]:
     status_id = "tool_campus_browse"
-    err_msg = callback.error_message or "학교 웹사이트 백그라운드 탐색 중 오류가 발생했습니다."
+    err_msg = callback.error_message or "학교 웹사이트 백그라운드 탐색 중 오류가 발생했어요."
     err_code_upper = str(callback.error_code or "").upper()
     if err_code_upper in ("AUTH_REQUIRED", "NO_CREDENTIALS") or "로그인이 필요" in err_msg or "연동이 필요" in err_msg:
         yield AgentStreamEvent(
@@ -572,7 +572,7 @@ async def _handle_browse_failure(callback: ChatActionCallbackRequest) -> AsyncGe
         event_type="STATUS", status_id=status_id, status_title="사이트 백그라운드 탐색 실패",
         status_category="CAMPUS_BROWSE", status_state="failed",
     )
-    yield AgentStreamEvent(event_type="TOKEN", content=f"웹페이지 탐색 중 오류가 발생했습니다: {err_msg}")
+    yield AgentStreamEvent(event_type="TOKEN", content=f"웹페이지 탐색 중 오류가 발생했어요: {err_msg}")
     yield AgentStreamEvent(event_type="DONE")
 
 
@@ -751,7 +751,7 @@ async def resume_browse_action(
 
     async for ev in stream_llm_synthesis(
         synthesis_messages,
-        empty_fallback_text="수집된 페이지 정보를 바탕으로 안내를 완료했습니다.",
+        empty_fallback_text="수집된 페이지 정보를 바탕으로 안내를 마쳤어요.",
         error_log_prefix="[BROWSE_RESUME_ERROR]",
     ):
         yield ev

@@ -234,7 +234,7 @@ class AgentRuntime:
         try:
             if task_id:
                 if not await agent_task_store.acquire_lock(task_id):
-                    yield AgentStreamEvent(event_type="ERROR", error="이전 요청을 아직 처리하고 있습니다. 잠시 후 다시 시도해 주세요.")
+                    yield AgentStreamEvent(event_type="ERROR", error="이전 요청을 아직 처리하고 있어요. 잠시 후 다시 시도해 주세요.")
                     yield AgentStreamEvent(event_type="DONE")
                     return
                 locked_id = task_id
@@ -260,7 +260,7 @@ class AgentRuntime:
 
             if locked_id is None:
                 if not await agent_task_store.acquire_lock(task.task_id):
-                    yield AgentStreamEvent(event_type="ERROR", error="이전 요청을 아직 처리하고 있습니다. 잠시 후 다시 시도해 주세요.")
+                    yield AgentStreamEvent(event_type="ERROR", error="이전 요청을 아직 처리하고 있어요. 잠시 후 다시 시도해 주세요.")
                     yield AgentStreamEvent(event_type="DONE")
                     return
                 locked_id = task.task_id
@@ -328,7 +328,7 @@ class AgentRuntime:
     ) -> AsyncGenerator[AgentStreamEvent, None]:
         """대기 중인 인터럽트에 대한 응답으로 Task를 재개."""
         if not await agent_task_store.acquire_lock(task_id):
-            yield AgentStreamEvent(event_type="ERROR", task_id=task_id, error="이미 처리 중인 응답입니다.")
+            yield AgentStreamEvent(event_type="ERROR", task_id=task_id, error="이미 처리 중인 응답이에요.")
             yield AgentStreamEvent(event_type="DONE")
             return
 
@@ -336,18 +336,18 @@ class AgentRuntime:
         try:
             task = await agent_task_store.load(task_id)
             if task is None:
-                yield AgentStreamEvent(event_type="ERROR", error="작업이 만료되었거나 존재하지 않습니다. 다시 요청해 주세요.")
+                yield AgentStreamEvent(event_type="ERROR", error="작업이 만료됐거나 존재하지 않아요. 다시 요청해 주세요.")
                 yield AgentStreamEvent(event_type="DONE")
                 return
             if task.pending is None or task.pending.kind != kind:
                 yield AgentStreamEvent(
                     event_type="ERROR", task_id=task.task_id,
-                    error=f"이 작업은 지금 '{kind}' 응답을 기다리고 있지 않습니다. (현재 상태: {task.status})",
+                    error=f"이 작업은 지금 '{kind}' 응답을 기다리고 있지 않아요. (현재 상태: {task.status})",
                 )
                 yield AgentStreamEvent(event_type="DONE")
                 return
             if kind == "client_action" and action_id and task.pending.payload.get("action_id") != action_id:
-                yield AgentStreamEvent(event_type="ERROR", task_id=task.task_id, error="대기 중인 단말기 작업과 결과가 일치하지 않습니다.")
+                yield AgentStreamEvent(event_type="ERROR", task_id=task.task_id, error="대기 중인 단말기 작업과 결과가 일치하지 않아요.")
                 yield AgentStreamEvent(event_type="DONE")
                 return
 
@@ -672,7 +672,7 @@ class AgentRuntime:
                 or (
                     SETTINGS_CHANGE_SUMMARY
                     if settings_title
-                    else (SELF_SETTINGS_CHANGE_SUMMARY if self_title else "학교 시스템에 변경 사항이 저장됩니다.")
+                    else (SELF_SETTINGS_CHANGE_SUMMARY if self_title else "학교 시스템에 변경 사항이 저장돼요.")
                 ),
                 details=describe_arguments(tool, args),
                 direct=True,

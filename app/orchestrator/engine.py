@@ -554,7 +554,7 @@ class AgentOrchestrator:
                         state.emitted_cards.add("INU_AI_KNOWLEDGE")
                         yield AgentStreamEvent(event_type="CARD", card=card), False
         if tokens_emitted == 0:
-            yield AgentStreamEvent(event_type="TOKEN", content="인천대학교 공식 학사 규정 지식베이스 조회를 완료하였습니다."), False
+            yield AgentStreamEvent(event_type="TOKEN", content="인천대학교 공식 학사 규정 지식베이스 조회를 마쳤어요."), False
         yield AgentStreamEvent(event_type="DONE"), True
 
     async def _run_react_loop(
@@ -661,7 +661,7 @@ class AgentOrchestrator:
             )
             yield AgentStreamEvent(
                 event_type="TOKEN",
-                content="🔒 단말기 보안 영역(P2P)에서 학교 공식 시스템과 안전하게 통신하여 최신 학적 데이터를 확인하고 있습니다. 잠시만 기다려 주세요...",
+                content="🔒 단말기 보안 영역(P2P)에서 학교 공식 시스템과 통신해 최신 학적 데이터를 확인하고 있어요. 잠시만 기다려 주세요...",
             )
             yield AgentStreamEvent(event_type="DONE")
             return
@@ -684,7 +684,7 @@ class AgentOrchestrator:
         had_error = False
         async for ev in stream_llm_synthesis(
             synthesis_messages,
-            empty_fallback_text="조회된 정보를 확인하였으나 세부 안내 문장을 생성하지 못했습니다. 질문을 다시 한번 입력해 주세요.",
+            empty_fallback_text="조회된 정보를 확인했지만 세부 안내 문장을 만들지 못했어요. 질문을 다시 한번 입력해 주세요.",
             error_log_prefix="[AGENT_ERROR]",
             emit_done=False,
         ):

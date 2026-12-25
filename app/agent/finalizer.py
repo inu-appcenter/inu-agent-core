@@ -154,7 +154,7 @@ async def finalize_without_tools_stream(
         text = PROMPT_LEAK_REFUSAL
         yield AgentStreamEvent(event_type="TOKEN", content=text)
     if not text:
-        text = "확인한 정보로 답변을 만들지 못했습니다. 질문을 조금 바꿔서 다시 말씀해 주세요."
+        text = "확인한 정보로 답변을 만들지 못했어요. 질문을 조금 바꿔서 다시 말씀해 주세요."
         yield AgentStreamEvent(event_type="TOKEN", content=text)
     task.messages.append({"role": "assistant", "content": text})
     if task.plan and any(p.status == "in_progress" for p in task.plan):
