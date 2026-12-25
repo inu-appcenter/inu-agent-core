@@ -121,7 +121,7 @@ async def post_callback(
         "X-Internal-Secret": settings.INU_INTERNAL_S2S_SECRET or "",
     }
     body = payload.model_dump()
-    client = http_client or await http_client_manager.get_client()
+    client = http_client if http_client is not None else http_client_manager.get_client()
 
     for attempt in range(max_retries):
         try:
@@ -210,8 +210,8 @@ async def execute_verify_job(
     delivered = False
     try:
         delivered = await post_callback(req.callbackUrl, payload, http_client=http_client)
-    except ValueError as exc:
-        logger.error(f"[VERIFY] job={req.jobId} callback blocked: {exc}")
+    except Exception as exc:
+        logger.error(f"[VERIFY] job={req.jobId} callback failed ({type(exc).__name__}): {exc}")
 
     await _save_job_status(
         req.jobId,

@@ -338,3 +338,25 @@ def test_validate_callback_url_rejects_userinfo_and_non_internal_path():
             validate_callback_url("https://user:pass@portal.inuappcenter.kr/internal/data-proposals/callback")
         with pytest.raises(ValueError):
             validate_callback_url("https://portal.inuappcenter.kr/api/admin/hack")
+
+
+@pytest.mark.asyncio
+async def test_post_callback_uses_http_client_manager_without_await():
+    payload = VerifyCallbackPayload(jobId="j3", domain="CAMPUS_MAP", status="SKIPPED_UNCHANGED")
+    called = False
+
+    async def ok_post(url, json=None, headers=None, timeout=None):
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={"ok": True})
+
+    fake_mgr_client = SimpleNamespace(post=ok_post)
+    with patch.object(settings, "INU_PORTAL_SERVER_URL", "http://localhost:8080"), \
+         patch("app.verify.runner.http_client_manager.get_client", return_value=fake_mgr_client):
+        ok = await post_callback(
+            "http://localhost:8080/internal/data-proposals/callback",
+            payload,
+            http_client=None,
+        )
+    assert ok is True
+    assert called is True
