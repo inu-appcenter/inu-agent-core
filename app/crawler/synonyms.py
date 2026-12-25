@@ -10,6 +10,30 @@ from typing import Dict, List, Optional, Tuple
 
 _TOKEN_RE = re.compile(r"[가-힣a-zA-Z0-9]{2,}")
 
+# 구어체 질문에서 키워드 검색 노이즈를 만드는 불용어
+_KOREAN_STOPWORDS = frozenset({
+    "어떻게", "어디", "어디서", "어디야", "있어", "있나", "있나요", "있는",
+    "싶은데", "싶어", "하고", "하는데", "하는", "학교", "안에서", "에서", "으로",
+    "까지", "부터", "알려줘", "알려주세요", "궁금해", "필요해", "받아", "열어",
+    "들어야", "가려면", "먹을", "언제", "무엇", "뭐야", "인가요", "할까",
+    "되나요", "가능해", "방법", "안내",
+})
+
+# 어절 뒤쪽에 자주 붙는 용언 어미·조사 (남는 어간이 2자 이상일 때만 제거)
+_KOREAN_SUFFIXES: Tuple[str, ...] = (
+    "하려면", "하려고", "하는데", "하고", "하면", "하는", "해야",
+    "에서", "으로", "까지", "부터", "에게", "한테", "처럼", "보다",
+    "인가요", "나요", "해줘", "해요",
+    "은", "는", "이", "가", "을", "를", "의", "에", "도", "로", "와", "과", "해",
+)
+
+
+def _strip_korean_suffix(token: str) -> str:
+    for suffix in _KOREAN_SUFFIXES:
+        if token.endswith(suffix) and len(token) - len(suffix) >= 2:
+            return token[: -len(suffix)]
+    return token
+
 # 각 튜플의 첫 번째 항목이 공식 대표 용어, 나머지가 줄임말·유의어
 SYNONYM_GROUPS: Tuple[Tuple[str, ...], ...] = (
     # 학사·수강·졸업
@@ -132,17 +156,29 @@ def expand_query(query: str, *, max_extra: int = 4) -> Tuple[str, List[str]]:
         return "", []
 
     tokens = _TOKEN_RE.findall(raw)
-    base_terms: List[str] = []
+    cleaned_terms: List[str] = []
     seen_lower: set[str] = set()
 
     for tok in tokens:
-        tl = tok.lower()
-        if tl not in seen_lower:
-            base_terms.append(tok)
-            seen_lower.add(tl)
+        if tok.lower() in _KOREAN_STOPWORDS:
+            continue
+        stem = _strip_korean_suffix(tok)
+        if stem.lower() in _KOREAN_STOPWORDS:
+            continue
+        sl = stem.lower()
+        if sl not in seen_lower:
+            cleaned_terms.append(stem)
+            seen_lower.add(sl)
+
+    if not cleaned_terms:
+        for tok in tokens:
+            tl = tok.lower()
+            if tl not in seen_lower:
+                cleaned_terms.append(tok)
+                seen_lower.add(tl)
 
     extras: List[str] = []
-    for tok in list(base_terms):
+    for tok in list(cleaned_terms):
         group = _ALIAS_TO_GROUP.get(tok.lower())
         if not group:
             continue
@@ -157,7 +193,7 @@ def expand_query(query: str, *, max_extra: int = 4) -> Tuple[str, List[str]]:
             seen_lower.add(cl)
 
     expanded = " ".join([raw] + extras) if extras else raw
-    terms = base_terms + extras
+    terms = cleaned_terms + extras
     return expanded, terms
 
 
