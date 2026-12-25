@@ -11,11 +11,12 @@
    - knowledge_gaps.jsonl: 지식 검색을 했는데 근거에 답이 없었다 → AI 서버 관리 콘솔에서 자료(admin_input·크롤 대상) 보강 후보
    - route_misses.jsonl: 지식 검색 밖의 도구·페이지에서 답을 못 찾았다 → 사이트 안내·도구 보강 후보
    - answer_issues.jsonl: 근거엔 답이 있는데 답을 잘못 썼다 → 스킬 문서·프롬프트 수정 후보
+   - action_failures.jsonl: 개인 기록 턴 포함 모든 단말기 액션·파싱 실패 집계(개인정보 없음, 횟수·단계·에러코드)
    - eval_candidates.jsonl: 위 실패 질문(개인정보 제거). 사람이 골라 evals/agent_scenarios에 시나리오로 넣는다.
-4. report.md: 신호 추이, 판정 결과, 응답 시간, 확정된 경로 수.
+4. report.md: 신호 추이, 판정 결과, 응답 시간, 확정된 경로 수, 단말기 액션 실패 집계.
 
 스킬·프롬프트·코드는 이 배치가 바꾸지 않는다. 수정안은 사람이 만들고 평가(40개·학칙 20개)를 통과해야 들어간다.
-개인 기록을 조회한 턴(personal)은 원문이 없으므로 판정하지 않는다.
+개인 기록을 조회한 턴(personal)은 원문이 없으므로 판정하지 않지만, failed_actions 메타데이터는 집계한다.
 """
 from __future__ import annotations
 
@@ -39,6 +40,54 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _pct(n: int, d: int) -> str:
     return f"{n}/{d} ({(100 * n / d):.0f}%)" if d else "0/0"
+
+
+def _aggregate_action_failures(episodes: List[Episode]) -> List[dict]:
+    """개인 기록 턴을 포함해 ep.failed_actions를 (action_id, tool, domain, error_code, stage)별로 집계한다."""
+    grouped: Dict[tuple, dict] = {}
+    for ep in episodes:
+        for fa in ep.failed_actions or []:
+            if not isinstance(fa, dict):
+                continue
+            action_id = str(fa.get("action_id") or "")
+            tool = str(fa.get("tool") or "")
+            domain = str(fa.get("domain") or "")
+            error_code = str(fa.get("error_code") or "UNKNOWN")
+            stage = str(fa.get("stage") or "unknown")
+            key = (action_id, tool, domain, error_code, stage)
+            item = grouped.get(key)
+            if item is None:
+                item = {
+                    "action_id": action_id,
+                    "tool": tool,
+                    "domain": domain,
+                    "error_code": error_code,
+                    "stage": stage,
+                    "count": 0,
+                    "tasks": set(),
+                    "last_ts": 0.0,
+                }
+                grouped[key] = item
+            item["count"] += 1
+            if ep.task_id:
+                item["tasks"].add(ep.task_id)
+            if ep.ts > item["last_ts"]:
+                item["last_ts"] = ep.ts
+
+    rows = []
+    for item in grouped.values():
+        rows.append({
+            "action_id": item["action_id"],
+            "tool": item["tool"],
+            "domain": item["domain"],
+            "error_code": item["error_code"],
+            "stage": item["stage"],
+            "count": item["count"],
+            "unique_tasks": len(item["tasks"]),
+            "last_seen": datetime.fromtimestamp(item["last_ts"]).strftime("%Y-%m-%d %H:%M") if item["last_ts"] else "",
+        })
+    rows.sort(key=lambda r: (-r["count"], -r["unique_tasks"], r["action_id"], r["error_code"]))
+    return rows
 
 
 def _row(ep: Episode, verdict: dict) -> dict:
@@ -98,7 +147,14 @@ async def run(hours: float, sample: int, judge: bool, out_dir: Path, seed: int) 
         else:
             misses.append(row)
         cands.append({"question": ep.question, "why": v.get("reason"), "cause": v["cause"], "source_episode": ep.episode_id})
-    for name, rows in (("knowledge_gaps", gaps), ("route_misses", misses), ("answer_issues", issues), ("eval_candidates", cands)):
+    action_failures = _aggregate_action_failures(episodes)
+    for name, rows in (
+        ("knowledge_gaps", gaps),
+        ("route_misses", misses),
+        ("answer_issues", issues),
+        ("action_failures", action_failures),
+        ("eval_candidates", cands),
+    ):
         with (out / f"{name}.jsonl").open("w", encoding="utf-8") as f:
             for r in rows:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -132,6 +188,15 @@ async def run(hours: float, sample: int, judge: bool, out_dir: Path, seed: int) 
     ]
     for r in sorted(confirmed, key=lambda x: -x.success_count)[:10]:
         lines.append(f"  - \"{r.intent_text}\" → {', '.join(r.refs[:3])} (긍정 {r.success_count}, 실패 {r.fail_count}, 대화 {len(r.conversations)})")
+    lines += ["", "## 단말기 액션·파싱 실패 (개인 기록 턴 포함, 개인정보 제외)"]
+    if action_failures:
+        for r in action_failures[:15]:
+            label = r["action_id"] or r["tool"] or "(unknown)"
+            lines.append(
+                f"- {label} | {r['error_code']} ({r['stage']}) — {r['count']}건 / 대화 {r['unique_tasks']}개 (최근 {r['last_seen']})"
+            )
+    else:
+        lines.append("- 없음")
     for title, rows in (("지식 공백 (AI 서버 자료 보강 후보)", gaps), ("경로 못 찾음", misses), ("답 작성 문제 (스킬·프롬프트 수정 후보)", issues)):
         lines += ["", f"## {title}"]
         lines += [f"- {r['question']} — {r['reason']}" for r in rows[:15]] or ["- 없음"]

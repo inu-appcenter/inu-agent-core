@@ -152,3 +152,75 @@ def test_episode_retains_failed_actions_even_when_personal():
     # 기존 직렬화 데이터(failed_actions 없음) 하위 호환성 확인
     legacy = Episode.model_validate({"task_id": "legacy", "turn": 1})
     assert legacy.failed_actions == []
+
+
+def test_improve_loop_aggregates_action_failures_including_personal(tmp_path):
+    import asyncio
+    import time
+    from unittest.mock import AsyncMock, patch
+    from scripts import improve_loop
+
+    now = time.time()
+    eps = [
+        Episode(
+            task_id="t1",
+            turn=1,
+            ts=now - 60,
+            source="prod",
+            personal=True,
+            failed_actions=[{
+                "action_id": "PORTAL_GET_GRADUATION_PROGRESS",
+                "tool": "action_portal_get_graduation_progress",
+                "domain": "PORTAL",
+                "error_code": "PARSE_ERROR",
+                "stage": "server_parse",
+            }],
+        ),
+        Episode(
+            task_id="t2",
+            turn=1,
+            ts=now - 10,
+            source="prod",
+            personal=True,
+            failed_actions=[{
+                "action_id": "PORTAL_GET_GRADUATION_PROGRESS",
+                "tool": "action_portal_get_graduation_progress",
+                "domain": "PORTAL",
+                "error_code": "PARSE_ERROR",
+                "stage": "server_parse",
+            }],
+        ),
+        Episode(
+            task_id="t3",
+            turn=1,
+            ts=now - 30,
+            source="prod",
+            personal=True,
+            failed_actions=[{
+                "action_id": "PORTAL_GET_ACADEMIC_RECORD",
+                "tool": "action_portal_get_academic_record",
+                "domain": "PORTAL",
+                "error_code": "ERP_TIMEOUT",
+                "stage": "client_action",
+            }],
+        ),
+    ]
+
+    with patch.object(improve_loop.episode_store, "episodes", new=AsyncMock(return_value=eps)), \
+         patch.object(improve_loop.episode_store, "signals", new=AsyncMock(return_value=[])), \
+         patch.object(improve_loop.route_memory, "list_all", new=AsyncMock(return_value=[])):
+        out = asyncio.run(improve_loop.run(24, 0, False, tmp_path, 0))
+
+    af_lines = (out / "action_failures.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(af_lines) == 2
+    top = json.loads(af_lines[0])
+    assert top["action_id"] == "PORTAL_GET_GRADUATION_PROGRESS"
+    assert top["error_code"] == "PARSE_ERROR"
+    assert top["stage"] == "server_parse"
+    assert top["count"] == 2
+    assert top["unique_tasks"] == 2
+
+    report = (out / "report.md").read_text(encoding="utf-8")
+    assert "단말기 액션·파싱 실패" in report
+    assert "PORTAL_GET_GRADUATION_PROGRESS | PARSE_ERROR (server_parse) — 2건 / 대화 2개" in report
+
