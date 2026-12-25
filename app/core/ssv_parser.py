@@ -674,6 +674,67 @@ def parse_tuition_records(data: Any) -> Optional[Dict[str, Any]]:
     }
 
 
+_PII_FIELDS = frozenset({"_RowType_", "stuno", "korNm", "rrn", "tel", "hpNo", "email", "addr", "birthDate"})
+
+
+def parse_graduation_progress(data: Any) -> Optional[Dict[str, Any]]:
+    """Parse Nexacro SSV graduation progress payload into structured JSON."""
+    if isinstance(data, str):
+        stripped = data.strip()
+        if stripped.startswith("{"):
+            try:
+                data = json.loads(stripped)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return None
+    ssv = ""
+    if isinstance(data, dict):
+        ssv = (
+            data.get("graduationSsv")
+            or data.get("ssv")
+            or data.get("rawSsv")
+            or ""
+        )
+    elif isinstance(data, str):
+        ssv = data
+
+    if not isinstance(ssv, str) or "ErrorCode:int=0" not in ssv:
+        return None
+
+    datasets: Dict[str, List[Dict[str, str]]] = {}
+    seen_ds: set[str] = set()
+    for rec in ssv.split(RECORD_SEPARATOR):
+        if not rec.startswith("Dataset:"):
+            continue
+        ds_name = rec[len("Dataset:"):].strip()
+        if not ds_name or ds_name in seen_ds:
+            continue
+        seen_ds.add(ds_name)
+        cleaned_rows: List[Dict[str, str]] = []
+        for row in parse_ssv_rows(ssv, ds_name):
+            clean_row = {
+                k: v.strip()
+                for k, v in row.items()
+                if k not in _PII_FIELDS and v and v.strip()
+            }
+            if clean_row:
+                cleaned_rows.append(clean_row)
+        if cleaned_rows:
+            datasets[ds_name] = cleaned_rows
+
+    primary_rows: List[Dict[str, str]] = next(iter(datasets.values()), [])
+    return {
+        "reportType": "GRADUATION_PROGRESS",
+        "records": primary_rows,
+        "datasets": datasets,
+        "count": len(primary_rows),
+        "message": (
+            f"졸업사정 진행 현황 {len(primary_rows)}건이 조회되었습니다."
+            if primary_rows
+            else "조회된 졸업사정 진행 현황이 없습니다."
+        ),
+    }
+
+
 def _has_ssv_payload(data: Any) -> bool:
     if isinstance(data, str):
         stripped = data.strip()
@@ -703,7 +764,12 @@ def _has_ssv_payload(data: Any) -> bool:
     return False
 
 
-def normalize_action_callback_data(domain: str, data: Any) -> Tuple[Any, Optional[str]]:
+def normalize_action_callback_data(
+    domain: str,
+    data: Any,
+    *,
+    action_id: Optional[str] = None,
+) -> Tuple[Any, Optional[str]]:
     """
     Tolerant Reader for action callback payloads.
     - Passes through already-parsed structured JSON objects untouched.
@@ -714,10 +780,20 @@ def normalize_action_callback_data(domain: str, data: Any) -> Tuple[Any, Optiona
         return data, None
 
     if domain == "PORTAL":
-        action_id = ""
-        if isinstance(data, dict):
-            action_id = str(data.get("actionId") or "").upper()
-        if "SCHOLARSHIP" in action_id or (isinstance(data, dict) and "scholarshipSsv" in data and "DS_SREG101" not in str(data.get("ssv") or "")):
+        resolved_action_id = str(
+            action_id or (data.get("actionId") if isinstance(data, dict) else "") or ""
+        ).upper()
+        if "GRADUATION" in resolved_action_id or (
+            isinstance(data, dict) and "graduationSsv" in data and "DS_SREG101" not in str(data.get("ssv") or "")
+        ):
+            parsed_grad = parse_graduation_progress(data)
+            if parsed_grad is None:
+                return (
+                    None,
+                    "포털 ERP 세션이 만료되었거나 졸업사정 진행 현황 데이터를 불러오지 못했습니다. 포털 연동을 다시 확인하거나 통합정보시스템에서 직접 확인해 주세요.",
+                )
+            return parsed_grad, None
+        if "SCHOLARSHIP" in resolved_action_id or (isinstance(data, dict) and "scholarshipSsv" in data and "DS_SREG101" not in str(data.get("ssv") or "")):
             parsed_sch = parse_scholarship_records(data)
             if parsed_sch is None:
                 return (
@@ -725,7 +801,7 @@ def normalize_action_callback_data(domain: str, data: Any) -> Tuple[Any, Optiona
                     "포털 ERP 세션이 만료되었거나 장학금 데이터를 불러오지 못했습니다. 포털 연동을 다시 확인해 주세요.",
                 )
             return parsed_sch, None
-        if "TUITION" in action_id or (isinstance(data, dict) and "tuitionSsv" in data):
+        if "TUITION" in resolved_action_id or (isinstance(data, dict) and "tuitionSsv" in data):
             parsed_tui = parse_tuition_records(data)
             if parsed_tui is None:
                 return (

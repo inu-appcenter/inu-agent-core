@@ -55,6 +55,7 @@ async def record_turn(task: AgentTask) -> None:
             draft_len=int(meta.get("draft_len") or 0),
             loop_guard=bool(meta.get("loop_guard")),
             injected_routes=list(meta.get("injected_routes") or []),
+            failed_actions=list(meta.get("failed_actions") or []),
         )
         last_assistant = next(
             (str(m.get("content") or "") for m in reversed(task.messages) if m.get("role") == "assistant"),
