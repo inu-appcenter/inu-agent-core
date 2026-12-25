@@ -123,7 +123,7 @@ def is_false_completion_after_decline(text: str) -> bool:
         return False
     if _CANCELLATION_ACK_RE.search(cleaned):
         # 취소 사실을 명확히 말하면서 다른 완료 표현이 섞이지 않은 경우만 정상 인정
-        if not re.search(r"(?:등록했습니다|예약했습니다|설정했습니다|유지됩니다)", cleaned):
+        if not re.search(r"(?:등록|예약|설정)(?:했습니다|했어요)|유지(?:됩니다|돼요)", cleaned):
             return False
     return bool(_FALSE_COMPLETION_RE.search(cleaned))
 
@@ -203,7 +203,7 @@ _KNOWLEDGE_INTENT_OVERRIDE_RE = re.compile(
 )
 
 _ALLOWED_ZERO_TOOL_DRAFT_RE = re.compile(
-    r"인천대학교와\s*(?:관련|무관)|학교\s*관련\s*질문|범위\s*밖|도움을?\s*드리기\s*어렵"
+    r"인천대학교와\s*(?:관련|무관)|학교\s*관련\s*질문|범위\s*밖|(?:도움을?|답해)\s*드리기\s*(?:어렵|어려워)"
     r"|지원하지\s*않|확인하지\s*못했|확인할\s*수\s*없|자료에서\s*찾지\s*못했",
     re.IGNORECASE,
 )
