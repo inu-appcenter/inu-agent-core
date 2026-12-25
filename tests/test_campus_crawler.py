@@ -132,6 +132,32 @@ def test_extract_page_detects_login_wall():
     assert extract_page(html, "https://job.inu.ac.kr/mypage").is_login_wall is True
 
 
+def test_extract_page_discovers_onclick_links_and_detects_noise_pages():
+    coop_html = """
+    <html><head><title>인천대학교소비자생활협동조합</title></head>
+    <body>
+      <table>
+        <td onclick="location.href='/main.php?mkey=1&w=1';">조합소개</td>
+        <div onclick="window.location.href='/main.php?mkey=4&w=5'">매장안내</div>
+      </table>
+    </body></html>
+    """
+    extracted = extract_page(coop_html, "https://inucoop.com/")
+    discovered = {u for u, _ in extracted.links}
+    assert "https://inucoop.com/main.php?mkey=1&w=1" in discovered
+    assert "https://inucoop.com/main.php?mkey=4&w=5" in discovered
+    assert extracted.is_noise_page is False
+
+    admin_noise = "<html><head><title>관리모드 > 알림메세지</title></head><body>권한이 없습니다.</body></html>"
+    assert extract_page(admin_noise, "https://econ.inu.ac.kr/admin").is_noise_page is True
+
+    rss_noise = '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>공지</title></channel></rss>'
+    assert extract_page(rss_noise, "https://www.inu.ac.kr/bbs/dorm/1521/rssList.do").is_noise_page is True
+
+    rss_title_noise = "<html><head><title>RSS 게시판 2.0 공지</title></head><body>내용</body></html>"
+    assert extract_page(rss_title_noise, "https://www.inu.ac.kr/bbs/test/1/rssList").is_noise_page is True
+
+
 class _FakeFetcher:
     def __init__(self, pages: dict[str, FetchResponse]) -> None:
         self.pages = pages
