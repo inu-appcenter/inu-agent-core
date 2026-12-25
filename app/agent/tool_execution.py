@@ -49,6 +49,7 @@ from app.agent.turn_context import (
     _truncate,
     find_browser_element,
 )
+from app.core.anonymizer import sanitize_text
 from app.core.config import settings
 from app.core.logging import logger
 from app.core.ssv_parser import normalize_action_callback_data
@@ -485,6 +486,53 @@ async def execute_domain_tool(
     outcome.content += apply_source_tier(task, tool.name, f"{text}\n{raw_text}" if raw_text else text)
 
 
+_PORTAL_BROWSER_FALLBACK_URLS: Dict[str, str] = {
+    "PORTAL_GET_GRADUATION_PROGRESS": "https://erp.inu.ac.kr:8443/nx/#menu=M003440",
+}
+
+
+def _record_failed_action(
+    task: AgentTask,
+    action_id: str,
+    tool_name: str,
+    domain: str,
+    error_code: str,
+    stage: str,
+) -> None:
+    """개인정보 없이 실패한 액션 메타데이터를 turn_meta.failed_actions에 기록한다."""
+    meta = task.turn_meta if isinstance(task.turn_meta, dict) else {}
+    entries = list(meta.get("failed_actions") or [])
+    if len(entries) < 10:
+        entries.append(
+            {
+                "action_id": action_id,
+                "tool": tool_name,
+                "domain": domain,
+                "error_code": error_code,
+                "stage": stage,
+            }
+        )
+    meta["failed_actions"] = entries
+    task.turn_meta = meta
+
+
+def _failure_fallback_hint(action_id: str, domain: str) -> str:
+    """비인증 실패 시 포기 대신 브라우저 우회 또는 부분 결과 정리를 안내하는 힌트."""
+    url = _PORTAL_BROWSER_FALLBACK_URLS.get(action_id.upper())
+    if url:
+        return (
+            f"정형 조회가 실패했습니다. 바로 포기하지 말고 browser_open(\"{url}\")으로 "
+            "해당 화면을 직접 열어 확인해 보세요. 이미 성공한 다른 조회 결과가 있다면 함께 정리해 답하세요."
+        )
+    if domain in ("PORTAL", "GRADE", "TIMETABLE"):
+        return (
+            "정형 조회가 실패했습니다. 통합정보시스템 화면으로 확인 가능한 항목이면 "
+            'browser_open("https://erp.inu.ac.kr:8443/nx/")로 직접 확인을 시도하세요. '
+            "이미 성공한 다른 조회 결과가 있다면 먼저 정리해 답하고, 실패한 항목만 따로 안내하세요."
+        )
+    return "이 조회가 실패했더라도 이미 성공한 다른 조회 결과가 있다면 먼저 정리해 답하고, 실패한 항목만 따로 안내하세요."
+
+
 def resolve_action_result(
     task: AgentTask,
     rt: RunContext,
@@ -520,6 +568,13 @@ def resolve_action_result(
 
     if not success:
         code = str(error_code or "").upper()
+        safe_err = sanitize_text(str(error_message or ""))[:300]
+        logger.warning(
+            f"[AGENT_ACTION_FAIL] task={task.task_id} action_id={action_id} "
+            f"tool={pending.tool_name} domain={domain} error_code={code or 'UNKNOWN'} "
+            f"error_message={safe_err}"
+        )
+        _record_failed_action(task, action_id, pending.tool_name, domain, code or "UNKNOWN", "client_action")
         result: Dict[str, Any] = {"success": False, "error_code": code or None, "error_message": error_message}
         if code in ("AUTH_REQUIRED", "NO_CREDENTIALS"):
             result["hint"] = "사용자 포털 계정 연동이 필요합니다. 연동 후 다시 요청하도록 짧게 안내하세요. 포털 메뉴 경로는 확인한 것이 아니면 쓰지 마세요."
@@ -529,15 +584,30 @@ def resolve_action_result(
         elif code == "USER_CANCELLED":
             result["hint"] = "사용자가 단말기에서 실행을 취소했습니다. 실행되지 않았습니다."
         else:
-            result["hint"] = "이 조회가 실패했더라도 이미 성공한 다른 조회 결과가 있다면 먼저 정리해 답하고, 실패한 항목만 따로 안내하세요."
+            result["hint"] = _failure_fallback_hint(action_id, domain)
         return events, json.dumps(result, ensure_ascii=False)
 
     if is_browse:
         return events, format_browse_snapshot(data if data is not None else {})
 
-    normalized, parse_error = normalize_action_callback_data(domain, data or {})
+    normalized, parse_error = normalize_action_callback_data(domain, data or {}, action_id=action_id)
     if parse_error:
-        return events, json.dumps({"success": False, "error_message": parse_error}, ensure_ascii=False)
+        data_keys = sorted(str(k) for k in data.keys())[:15] if isinstance(data, dict) else []
+        logger.warning(
+            f"[AGENT_ACTION_PARSE_FAIL] task={task.task_id} action_id={action_id} "
+            f"tool={pending.tool_name} domain={domain} data_type={type(data).__name__} "
+            f"keys={data_keys} parse_error={sanitize_text(str(parse_error))[:300]}"
+        )
+        _record_failed_action(task, action_id, pending.tool_name, domain, "PARSE_ERROR", "server_parse")
+        return events, json.dumps(
+            {
+                "success": False,
+                "error_code": "PARSE_ERROR",
+                "error_message": parse_error,
+                "hint": _failure_fallback_hint(action_id, domain),
+            },
+            ensure_ascii=False,
+        )
 
     try:
         card = CardSynthesizer.synthesize_for_domain(

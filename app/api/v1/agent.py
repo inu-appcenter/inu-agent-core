@@ -28,6 +28,7 @@ from app.api.v1.streaming import (
     merge_auth_context,
     resolve_client_header,
 )
+from app.core.anonymizer import sanitize_text
 from app.core.auth_token import first_token
 from app.core.config import settings
 from app.core.jwt_auth import verify_agent_jwt
@@ -116,7 +117,17 @@ async def agent_resume(
         if rt_profile["summary"]:
             ctx["agentProfileSummary"] = rt_profile["summary"]
         ctx["autonomyLevel"] = rt_profile["autonomy_level"]
-    logger.info(f"[AGENT_API] resume task={body.task_id} kind={body.kind} agent_user={bool(agent_user_id)}")
+    if body.kind == "client_action":
+        log_fn = logger.warning if body.success is False else logger.info
+        safe_err = sanitize_text(str(body.error_message or ""))[:200] if body.success is False else ""
+        log_fn(
+            f"[AGENT_API] resume task={body.task_id} kind={body.kind} "
+            f"action_id={body.action_id or ''} success={body.success} "
+            f"error_code={body.error_code or ''} error_message={safe_err} "
+            f"agent_user={bool(agent_user_id)}"
+        )
+    else:
+        logger.info(f"[AGENT_API] resume task={body.task_id} kind={body.kind} agent_user={bool(agent_user_id)}")
     stream = agent_runtime.resume(
         body.task_id,
         body.kind,

@@ -86,6 +86,7 @@ class Episode(BaseModel):
     loop_guard: bool = False
     injected_routes: List[str] = Field(default_factory=list)
     route_id: Optional[str] = None
+    failed_actions: List[Dict[str, str]] = Field(default_factory=list)
 
 
 class Signal(BaseModel):
@@ -249,7 +250,8 @@ def _earlier_evidence(task: Any) -> str:
 
 
 def build_episode(task: Any, source: str, latency_ms: int, draft_len: int, loop_guard: bool,
-                  injected_routes: List[str]) -> Episode:
+                  injected_routes: List[str],
+                  failed_actions: Optional[List[Dict[str, str]]] = None) -> Episode:
     tools, refs, evidence, personal, blocked = extract_refs(task)
     answer = ""
     for m in reversed(task.messages):
@@ -274,6 +276,7 @@ def build_episode(task: Any, source: str, latency_ms: int, draft_len: int, loop_
         latency_ms=latency_ms,
         loop_guard=loop_guard,
         injected_routes=list(injected_routes),
+        failed_actions=list(failed_actions or []),
     )
 
 
