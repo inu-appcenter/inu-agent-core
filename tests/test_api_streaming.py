@@ -54,7 +54,7 @@ def test_merge_auth_context_preserves_none_option():
 def test_safe_stream_error_masks_in_production(monkeypatch):
     monkeypatch.setattr(settings, "APP_ENV", "production")
     monkeypatch.setattr(settings, "DEBUG", False)
-    assert safe_stream_error(RuntimeError("secret db url")) == "일시적인 처리 오류가 발생했습니다."
+    assert safe_stream_error(RuntimeError("secret db url")) == "일시적인 처리 오류가 발생했어요."
 
     monkeypatch.setattr(settings, "DEBUG", True)
     assert safe_stream_error(RuntimeError("detail")) == "detail"
@@ -75,4 +75,4 @@ async def test_create_sse_response_streams_and_handles_error(monkeypatch):
     first = json.loads(chunks[0].removeprefix("data: ").strip())
     second = json.loads(chunks[1].removeprefix("data: ").strip())
     assert first == {"event_type": "TOKEN", "content": "안녕"}
-    assert second == {"event_type": "ERROR", "error": "일시적인 처리 오류가 발생했습니다."}
+    assert second == {"event_type": "ERROR", "error": "일시적인 처리 오류가 발생했어요."}

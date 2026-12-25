@@ -209,3 +209,24 @@ async def test_openapi_course_offerings_retries_400_deptname_as_keyword():
     assert second_params["keyword"] == "일어일문학과"
     assert isinstance(res, dict) and "error" not in res
 
+
+def test_haeyoche_tone_prompts_and_policy_guards():
+    from app.agent.answer_review import REVIEW_SYSTEM
+    from app.agent.policy import is_false_completion_after_decline, is_zero_tool_allowed_turn
+    from app.agent.prompts import build_agent_system_prompt
+    from app.orchestrator.prompts import get_system_prompt_for_client
+
+    agent_prompt = build_agent_system_prompt("WEB", has_action_runner=False)
+    orch_prompt = get_system_prompt_for_client("WEB", is_app=False)
+    for prompt in (agent_prompt, REVIEW_SYSTEM, orch_prompt):
+        assert "해요체" in prompt
+        assert "확인해요" in prompt and "확인해 주세요" in prompt
+
+    assert is_false_completion_after_decline("취소했지만 알림을 등록했어요.") is True
+    assert is_false_completion_after_decline("취소했으니 기존 설정이 그대로 유지돼요.") is True
+    assert is_false_completion_after_decline("실행하지 않았어요. 다른 조건으로 바꿀까요?") is False
+
+    assert is_zero_tool_allowed_turn("외부 질문", "도움을 드리기 어려워요.") is True
+    assert is_zero_tool_allowed_turn("외부 질문", "답해 드리기 어려워요.") is True
+
+
