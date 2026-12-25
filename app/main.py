@@ -14,6 +14,8 @@ from app.mcp.server import router as mcp_router
 from app.api.internal.crawler import router as internal_crawler_router
 from app.api.internal.jobs import router as internal_jobs_router
 from app.api.internal.proactive import router as internal_proactive_router
+from app.api.internal.verify import router as internal_verify_router
+from app.verify.runner import shutdown_verify_jobs
 from app.proactive.scheduler import proactive_scheduler
 from app.tools.registry import tool_registry
 from app.orchestrator.retriever import tool_retriever
@@ -57,6 +59,7 @@ async def lifespan(app: FastAPI):
     # Shutdown actions
     logger.info(f"Shutting down {settings.APP_NAME}...")
     await agent_runtime.shutdown(timeout=10.0)
+    await shutdown_verify_jobs(timeout=10.0)
     await piggyback_indexer.shutdown(timeout=5.0)
     await proactive_scheduler.stop()
     await http_client_manager.close()
@@ -131,6 +134,7 @@ app.include_router(mcp_router)
 app.include_router(internal_crawler_router)
 app.include_router(internal_jobs_router)
 app.include_router(internal_proactive_router)
+app.include_router(internal_verify_router)
 
 
 @app.get("/", summary="Root index")
