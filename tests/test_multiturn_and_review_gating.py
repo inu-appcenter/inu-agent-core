@@ -61,6 +61,78 @@ def test_turn_evidence_includes_prior_turns_when_requested_and_respects_budget()
     limited = _turn_evidence(task, include_prior_turns=2, max_prior_chars=20)
     assert len(limited) < len(prior_ev)
 
+    # 3턴 전 도구 결과는 include_prior_turns=2에서 제외
+    long_task = AgentTask(
+        client="WEB",
+        messages=[
+            {"role": "user", "content": "오래된 질문"},
+            {"role": "tool", "tool_call_id": "c0", "name": "api_bus", "content": "OLD_BUS_MARKER"},
+            {"role": "assistant", "content": "옛날 답"},
+            {"role": "user", "content": "1턴 전"},
+            {"role": "tool", "tool_call_id": "c1", "name": "api_cafeteria", "content": "RECENT_CAFE_1"},
+            {"role": "assistant", "content": "답1"},
+            {"role": "user", "content": "직전"},
+            {"role": "tool", "tool_call_id": "c2", "name": "api_weather", "content": "RECENT_WEATHER_2"},
+            {"role": "assistant", "content": "답2"},
+            {"role": "user", "content": "그 중에서 제일 싼 거"},
+        ],
+    )
+    windowed = _turn_evidence(long_task, include_prior_turns=2)
+    assert "RECENT_CAFE_1" in windowed
+    assert "RECENT_WEATHER_2" in windowed
+    assert "OLD_BUS_MARKER" not in windowed
+    assert windowed.index("RECENT_CAFE_1") < windowed.index("RECENT_WEATHER_2")
+
+
+def test_followup_zero_tool_allowed_and_error_null_not_treated_as_error():
+    from app.agent.loop_step import LoopState, evaluate_no_tool_guards
+    from app.agent.policy import is_zero_tool_allowed_turn
+
+    # topic switch은 context followup으로 오인하지 않음
+    assert is_context_dependent_followup("그럼 휴학은 언제까지야?") is False
+    assert is_context_dependent_followup("이러닝 링크 알려줘") is False
+    assert is_zero_tool_allowed_turn("아까 본 거 링크 줘", "https://www.inu.ac.kr/1", has_prior_evidence=True) is True
+
+    task = AgentTask(client="WEB", messages=[{"role": "user", "content": "아까 본 거 링크 줘"}])
+    ls = LoopState()
+    should_retry, cleaned, forced, _h, _s = evaluate_no_tool_guards(
+        task,
+        ls,
+        "아까 안내드린 주소는 https://www.inu.ac.kr/1 이에요.",
+        [],
+        False,
+        followup_hold=False,
+        absence_hold=False,
+        declined_pending=False,
+        zero_tool_hold=True,
+        date_hold=False,
+        assign_call_ids_fn=lambda x: x["tool_calls"],
+        has_prior_evidence=True,
+    )
+    assert should_retry is False
+    assert forced == []
+    assert "https://www.inu.ac.kr/1" in cleaned
+
+    # "error": null / "" 는 오류로 오분류하지 않음 -> review 허용
+    ok_null_task = AgentTask(
+        client="WEB",
+        messages=[
+            {"role": "user", "content": "휴학 규정"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "api_bus", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "api_bus", "content": '{"data": "ok", "error": null}'},
+        ],
+    )
+    assert should_review_answer(ok_null_task, _make_rt(used_knowledge=True, prefetched_hit=True)) is False
+    ok_null_ks = AgentTask(
+        client="WEB",
+        messages=[
+            {"role": "user", "content": "휴학 규정"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "search_knowledge", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "search_knowledge", "content": '{"count": 1, "error": null, "results": []}'},
+        ],
+    )
+    assert should_review_answer(ok_null_ks, _make_rt(used_knowledge=True, prefetched_hit=False)) is True
+
 
 def test_should_review_answer_gates_error_auth_decline_and_domain_tools():
     # 1. 인증 차단(401) 턴 -> False

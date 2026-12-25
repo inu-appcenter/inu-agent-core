@@ -197,16 +197,17 @@ _PERSONAL_OR_REALTIME_RE = re.compile(
     re.IGNORECASE,
 )
 
-_CONTEXT_FOLLOWUP_RE = re.compile(
-    r"그\s*중|그거|그것|저거|이거|아까|방금|위에서|첫\s*번째|두\s*번째|세\s*번째|마지막|나머지"
-    r"|(?:제일|가장)\s*(?:싼|빠른|가까운|높은|낮은|많은|적은)"
-    r"|더\s*자세히|자세히\s*알려|원문|링크|그걸로|\b그럼\b|내일은|모레는|다른\s*건|또\s*뭐",
+_KNOWLEDGE_INTENT_OVERRIDE_RE = re.compile(
+    r"규정|기준|요건|졸업|방법|어떻게|앱|어플|장바구니|신청\s*방법|주의사항|학칙"
+    r"|가능(?:해|한가|하나요|합니까|할까)|되나요|돼요|수강\s*신청|수강신청"
+    r"|휴학|복학|장학금|기숙사|등록금|셔틀|이러닝|도서관",
     re.IGNORECASE,
 )
 
-_KNOWLEDGE_INTENT_OVERRIDE_RE = re.compile(
-    r"규정|기준|요건|졸업|방법|어떻게|앱|어플|장바구니|신청\s*방법|주의사항|학칙"
-    r"|가능(?:해|한가|하나요|합니까|할까)|되나요|돼요|수강\s*신청|수강신청",
+_CONTEXT_FOLLOWUP_RE = re.compile(
+    r"(?:그|저|이)\s*중|그거|그것|저거|이거|아까|방금|위에서|첫\s*번째|두\s*번째|세\s*번째|나머지"
+    r"|(?:제일|가장)\s*(?:싼|빠른|높은|낮은|많은|적은)\s*(?:거|것|메뉴|과목)"
+    r"|더\s*자세히|자세히\s*알려|(?:그|저|이|아까|방금|해당)\s*(?:링크|원문|항목)|그걸로|다른\s*건|또\s*뭐",
     re.IGNORECASE,
 )
 
@@ -272,7 +273,7 @@ def is_zero_tool_allowed_turn(
     """근거(evidence) 없이 도구 호출 0회로 답변을 내보내도 안전한 턴인지 판별한다."""
     if is_pure_chitchat_or_meta(user_message):
         return True
-    if has_prior_evidence and is_reformat_followup(user_message):
+    if has_prior_evidence and (is_reformat_followup(user_message) or is_context_dependent_followup(user_message)):
         return True
     if _ALLOWED_ZERO_TOOL_DRAFT_RE.search(draft_answer or ""):
         return True

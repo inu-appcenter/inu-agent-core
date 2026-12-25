@@ -29,7 +29,7 @@ def settle_turn_text_plan(task: AgentTask, content: str, streamed_content: bool)
         if contains_prompt_leak(content, user_message=task.latest_user_message()):
             logger.warning(f"[AGENT_TASK] blocked prompt leak (post) in task={task.task_id}")
             content, streamed_content = PROMPT_LEAK_REFUSAL, False
-        evidence = _norm_menu(_turn_evidence(task))
+        evidence = _norm_menu(_turn_evidence(task, include_prior_turns=2))
         content = "\n".join(_check_menu_line(l, evidence) for l in content.split("\n"))
         content = sanitize_user_facing_text(content)
 
@@ -131,7 +131,7 @@ async def finalize_without_tools_stream(
     messages = [{"role": "system", "content": system_prompt}] + prompt_messages
     messages.append({"role": "system", "content": note + " 도구는 더 호출할 수 없으니 call: 형식을 쓰지 말고 답변 글만 쓰세요."})
     messages = compact_messages_to_budget(messages, max_context_tokens=settings.LLM_CONTEXT_WINDOW)
-    evidence = "\n".join(p for p in (extra_evidence, _turn_evidence(task)) if p)
+    evidence = "\n".join(p for p in (extra_evidence, _turn_evidence(task, include_prior_turns=2)) if p)
     chunks: List[str] = []
     try:
         async for ev, visible in stream_guarded_chat(messages, evidence, stream_chat_fn=stream_chat_fn):

@@ -26,8 +26,10 @@ from app.agent.output_guard import PROMPT_LEAK_REFUSAL, contains_prompt_leak
 from app.agent.playbook import playbook_store
 from app.agent.policy import (
     find_date_weekday_mismatch,
+    is_context_dependent_followup,
     is_false_completion_after_decline,
     is_lms_query,
+    is_reformat_followup,
     is_zero_tool_allowed_turn,
     needs_factual_tool_check,
 )
@@ -235,9 +237,12 @@ def evaluate_no_tool_guards(
 
     if zero_tool_hold:
         user_q = task.latest_user_message()
+        prior_followup_allowed = has_prior_evidence and (
+            is_reformat_followup(user_q) or is_context_dependent_followup(user_q)
+        )
         should_block = (
             (settings.DEFAULT_DENY_UNGROUNDED_ENABLED and not is_zero_tool_allowed_turn(user_q, cleaned, has_prior_evidence))
-            or needs_factual_tool_check(cleaned)
+            or (needs_factual_tool_check(cleaned) and not prior_followup_allowed)
         )
         if should_block:
             if is_lms_query(user_q):

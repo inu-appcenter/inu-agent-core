@@ -65,6 +65,9 @@ def _resolve_directory_args(
     return final_args
 
 
+_AUTH_401_RE = re.compile(r"(?:status(?:\s*code)?\s*[:=]?\s*401|\b401\s+unauthorized\b)", re.I)
+
+
 def _handle_tool_error_result(
     tool: BaseTool,
     res: Dict[str, Any],
@@ -72,6 +75,8 @@ def _handle_tool_error_result(
     emitted_cards: set,
     tool_display_name: str,
     tt_tool: bool,
+    *,
+    has_intip_token: bool = True,
 ) -> Tuple[str, str, str, Optional[AgentStreamEvent]]:
     err_msg = res.get("error", "알 수 없는 통신 오류")
     is_val_err = res.get("is_validation_error") or ("올바르지 않습니다" in err_msg or "파라미터" in err_msg)
@@ -80,7 +85,7 @@ def _handle_tool_error_result(
         and (
             res.get("status_code") == 401
             or bool(res.get("auth_required"))
-            or "401" in str(err_msg)
+            or bool(_AUTH_401_RE.search(str(err_msg)))
             or "unauthorized" in str(err_msg).lower()
         )
     )
@@ -126,7 +131,7 @@ def _handle_tool_error_result(
         )
         tt_auth = (
             "- 인증이 실패했습니다(status 401): 학생의 인팁 로그인이 만료됐을 수 있습니다.\n"
-            if res.get("status_code") == 401 or "status 401" in str(err_msg)
+            if has_intip_token and (res.get("status_code") == 401 or bool(_AUTH_401_RE.search(str(err_msg))))
             else ""
         )
         card_ev = None
@@ -226,7 +231,13 @@ async def execute_server_tool(
 
         if isinstance(res, dict) and "error" in res:
             status_state, status_title, summary_out, card_ev = _handle_tool_error_result(
-                tool, res, request, emitted_cards, tool_display_name, tt_tool
+                tool,
+                res,
+                request,
+                emitted_cards,
+                tool_display_name,
+                tt_tool,
+                has_intip_token=bool((exec_context or {}).get("auth")),
             )
             if card_ev:
                 yield (card_ev, "", None, None)

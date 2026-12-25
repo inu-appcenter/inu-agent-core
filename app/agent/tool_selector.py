@@ -309,6 +309,14 @@ async def select_tools_for_turn(task: AgentTask, rt: RunContext, *, retriever: A
     for name in reversed(task.pinned_tools):
         add(tool_registry.get_tool(name))
 
+    standalone_only = not _has_user_token(rt) and bool(rt.exec_context.get("agent_user_id"))
+    if standalone_only and any(
+        kw in q_lower
+        for kw in ("알림", "루틴", "리마인더", "키워드", "브리핑", "감시", "빈자리", "취소표", "스나이퍼", "매일", "평일")
+    ):
+        for name in (SCHEDULE_AGENT_JOB, "manage_agent_profile", "manage_agent_jobs"):
+            add(_exact_tool(name))
+
     try:
         retrieved = await retriever.retrieve(
             query=query,
@@ -330,15 +338,11 @@ async def select_tools_for_turn(task: AgentTask, rt: RunContext, *, retriever: A
 
     for name in ALWAYS_AVAILABLE_TOOLS:
         add(tool_registry.get_tool(name))
-    standalone_only = not _has_user_token(rt) and bool(rt.exec_context.get("agent_user_id"))
-    if standalone_only and any(
-        kw in q_lower
-        for kw in ("알림", "루틴", "리마인더", "키워드", "브리핑", "감시", "빈자리", "취소표", "스나이퍼", "매일", "평일")
-    ):
-        for name in (SCHEDULE_AGENT_JOB, "manage_agent_profile", "manage_agent_jobs"):
-            add(_exact_tool(name))
     if SCHEDULE_INTENT_RE.search(task.latest_user_message() or ""):
-        for name in (SCHEDULE_AGENT_JOB, *ALERT_TOOL_NOTES):
-            add(_exact_tool(name))
+        if standalone_only:
+            add(_exact_tool(SCHEDULE_AGENT_JOB))
+        else:
+            for name in (SCHEDULE_AGENT_JOB, *ALERT_TOOL_NOTES):
+                add(_exact_tool(name))
 
     return [t for t in selected if t.name not in hidden][:MAX_DOMAIN_TOOLS]

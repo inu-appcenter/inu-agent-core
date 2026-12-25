@@ -260,9 +260,22 @@ def _turn_called_tools(task: AgentTask) -> List[str]:
 
 
 _ERROR_ONLY_MARKER_RE = re.compile(
-    r'"error"\s*:|"status_code"\s*:\s*401|"auth_required"\s*:\s*true|"success"\s*:\s*false|\[시스템 오류 고지\]|\[인증 필요|LOGIN_REQUIRED|NO_DEVICE',
+    r'"status_code"\s*:\s*401|"auth_required"\s*:\s*true|"success"\s*:\s*false|\[시스템 오류 고지\]|\[인증 필요|LOGIN_REQUIRED|NO_DEVICE',
     re.IGNORECASE,
 )
+
+
+def _is_error_tool_output(text: str) -> bool:
+    if _ERROR_ONLY_MARKER_RE.search(text):
+        return True
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and parsed.get("error"):
+                return True
+        except ValueError:
+            pass
+    return False
 
 
 def _turn_has_only_errors(task: AgentTask) -> bool:
@@ -276,7 +289,7 @@ def _turn_has_only_errors(task: AgentTask) -> bool:
                 tool_outputs.append(text)
     if not tool_outputs:
         return False
-    return all(_ERROR_ONLY_MARKER_RE.search(out) for out in tool_outputs)
+    return all(_is_error_tool_output(out) for out in tool_outputs)
 
 
 def should_review_answer(

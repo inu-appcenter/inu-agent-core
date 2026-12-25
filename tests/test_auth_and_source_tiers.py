@@ -52,6 +52,45 @@ def test_apply_source_tier_hides_intip_expiry_message_without_token():
     assert "인팁 로그인이 만료돼" in note_with_tok
 
 
+def test_server_tool_401_regex_avoids_bus_number_and_gates_timetable_expiry():
+    bus_tool = SimpleNamespace(name="api_bus", category="BUS")
+    req = ChatRequest(message="401번 버스", client_context={"isApp": False})
+    status_state, _title, summary_out, _card = _handle_tool_error_result(
+        tool=bus_tool,
+        res={"error": "401번 버스 노선 정보 조회 지연 (timeout 4012ms)"},
+        request=req,
+        emitted_cards=set(),
+        tool_display_name="버스 조회",
+        tt_tool=False,
+    )
+    assert status_state == "failed"
+    assert "[시스템 오류 고지]" in summary_out
+    assert "401 Unauthorized" not in summary_out
+
+    tt_tool = SimpleNamespace(name="api_timetable", category="TIMETABLE")
+    _st, _t, tt_no_tok, _c = _handle_tool_error_result(
+        tool=tt_tool,
+        res={"error": "status 401 unauthorized", "status_code": 401},
+        request=req,
+        emitted_cards=set(),
+        tool_display_name="시간표",
+        tt_tool=True,
+        has_intip_token=False,
+    )
+    assert "인팁 로그인이 만료됐을 수 있습니다" not in tt_no_tok
+
+    _st, _t, tt_with_tok, _c = _handle_tool_error_result(
+        tool=tt_tool,
+        res={"error": "status 401 unauthorized", "status_code": 401},
+        request=req,
+        emitted_cards=set(),
+        tool_display_name="시간표",
+        tt_tool=True,
+        has_intip_token=True,
+    )
+    assert "인팁 로그인이 만료됐을 수 있습니다" in tt_with_tok
+
+
 def test_build_job_confirmation_skips_intip_redirect_for_standalone_user():
     base_messages = [
         {"role": "user", "content": "장학 공지 올라오면 매일 9시에 알려줘"},
