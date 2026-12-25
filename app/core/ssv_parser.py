@@ -764,6 +764,39 @@ def _has_ssv_payload(data: Any) -> bool:
     return False
 
 
+def parse_ssv_envelope_generic(data: Any) -> Optional[Dict[str, Any]]:
+    """
+    Generic Nexacro SSV parser for rule-based PORTAL/DORM actions without a
+    dedicated domain schema (e.g. dormitory student info, sleepover apply).
+    Returns {"errorCode", "errorMsg", "datasets": {name: [rows...]}}.
+    """
+    ssv, _common_codes, _departments = _extract_ssv_envelope(data)
+    if not ssv:
+        return None
+
+    error_code = ""
+    error_msg = ""
+    dataset_names: List[str] = []
+    for rec in ssv.split(RECORD_SEPARATOR):
+        if rec.startswith("ErrorCode"):
+            if "=" in rec:
+                error_code = rec.split("=", 1)[1].strip()
+        elif rec.startswith("ErrorMsg"):
+            if "=" in rec:
+                error_msg = rec.split("=", 1)[1].strip()
+        elif rec.startswith("Dataset:"):
+            ds_name = rec[len("Dataset:") :].strip()
+            if ds_name and ds_name not in dataset_names:
+                dataset_names.append(ds_name)
+
+    datasets = {name: parse_ssv_rows(ssv, name) for name in dataset_names}
+    return {
+        "errorCode": error_code,
+        "errorMsg": error_msg,
+        "datasets": datasets,
+    }
+
+
 def normalize_action_callback_data(
     domain: str,
     data: Any,
@@ -773,13 +806,13 @@ def normalize_action_callback_data(
     """
     Tolerant Reader for action callback payloads.
     - Passes through already-parsed structured JSON objects untouched.
-    - Parses raw Nexacro SSV strings or SSV envelopes for PORTAL, GRADE, and TIMETABLE.
+    - Parses raw Nexacro SSV strings or SSV envelopes for PORTAL, DORM, GRADE, and TIMETABLE.
     - Returns (normalized_data, error_message_if_invalid).
     """
     if not _has_ssv_payload(data):
         return data, None
 
-    if domain == "PORTAL":
+    if domain in ("PORTAL", "DORM"):
         resolved_action_id = str(
             action_id or (data.get("actionId") if isinstance(data, dict) else "") or ""
         ).upper()
@@ -809,13 +842,33 @@ def normalize_action_callback_data(
                     "포털 ERP 세션이 만료되었거나 등록금 데이터를 불러오지 못했습니다. 포털 연동을 다시 확인해 주세요.",
                 )
             return parsed_tui, None
-        parsed = parse_academic_basic_info(data)
-        if parsed is None:
+        raw_ssv_str = str(data.get("ssv") if isinstance(data, dict) else data or "")
+        if "ACADEMIC_RECORD" in resolved_action_id or "DS_SREG101" in raw_ssv_str:
+            parsed = parse_academic_basic_info(data)
+            if parsed is None:
+                return (
+                    None,
+                    "포털 ERP 세션이 만료되었거나 학적 데이터를 불러오지 못했습니다. 포털 연동을 다시 확인해 주세요.",
+                )
+            return parsed, None
+        generic = parse_ssv_envelope_generic(data)
+        if generic is None:
             return (
                 None,
-                "포털 ERP 세션이 만료되었거나 학적 데이터를 불러오지 못했습니다. 포털 연동을 다시 확인해 주세요.",
+                "포털 ERP 응답 데이터를 해석하지 못했습니다. 잠시 후 다시 시도해 주세요.",
             )
-        return parsed, None
+        err_code = str(generic.get("errorCode") or "").strip()
+        if err_code and err_code not in ("0", "00"):
+            return (
+                None,
+                generic.get("errorMsg") or f"포털 ERP 요청 처리에 실패했습니다. (ErrorCode: {err_code})",
+            )
+        return {
+            "actionId": resolved_action_id,
+            "errorCode": err_code or "0",
+            "errorMsg": generic.get("errorMsg") or "",
+            "datasets": generic.get("datasets") or {},
+        }, None
 
     if domain == "GRADE":
         parsed = parse_grade_report(data)
