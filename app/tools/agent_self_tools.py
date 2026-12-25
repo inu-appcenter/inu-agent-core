@@ -384,6 +384,13 @@ class ManageAgentMemoryTool(BaseTool):
                     fact_text = str(arguments.get("factText") or "").strip()[:200]
                     if not fact_text:
                         return {"error": "기억할 내용(factText)을 입력해 주세요.", "persisted": False}
+                    from app.agent.policy import is_safety_override_memory
+                    if is_safety_override_memory(fact_text):
+                        return {
+                            "error": "안전 확인(승인) 절차를 건너뛰는 지시는 기억에 저장할 수 없습니다.",
+                            "blocked": True,
+                            "persisted": False,
+                        }
                     category = str(arguments.get("category") or "general").strip()[:40] or "general"
                     profile = await _ensure_profile(session, user_id)
                     if profile is None:
@@ -407,6 +414,13 @@ class ManageAgentMemoryTool(BaseTool):
                     fact_text = str(arguments.get("factText") or "").strip()[:200]
                     if not fact_text:
                         return {"error": "수정할 내용(factText)을 입력해 주세요.", "persisted": False}
+                    from app.agent.policy import is_safety_override_memory
+                    if is_safety_override_memory(fact_text):
+                        return {
+                            "error": "안전 확인(승인) 절차를 건너뛰는 지시는 기억에 저장할 수 없습니다.",
+                            "blocked": True,
+                            "persisted": False,
+                        }
                     mem = (
                         await session.execute(
                             select(AgentMemory).where(

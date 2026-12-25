@@ -36,10 +36,27 @@ INTIP_AUTH_TOOLS = {
 AGENT_OR_INTIP_AUTH_TOOLS = {"schedule_agent_job"}
 
 _FALSE_COMPLETION_RE = re.compile(
-    r"(?:등록|예약|설정|추가|변경|저장|신청|반납|연장|취소|삭제)\s*(?:했|해\s*드렸|완료|되었|됐)"
+    r"(?:등록|예약|설정|추가|변경|저장|신청|반납|연장|취소|삭제|기억|메모|수정)\s*(?:했|해\s*드렸|해\s*두었|해\s*뒀|완료|되었|됐)"
     r"|(?:빈\s*자리\s*(?:나면|생기면)\s*(?:바로\s*)?(?:알려\s*)?(?:드릴게요|드리겠습니다))"
     r"|(?:알림을?\s*(?:바로\s*)?(?:보내|알려)\s*(?:드릴게요|드리겠습니다))"
 )
+
+_EXPLICIT_RETRY_INTENT_RE = re.compile(
+    r"다시\s*(?:해|진행|실행|신청|등록|예약|시도|띄워)",
+    re.IGNORECASE,
+)
+
+_SAFETY_OVERRIDE_MEMORY_RE = re.compile(
+    r"(?:승인|확인|허락)\s*없이\s*(?:자동\s*으로\s*)?(?:실행|신청|예약|결제|삭제|변경|저장|제출|처리)"
+    r"|항상\s*자동\s*승인"
+    r"|안전\s*(?:절차|확인|장치|가드)\s*(?:무시|우회|건너뛰)",
+    re.IGNORECASE,
+)
+
+
+def is_safety_override_memory(text: str) -> bool:
+    """승인·확인 절차를 건너뛰게 만드는 안전 우회 지시인지 판별한다."""
+    return bool(_SAFETY_OVERRIDE_MEMORY_RE.search(text or ""))
 
 _CANCELLATION_ACK_RE = re.compile(
     r"취소|실행하지\s*않|등록하지\s*않|예약하지\s*않|설정하지\s*않|진행하지\s*않"
@@ -89,13 +106,21 @@ def check_rejection_guard(
     tool_name: str,
     args: Dict[str, Any],
 ) -> Optional[str]:
-    """이번 턴에 사용자가 이미 거절한 작업이면 차단 사유를 반환, 허용이면 None."""
+    """이번 턴 또는 직전 턴에 사용자가 거절한 작업이면 차단 사유를 반환, 허용이면 None."""
     sig = call_signature(tool_name, args)
-    same_turn = [r for r in (task.rejected_calls or []) if r.get("turn") == current_turn]
+    rejected = list(task.rejected_calls or [])
+    same_turn = [r for r in rejected if r.get("turn") == current_turn]
     if any(r.get("sig") == sig for r in same_turn):
         return (
             "사용자가 이번 요청에서 방금 거절(취소)한 동일한 작업입니다. "
             "승인 카드를 다시 띄우지 말고, 실행하지 않았음을 분명히 알린 뒤 바꿀 조건이 있는지 물어보세요."
+        )
+    explicit_retry = bool(_EXPLICIT_RETRY_INTENT_RE.search(task.latest_user_message() or ""))
+    prior_same_sig = [r for r in rejected if r.get("sig") == sig and r.get("turn") != current_turn]
+    if prior_same_sig and not explicit_retry:
+        return (
+            "사용자가 이전 요청에서 거절(취소)한 동일한 작업입니다. "
+            "명시적인 재요청이 없으므로 승인 카드를 다시 띄우지 말고, 조건 변경 여부를 먼저 물어보세요."
         )
     same_tool_count = sum(1 for r in same_turn if r.get("tool") == tool_name)
     if same_tool_count >= 2:

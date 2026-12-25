@@ -115,7 +115,7 @@ async def _discover_tools(
             scores[t.name] += 1.0
 
     ranked = sorted(
-        (t for t in candidates if scores.get(t.name, 0.0) > 0.0),
+        (t for t in candidates if scores.get(t.name, 0.0) >= 3.0 or (not query and scores.get(t.name, 0.0) > 0.0)),
         key=lambda t: (-scores[t.name], t.name),
     )[:max_results]
 
@@ -163,6 +163,9 @@ async def handle_control_call(
 
     if name == UPDATE_PLAN:
         items = normalize_plan(args.get("items"))
+        if not items:
+            outcome.content = json.dumps({"ok": False, "error": "유효한 계획 항목이 없습니다.", "items": 0}, ensure_ascii=False)
+            return
         task.plan = [PlanItemPayload(**it) for it in items]
         yield AgentStreamEvent(event_type="PLAN", task_id=task.task_id, plan=task.plan)
         outcome.content = json.dumps({"ok": True, "items": len(items)}, ensure_ascii=False)

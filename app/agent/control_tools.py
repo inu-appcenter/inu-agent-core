@@ -374,6 +374,17 @@ def _flatten_option_values(item: Any) -> List[str]:
 
 
 def normalize_options(raw: Any) -> List[str]:
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return []
+        if stripped.startswith("["):
+            try:
+                raw = json.loads(stripped)
+            except ValueError:
+                raw = [s.strip() for s in re.split(r"[,\n]", stripped) if s.strip()]
+        else:
+            raw = [s.strip() for s in re.split(r"[,\n]", stripped) if s.strip()]
     if not isinstance(raw, list):
         return []
     out: List[str] = []
@@ -387,13 +398,23 @@ def normalize_options(raw: Any) -> List[str]:
 
 
 def normalize_plan(raw: Any) -> List[Dict[str, str]]:
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.startswith("["):
+            try:
+                raw = json.loads(stripped)
+            except ValueError:
+                return []
+        else:
+            return []
     if not isinstance(raw, list):
         return []
     items = []
     for it in raw[:MAX_PLAN_ITEMS]:
         if not isinstance(it, dict):
             continue
-        content = str(it.get("content") or "").strip()
+        raw_content = it.get("content") or it.get("title") or it.get("task") or it.get("step") or ""
+        content = str(raw_content).strip()
         if content:
             from app.agent.output_guard import sanitize_plan_content
             content = sanitize_plan_content(content)

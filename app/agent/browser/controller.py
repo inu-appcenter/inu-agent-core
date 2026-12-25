@@ -286,9 +286,11 @@ def _form_method(state: Dict[str, Any], el: Dict[str, Any]) -> str:
 
 
 def _element(state: Dict[str, Any], ref: Any) -> Optional[Dict[str, Any]]:
-    ref = str(ref or "").strip().strip("[]")
+    raw = str(ref or "").strip()
+    m = re.match(r"^\[?(e\d+)\b", raw)
+    target = m.group(1) if m else raw.strip("[]")
     for el in state.get("elements") or []:
-        if el.get("ref") == ref:
+        if el.get("ref") == target:
             return el
     return None
 

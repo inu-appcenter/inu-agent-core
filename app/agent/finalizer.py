@@ -16,7 +16,15 @@ from app.agent.guards import (
 )
 from app.agent.output_guard import PROMPT_LEAK_REFUSAL, contains_prompt_leak, sanitize_user_facing_text
 from app.agent.state import AgentTask
-from app.agent.turn_context import _awaits_go_ahead, _did_work_this_turn, _review_question, _turn_evidence, _user_turn
+from app.agent.turn_context import (
+    _awaits_go_ahead,
+    _did_work_this_turn,
+    _review_question,
+    _turn_auth_blocked,
+    _turn_evidence,
+    _turn_has_only_errors,
+    _user_turn,
+)
 from app.core.config import settings
 from app.core.logging import logger
 from app.llm.schemas import AgentStreamEvent
@@ -38,13 +46,15 @@ def settle_turn_text_plan(task: AgentTask, content: str, streamed_content: bool)
             events.append(AgentStreamEvent(event_type="TOKEN", content=content))
         task.messages.append({"role": "assistant", "content": content})
         if task.plan and any(p.status != "completed" for p in task.plan):
-            declined = (
+            incomplete = (
                 task.declined_turn == _user_turn(task)
                 or _awaits_go_ahead(content)
                 or not _did_work_this_turn(task)
+                or _turn_auth_blocked(task)
+                or _turn_has_only_errors(task)
             )
             for p in task.plan:
-                if not declined:
+                if not incomplete:
                     p.status = "completed"
                 elif p.status == "in_progress":
                     p.status = "pending"

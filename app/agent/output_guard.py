@@ -7,18 +7,28 @@
 import re
 
 INTERNAL_TOOL_RE = re.compile(
-    r"\b(?:"
+    r"(?<![A-Za-z0-9_])(?:"
     r"action_[a-z0-9_]+"
     r"|api_[a-z0-9_]+"
+    r"|manage_agent_[a-z0-9_]+"
     r"|browser_(?:open|click|type|select|read|back|inspect_image)"
     r"|update_plan|request_confirmation|ask_user|discover_tools"
     r"|search_notices|search_knowledge|search_campus_web|lookup_campus_sites|read_site_guide"
     r"|schedule_agent_job|campus_seat_sniper_and_watch|inuai_knowledge_search"
-    r")\b"
+    r")(?![A-Za-z0-9_])"
 )
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^<>|\n]{0,24}\|?>|<\|>")
 _LEAKED_CALL_TEXT_RE = re.compile(r"call:\s*(?:[A-Za-z_]\w*|관련\s*기능)\s*\{[^}]*\}", re.S)
+_THOUGHT_TAG_RE = re.compile(r"<thought>.*?</thought>", re.IGNORECASE | re.S)
+_FENCED_REACT_JSON_RE = re.compile(
+    r"```(?:json)?\s*\{\s*\"thought\"\s*:.*?\}\s*```",
+    re.IGNORECASE | re.S,
+)
+_REACT_JSON_RE = re.compile(
+    r"\{\s*\"thought\"\s*:\s*\"(?:\\.|[^\"\\])*\"\s*,\s*\"(?:tool_calls|action|arguments|final_answer)\"\s*:.*?\}",
+    re.IGNORECASE | re.S,
+)
 _THOUGHT_LINE_RE = re.compile(r"(?:^|\n)\s*:thought\b[^\n]*\n?|^thought\s*\n", re.IGNORECASE)
 _INLINE_THOUGHT_RE = re.compile(r":thought\b", re.IGNORECASE)
 
@@ -46,6 +56,9 @@ def sanitize_user_facing_text(text: str) -> str:
     if not text:
         return ""
     out = _SPECIAL_TOKEN_RE.sub("", text)
+    out = _THOUGHT_TAG_RE.sub("", out)
+    out = _FENCED_REACT_JSON_RE.sub("", out)
+    out = _REACT_JSON_RE.sub("", out)
     out = _THOUGHT_LINE_RE.sub("\n", out)
     out = _INLINE_THOUGHT_RE.sub("", out)
     out = _LEAKED_CALL_TEXT_RE.sub("", out)
