@@ -154,7 +154,7 @@ class ProactiveScheduler:
                 logger.warning(f"[PROACTIVE_SCHED] memory consolidate error ({type(exc).__name__})")
 
         # 6) 커뮤니티 트랙 1 워커 (시간대 가중치 랜덤 슬롯 + 5분 간격 글별 랜덤 지연 댓글)
-        if settings.COMMUNITY_BOT_ENABLED and 8 <= now.hour <= 23:
+        if settings.COMMUNITY_BOT_ENABLED and (8 <= now.hour <= 23 or now.hour <= 1):
             async def _run_community():
                 try:
                     from app.community.schedule_plan import get_or_create_daily_slots

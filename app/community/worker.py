@@ -27,9 +27,9 @@ from app.core.logging import logger
 from app.db.models import CommunityBotLog
 from app.proactive.nudge_guard import KST
 
-BOT_SEED_REPLY_PROBABILITY = 0.30
+BOT_SEED_REPLY_PROBABILITY = 0.50
 ORGANIC_TRAFFIC_DAMPEN_THRESHOLD = 3
-CAMPUS_FACT_MODE_PROBABILITY = 0.65
+CAMPUS_FACT_MODE_PROBABILITY = 0.35
 MAX_REPLY_CANDIDATE_ATTEMPTS = 5
 
 
@@ -159,7 +159,7 @@ async def run_community_post_cycle(
     is_dry = settings.COMMUNITY_BOT_DRY_RUN if dry_run is None else dry_run
     r = rng or random.Random()
 
-    if not force and local.hour < 8:
+    if not force and 2 <= local.hour < 8:
         return {"status": "skipped_quiet_hours"}
 
     if not force:
@@ -305,7 +305,7 @@ async def run_community_reply_cycle(
     is_dry = settings.COMMUNITY_BOT_DRY_RUN if dry_run is None else dry_run
     r = rng or random.Random()
 
-    if not force and local.hour < 8:
+    if not force and 2 <= local.hour < 8:
         return {"status": "skipped_quiet_hours"}
 
     if not force:

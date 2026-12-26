@@ -320,16 +320,40 @@ def test_daily_post_slots_respect_gap_and_day_type():
     weekday = datetime(2026, 12, 28, 9, 0, tzinfo=KST)
     weekend = datetime(2026, 12, 27, 9, 0, tzinfo=KST)
 
-    wd_slots = build_daily_post_slots(weekday, 4, is_off_day=False, rng=random.Random(42))
-    we_slots = build_daily_post_slots(weekend, 4, is_off_day=True, rng=random.Random(42))
+    wd_slots = build_daily_post_slots(weekday, 20, is_off_day=False, rng=random.Random(42))
+    we_slots = build_daily_post_slots(weekend, 20, is_off_day=True, rng=random.Random(42))
 
-    assert 2 <= len(wd_slots) <= 4
-    assert 1 <= len(we_slots) <= 2
+    assert 15 <= len(wd_slots) <= 20
+    assert 10 <= len(we_slots) <= 14
 
     mins = [int(s[:2]) * 60 + int(s[3:]) for s in wd_slots]
     for a, b in zip(mins, mins[1:]):
         assert b - a >= MIN_POST_GAP_MINUTES
-    assert all(8 <= int(s[:2]) <= 23 for s in wd_slots + we_slots)
+    assert all((0 <= int(s[:2]) <= 1 or 8 <= int(s[:2]) <= 23) for s in wd_slots + we_slots)
+
+
+@pytest.mark.asyncio
+async def test_quiet_hours_allow_midnight_to_1am_and_skip_3am():
+    fake_client = AsyncMock()
+    fake_client.get_active_bots.return_value = []
+
+    res_late = await run_community_post_cycle(
+        None,
+        now_kst=datetime(2026, 12, 28, 0, 30, tzinfo=KST),
+        portal_client=fake_client,
+        dry_run=True,
+        force=False,
+    )
+    assert res_late["status"] == "skipped_no_active_bots"
+
+    res_quiet = await run_community_post_cycle(
+        None,
+        now_kst=datetime(2026, 12, 28, 3, 0, tzinfo=KST),
+        portal_client=fake_client,
+        dry_run=True,
+        force=False,
+    )
+    assert res_quiet["status"] == "skipped_quiet_hours"
 
 
 def test_reply_delay_is_deterministic_within_bounds():
