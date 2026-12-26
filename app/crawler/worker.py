@@ -257,6 +257,7 @@ class CrawlerWorker:
             ).all()
             site_counts: Dict[str, int] = {row[0]: int(row[1]) for row in count_rows}
             new_notice_candidates: List[Any] = []
+            campus_map_refresh_needed = False
 
             for item in batch:
                 if self._stop_event.is_set():
@@ -356,6 +357,10 @@ class CrawlerWorker:
                     embedder=self.embedder,
                     now=now,
                 )
+                from app.crawler.campus_map_ingestor import is_official_campus_map_url
+
+                if is_official_campus_map_url(item.canonical_url):
+                    campus_map_refresh_needed = True
 
                 if (not existed_before) or index_result.changed:
                     from app.proactive.crawler_bridge import is_proactive_candidate, is_result_notice_title
@@ -424,6 +429,17 @@ class CrawlerWorker:
                 )
             except Exception as exc:
                 logger.debug(f"[VERIFY_STREAM] worker hook skipped ({type(exc).__name__})")
+
+        if campus_map_refresh_needed:
+            try:
+                from app.crawler.campus_map_ingestor import ingest_official_campus_map
+
+                await ingest_official_campus_map(
+                    self.sessionmaker,
+                    embedder=self.embedder,
+                )
+            except Exception as exc:
+                logger.warning(f"[CAMPUS_MAP_INGEST] worker hook failed ({type(exc).__name__})")
         return processed
 
     async def run(
