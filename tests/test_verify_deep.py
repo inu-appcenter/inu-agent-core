@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -543,3 +544,165 @@ async def test_deep_verify_parses_openai_nested_tool_calls_format():
     assert merged[0].targetId == "61"
     assert merged[0].proposedValue["name"] == "쿱스켓(복지회관점)_생협"
     assert merged[0].evidence.quoteVerified is True
+
+
+def test_deep_verify_config_default_timeout_is_90():
+    cfg = DeepVerifyConfig(enabled=True)
+    assert cfg.timeoutPerItemSeconds == 90.0
+    cfg_max = DeepVerifyConfig(enabled=True, timeoutPerItemSeconds=120.0)
+    assert cfg_max.timeoutPerItemSeconds == 120.0
+
+
+@pytest.mark.asyncio
+async def test_deep_verify_injects_base_pages_context_and_closure_rule():
+    from app.verify.corpus import CorpusPage
+    from datetime import datetime, timezone
+
+    req = _make_req(
+        deepVerify=DeepVerifyConfig(enabled=True, maxItems=1, maxTurnsPerItem=2, includeUnmentionedCurrentItems=True),
+        currentItems=[{"id": "65", "category": "RESTAURANT", "name": "공씨네주먹밥", "locationLabel": "17호관"}],
+    )
+    base_page = [
+        CorpusPage(
+            id=1,
+            canonical_url="https://www.inu.ac.kr/inu/642/subview.do",
+            path_key="/inu/642/subview.do",
+            host="www.inu.ac.kr",
+            title="편의/복지",
+            body_text="17호관 학생회관 식당: 토마토도시락, 고집",
+            content_hash="h642",
+            crawled_at=datetime.now(timezone.utc),
+            published_at=None,
+            source_role="SOURCE",
+        )
+    ]
+
+    captured = {}
+
+    async def fake_llm(messages, tools):
+        captured["system"] = messages[0]["content"]
+        captured["user"] = messages[1]["content"]
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "t1",
+                    "name": "submit_verdict",
+                    "arguments": {
+                        "action": "ARCHIVE",
+                        "quote": "17호관 학생회관 식당: 토마토도시락, 고집",
+                        "sourceUrl": "https://www.inu.ac.kr/inu/642/subview.do",
+                        "reason": "17호관 공식 목록에 공씨네주먹밥이 없음",
+                        "confidence": "HIGH",
+                    },
+                }
+            ],
+            "raw_message": {"role": "assistant", "content": None},
+        }
+
+    merged = await run_deep_verification(
+        [],
+        base_page,
+        req,
+        approved_hosts=set(),
+        tool_llm_fn=fake_llm,
+    )
+    assert "폐점·이전 확인 규칙" in captured["system"]
+    assert "참고 공식 기준 페이지" in captured["user"]
+    assert "17호관 학생회관 식당: 토마토도시락, 고집" in captured["user"]
+    assert len(merged) == 1
+    assert merged[0].action == "ARCHIVE"
+    assert merged[0].targetId == "65"
+
+
+@pytest.mark.asyncio
+async def test_runner_entity_driven_loads_base_pages_and_discovers_create(monkeypatch):
+    from datetime import datetime, timezone
+    from app.verify import runner
+    from app.verify.corpus import CorpusPage
+    from app.verify.schemas import SourceSpec
+
+    page = CorpusPage(
+        id=1,
+        canonical_url="https://www.inu.ac.kr/inu/642/subview.do",
+        path_key="/inu/642/subview.do",
+        host="www.inu.ac.kr",
+        title="편의/복지",
+        body_text="11호관 복지회관 1층 신규카페 오픈",
+        content_hash="h642",
+        crawled_at=datetime.now(timezone.utc),
+        published_at=None,
+        source_role="SOURCE",
+    )
+
+    monkeypatch.setattr(runner, "fetch_corpus_pages_multi", AsyncMock(return_value=[page]))
+    monkeypatch.setattr(runner, "_save_job_status", AsyncMock())
+    monkeypatch.setattr(runner, "post_callback", AsyncMock())
+
+    req = VerifyJobRequest(
+        jobId="job-entity-create",
+        domain="CAMPUS_MAP",
+        strategy="ENTITY_DRIVEN",
+        mode="BOTH",
+        callbackUrl="https://portal-dev.inuappcenter.kr/internal/data-proposals/callback",
+        sources=[SourceSpec(pathPatterns=["%/inu/642/subview.do"], maxPages=1)],
+        itemSchema={
+            "type": "object",
+            "required": ["name", "locationLabel"],
+            "properties": {
+                "name": {"type": "string"},
+                "locationLabel": {"type": "string"},
+                "roomNumber": {"type": ["string", "null"]},
+                "recommendation": {"type": "string"},
+            },
+        },
+        instructions="검증",
+        currentItems=[{"id": "65", "name": "공씨네주먹밥", "locationLabel": "17호관"}],
+    )
+
+    async def fake_tool_llm(messages, tools):
+        return {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "t1",
+                    "name": "submit_verdict",
+                    "arguments": {
+                        "action": "ARCHIVE",
+                        "quote": "11호관 복지회관 1층 신규카페 오픈",
+                        "sourceUrl": "https://www.inu.ac.kr/inu/642/subview.do",
+                        "reason": "목록 미등재",
+                        "confidence": "HIGH",
+                    },
+                }
+            ],
+            "raw_message": {"role": "assistant", "content": None},
+        }
+
+    async def fake_llm(system_prompt, user_prompt):
+        return json.dumps(
+            {
+                "proposals": [
+                    {
+                        "action": "CREATE",
+                        "targetId": None,
+                        "pageIndex": 0,
+                        "proposedValue": {"name": "신규카페", "locationLabel": "11호관 복지회관 1층"},
+                        "quote": "11호관 복지회관 1층 신규카페 오픈",
+                        "reason": "신규 매장",
+                        "confidence": "HIGH",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    payload = await runner.execute_verify_job(
+        req,
+        session_override=object(),
+        llm_fn=fake_llm,
+        tool_llm_fn=fake_tool_llm,
+    )
+    assert payload.status == "COMPLETED"
+    actions = {p.action for p in payload.proposals}
+    assert actions == {"ARCHIVE", "CREATE"}

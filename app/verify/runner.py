@@ -19,9 +19,9 @@ from app.verify.schemas import VerifyCallbackPayload, VerifyJobRequest
 from app.verify.validator import validate_candidates
 
 JOB_TIMEOUT_SECONDS = 130.0
-_MAX_JOB_TIMEOUT_SECONDS = 900.0
+_MAX_JOB_TIMEOUT_SECONDS = 1200.0
 _MAX_CONCURRENT_JOBS = 4
-_LOCK_TTL_SECONDS = 960
+_LOCK_TTL_SECONDS = 1260
 _STATUS_TTL_SECONDS = 3600
 _CALLBACK_MAX_RETRIES = 3
 _CALLBACK_BASE_DELAY_SECONDS = 1.0
@@ -154,6 +154,30 @@ async def execute_verify_job(
     """단일 검증 잡을 실행하고 결과를 콜백으로 전송한다."""
     async def _execute_with_session(session: Any, sessionmaker: Any = None) -> VerifyCallbackPayload:
         if req.strategy == "ENTITY_DRIVEN":
+            base_pages = []
+            resolved_sources = req.resolved_sources()
+            if resolved_sources:
+                try:
+                    if session is not None:
+                        raw_pages = (
+                            await fetch_corpus_pages_multi(session, resolved_sources, search_fn=search_fn)
+                            if search_fn is not None
+                            else await fetch_corpus_pages_multi(session, resolved_sources)
+                        )
+                    elif sessionmaker is not None:
+                        async with sessionmaker() as src_session:
+                            raw_pages = (
+                                await fetch_corpus_pages_multi(src_session, resolved_sources, search_fn=search_fn)
+                                if search_fn is not None
+                                else await fetch_corpus_pages_multi(src_session, resolved_sources)
+                            )
+                    else:
+                        raw_pages = []
+                    base_pages = select_prompt_pages(raw_pages)
+                except Exception as exc:
+                    logger.warning(f"[VERIFY_JOB] job={req.jobId} base_pages load failed: {type(exc).__name__}")
+                    base_pages = []
+
             deep_cfg = req.deepVerify
             if deep_cfg is None or not deep_cfg.enabled:
                 from app.verify.schemas import DeepVerifyConfig
@@ -162,14 +186,14 @@ async def execute_verify_job(
                     enabled=True,
                     maxItems=min(len(req.currentItems), 100),
                     maxTurnsPerItem=5,
-                    timeoutPerItemSeconds=30.0,
+                    timeoutPerItemSeconds=90.0,
                     includeUnmentionedCurrentItems=True,
                     allowBrowserFallback=False,
                 )
             entity_req = req.model_copy(update={"deepVerify": deep_cfg})
             proposals = await run_deep_verification(
                 [],
-                [],
+                base_pages,
                 entity_req,
                 session=session,
                 sessionmaker=sessionmaker,
@@ -177,6 +201,25 @@ async def execute_verify_job(
                 search_fn=search_fn,
                 fetch_fn=fetch_fn,
             )
+
+            if base_pages and req.mode in ("DISCOVER", "BOTH"):
+                try:
+                    discover_req = req.model_copy(update={"mode": "DISCOVER", "strategy": "CORPUS_SOURCE"})
+                    discover_candidates = await extract_proposals(base_pages, discover_req, llm_fn=llm_fn)
+                    discovered = [
+                        p for p in validate_candidates(discover_candidates, base_pages, discover_req)
+                        if p.action == "CREATE"
+                    ]
+                    seen_keys = {p.dedupKey for p in proposals}
+                    for prop in discovered:
+                        if prop.dedupKey not in seen_keys:
+                            seen_keys.add(prop.dedupKey)
+                            proposals.append(prop)
+                    if discovered:
+                        logger.info(f"[VERIFY_JOB] job={req.jobId} entity_driven discover_create={len(discovered)}")
+                except Exception as exc:
+                    logger.warning(f"[VERIFY_JOB] job={req.jobId} discover pass failed: {type(exc).__name__}")
+
             return VerifyCallbackPayload(
                 jobId=req.jobId,
                 domain=req.domain,
