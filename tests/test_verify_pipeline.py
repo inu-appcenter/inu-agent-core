@@ -552,3 +552,37 @@ async def test_fetch_corpus_blank_search_queries_falls_back_to_path_patterns():
     pages = await fetch_corpus_pages_multi(_FakeSession([p1]), [spec])
     assert [p.id for p in pages] == [1]
     assert pages[0].source_role == "REFERENCE"
+
+
+def test_validator_preserves_and_truncates_uncertainty_note():
+    page = _make_page(1, "https://www.inu.ac.kr/inu/642/subview.do", "www.inu.ac.kr", "h1", "학생식당 | 복지회관 1층")
+    pages = deduplicate_pages([page])
+    req = _make_req(mode="DISCOVER")
+    long_note = "확인 필요 " * 120
+    candidates = [
+        {
+            "action": "CREATE",
+            "targetId": None,
+            "pageIndex": 0,
+            "proposedValue": {"name": "학생식당", "locationLabel": "복지회관 1층", "roomNumber": None, "phone": None},
+            "quote": "학생식당 | 복지회관 1층",
+            "reason": "신규 확인",
+            "uncertaintyNote": long_note,
+            "confidence": "MEDIUM",
+        },
+        {
+            "action": "CREATE",
+            "targetId": None,
+            "pageIndex": 0,
+            "proposedValue": {"name": "학생식당2", "locationLabel": "복지회관 2층", "roomNumber": None, "phone": None},
+            "quote": "학생식당 | 복지회관 1층",
+            "reason": "신규 확인",
+            "uncertaintyNote": "   ",
+            "confidence": "HIGH",
+        },
+    ]
+    out = validate_candidates(candidates, pages, req)
+    assert len(out) == 2
+    assert out[0].uncertaintyNote is not None
+    assert len(out[0].uncertaintyNote) == 500
+    assert out[1].uncertaintyNote is None

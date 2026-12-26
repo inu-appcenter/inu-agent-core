@@ -97,10 +97,12 @@ class VerifyProposal(BaseModel):
     proposedValue: Optional[Dict[str, Any]] = None
     evidence: VerifyEvidence
     reason: str
+    uncertaintyNote: Optional[str] = Field(default=None, max_length=500)
     confidence: Literal["HIGH", "MEDIUM", "LOW"] = "MEDIUM"
     dedupKey: str
     deepVerified: bool = False
     deepTraceSteps: int = 0
+    deepTrace: List[str] = Field(default_factory=list, max_length=10)
 
 
 class VerifyCallbackPayload(BaseModel):

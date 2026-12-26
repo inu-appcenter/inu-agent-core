@@ -60,6 +60,7 @@ def _envelope_schema(item_schema: Dict[str, Any]) -> Dict[str, Any]:
                         "proposedValue": item_schema,
                         "quote": {"type": "string"},
                         "reason": {"type": "string"},
+                        "uncertaintyNote": {"type": ["string", "null"]},
                         "confidence": {"type": "string", "enum": ["HIGH", "MEDIUM", "LOW"]},
                     },
                 },
@@ -138,7 +139,8 @@ def build_messages(
         "- pageIndex는 근거를 발췌한 [PAGE index=N role=... published_at=...]의 N입니다.\n"
         "- role=REFERENCE는 공식 기준 안내 페이지, role=SEARCH는 검색으로 추가 수집된 공지/문서입니다. 충돌 시 더 최신 published_at 근거를 우선 검토하고 사유에 날짜를 적으세요.\n"
         "- quote는 반드시 해당 페이지 body 안에 존재하는 원문 한 줄을 오탈자·생략·요약 없이 그대로 복사하세요.\n"
-        "- 출력 형식 예시: {\"proposals\":[{\"action\":\"UPDATE\",\"targetId\":\"53\",\"pageIndex\":0,\"proposedValue\":{...},\"quote\":\"원문 한 줄 그대로\",\"reason\":\"변경 사유\",\"confidence\":\"HIGH\"}]}\n"
+        "- reason에는 변경·신규·유지 판단의 핵심 근거를 1~2문장으로 적고, 애매하거나 관리자가 직접 확인해야 할 지점이 있을 때만 uncertaintyNote에 적으세요(확실하면 null).\n"
+        "- 출력 형식 예시: {\"proposals\":[{\"action\":\"UPDATE\",\"targetId\":\"53\",\"pageIndex\":0,\"proposedValue\":{...},\"quote\":\"원문 한 줄 그대로\",\"reason\":\"변경 사유\",\"uncertaintyNote\":null,\"confidence\":\"HIGH\"}]}\n"
         "- 변경 사항이 없으면 {\"proposals\": []}를 반환하세요.",
     ]
     if retry_feedback:

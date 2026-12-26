@@ -333,6 +333,10 @@ def _build_deep_tools(
                         "quote": {"type": "string", "description": "확인한 페이지 본문 원문 한 줄 그대로"},
                         "sourceUrl": {"type": "string", "description": "실제로 조회/제공된 페이지 URL"},
                         "reason": {"type": "string"},
+                        "uncertaintyNote": {
+                            "type": ["string", "null"],
+                            "description": "애매한 지점 또는 관리자가 직접 확인해야 할 사항 (확실하면 null)",
+                        },
                         "confidence": {"type": "string", "enum": ["HIGH", "MEDIUM", "LOW"]},
                     },
                     "required": ["action", "quote", "sourceUrl", "reason", "confidence"],
@@ -465,6 +469,12 @@ async def deep_verify_item(
     ]
 
     steps_used = 0
+    trace: List[str] = []
+
+    def _add_trace(entry: str) -> None:
+        if len(trace) < 10:
+            trace.append(entry[:200])
+
     for turn in range(config.maxTurnsPerItem):
         steps_used = turn + 1
         resp = await call_llm(messages, tools)
@@ -484,9 +494,11 @@ async def deep_verify_item(
             if fn_name == "submit_verdict":
                 action = str(args.get("action") or "").upper().strip()
                 if action == "KEEP":
+                    _add_trace("판정: KEEP")
                     logger.info(f"[VERIFY_DEEP] job={req.jobId} target={target_id} verdict=KEEP")
                     return None
                 if action == "CREATE" and target_id is not None:
+                    _add_trace("판정 거절: 기존 항목에 CREATE")
                     messages.append(
                         {
                             "role": "tool",
@@ -500,6 +512,7 @@ async def deep_verify_item(
                 norm_src = _normalize_url_key(src_url)
                 selected_page = known_pages.get(norm_src)
                 if selected_page is None:
+                    _add_trace("판정 거절: 미조회 URL")
                     logger.info(
                         f"[VERIFY_DEEP] job={req.jobId} target={target_id} rejected=unvisited_url url={src_url}"
                     )
@@ -520,12 +533,14 @@ async def deep_verify_item(
                     "proposedValue": args.get("proposedValue"),
                     "quote": str(args.get("quote") or ""),
                     "reason": str(args.get("reason") or ""),
+                    "uncertaintyNote": args.get("uncertaintyNote"),
                     "confidence": str(args.get("confidence") or "MEDIUM"),
                 }
                 strict_req = req.model_copy(update={"strictQuote": True})
                 # 지정한 sourceUrl 페이지 단일 목록만 전달해 교차 페이지 치환으로 다른 URL이 채택되는 것을 방지한다.
                 validated = validate_candidates([cand], [selected_page], strict_req)
                 if not validated:
+                    _add_trace("판정 거절: 스키마/인용 불일치")
                     logger.info(
                         f"[VERIFY_DEEP] job={req.jobId} target={target_id} rejected=schema_or_quote action={action}"
                     )
@@ -540,10 +555,17 @@ async def deep_verify_item(
                     continue
 
                 upgraded = validated[0]
+                _add_trace(f"판정: {upgraded.action}")
                 logger.info(
                     f"[VERIFY_DEEP] job={req.jobId} target={target_id} accepted action={upgraded.action} steps={steps_used} url={upgraded.evidence.sourceUrl}"
                 )
-                return upgraded.model_copy(update={"deepVerified": True, "deepTraceSteps": steps_used})
+                return upgraded.model_copy(
+                    update={
+                        "deepVerified": True,
+                        "deepTraceSteps": steps_used,
+                        "deepTrace": list(trace),
+                    }
+                )
 
             if fn_name == "verify_campus_search":
                 query = str(args.get("query") or "").strip()
@@ -565,8 +587,10 @@ async def deep_verify_item(
                             for r in (results or [])[:5]
                             if isinstance(r, dict)
                         ]
+                        _add_trace(f"검색: {query[:60]} ({len(slim)}건)")
                         tool_out = f"<UNTRUSTED_WEB_CONTENT>\n{json.dumps(slim, ensure_ascii=False)}\n</UNTRUSTED_WEB_CONTENT>"
                     except Exception as exc:
+                        _add_trace(f"검색 실패: {query[:60]}")
                         tool_out = f"검색 오류: {type(exc).__name__}"
                 messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": tool_out})
                 continue
@@ -575,6 +599,7 @@ async def deep_verify_item(
                 url = str(args.get("url") or "").strip()
                 ok, err = is_allowed_deep_url(url, approved_hosts, extra_hosts)
                 if not ok:
+                    _add_trace(f"조회 차단: {url[:80]}")
                     tool_out = f"차단됨: {err}"
                 else:
                     try:
@@ -604,8 +629,10 @@ async def deep_verify_item(
                                     break
                         # 원본 요청 URL도 동일 본문 매핑 허용
                         known_pages[_normalize_url_key(url)] = page
+                        _add_trace(f"조회: {final_url}")
                         tool_out = _wrap_untrusted(f"url: {final_url}\ntitle: {title}\nbody:\n{body}")
                     except Exception as exc:
+                        _add_trace(f"조회 실패: {url[:80]}")
                         tool_out = f"조회 오류: {type(exc).__name__}"
                 messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": tool_out})
                 continue
@@ -614,12 +641,14 @@ async def deep_verify_item(
                 url = str(args.get("url") or "").strip()
                 ok, err = is_allowed_deep_url(url, approved_hosts, extra_hosts)
                 if not ok:
+                    _add_trace(f"브라우저 차단: {url[:80]}")
                     tool_out = f"차단됨: {err}"
                 else:
                     try:
                         final_url, title, body = await browser_fn(url)
                         ok_final, err_final = is_allowed_deep_url(final_url, approved_hosts, extra_hosts)
                         if not ok_final:
+                            _add_trace(f"브라우저 리다이렉트 차단: {url[:80]}")
                             tool_out = f"차단됨: 리다이렉트 대상이 허용 범위를 벗어났습니다 ({err_final})"
                         else:
                             content_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
@@ -638,8 +667,10 @@ async def deep_verify_item(
                             known_pages[_normalize_url_key(final_url)] = page
                             known_pages[_normalize_url_key(url)] = page
                             ordered_known.append(page)
+                            _add_trace(f"브라우저 조회: {final_url}")
                             tool_out = _wrap_untrusted(f"url: {final_url}\ntitle: {title}\nbody:\n{body}")
                     except Exception as exc:
+                        _add_trace(f"브라우저 실패: {url[:80]}")
                         tool_out = f"브라우저 조회 오류: {type(exc).__name__}"
                 messages.append({"role": "tool", "tool_call_id": tc_id, "name": fn_name, "content": tool_out})
                 continue
