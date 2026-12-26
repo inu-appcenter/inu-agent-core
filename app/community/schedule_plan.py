@@ -12,13 +12,14 @@ from app.proactive.nudge_guard import KST
 
 # 시간대 버킷: (시작시, 종료시(포함), 가중치)
 HOURLY_WEIGHT_BUCKETS: Tuple[Tuple[int, int, float], ...] = (
-    (8, 10, 0.15),   # 통학·1교시
-    (11, 13, 0.30),  # 점심·학식 피크
+    (0, 1, 0.08),    # 새벽 야행성 잡담
+    (8, 10, 0.12),   # 통학·아침
+    (11, 13, 0.25),  # 점심·학식 피크
     (14, 17, 0.20),  # 오후 공강·수업
     (18, 23, 0.35),  # 저녁·도서관·기숙사 피크
 )
 
-MIN_POST_GAP_MINUTES = 90
+MIN_POST_GAP_MINUTES = 20
 MIN_REPLY_DELAY_MINUTES = 8
 MAX_REPLY_DELAY_MINUTES = 47
 _REDIS_TTL_SECONDS = 30 * 3600
@@ -52,14 +53,16 @@ def build_daily_post_slots(
     r = rng if rng is not None else random.Random(seed_int)
 
     if off_day:
-        low, high = 1, max(1, min(2, max_daily_limit))
+        low = max(1, int(max_daily_limit * 0.50))
+        high = max(low, int(max_daily_limit * 0.70))
     else:
-        low, high = min(2, max_daily_limit), max(2, max_daily_limit)
+        low = max(1, int(max_daily_limit * 0.75))
+        high = max(low, max_daily_limit)
     target_count = r.randint(low, high)
 
     weights = [w for _, _, w in HOURLY_WEIGHT_BUCKETS]
     chosen_minutes: List[int] = []
-    for _ in range(target_count * 25):
+    for _ in range(target_count * 40):
         if len(chosen_minutes) >= target_count:
             break
         start_h, end_h, _ = r.choices(HOURLY_WEIGHT_BUCKETS, weights=weights, k=1)[0]
