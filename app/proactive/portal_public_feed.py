@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -321,3 +322,69 @@ async def get_recent_council_notices(
     if raw_items:
         await _cache_set(cache_key, raw_items, _TTL_COUNCIL)
     return [RawNotice(**row) for row in raw_items]
+
+
+_DATE_PARSE_RE = re.compile(r"(\d{4})\D+(\d{1,2})\D+(\d{1,2})")
+
+
+def _parse_notice_date(raw: str) -> Optional[datetime]:
+    m = _DATE_PARSE_RE.search(raw or "")
+    if not m:
+        return None
+    try:
+        return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=KST)
+    except ValueError:
+        return None
+
+
+async def get_recent_portal_notices(
+    limit: int = 12,
+    days: int = 10,
+    now_kst: Optional[datetime] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> List[Dict[str, str]]:
+    """포털 학교 공지 최신 목록(/api/notices)을 Redis 캐시로 조회하고 기준일·days 필터를 적용한다."""
+    local = now_kst or datetime.now(KST)
+    local = local.astimezone(KST) if local.tzinfo else local.replace(tzinfo=KST)
+    cache_key = f"proactive:portal:notices:raw:{local.date().isoformat()}"
+    cached = await _cache_get(cache_key)
+
+    if isinstance(cached, list):
+        raw_items = cached
+    else:
+        data = await _fetch_json(
+            "/api/notices",
+            params={"sort": "date", "page": 1},
+            http_client=http_client,
+        )
+        rows = data.get("contents") if isinstance(data, dict) else data
+        if not isinstance(rows, list):
+            return []
+
+        raw_items = []
+        seen_titles: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            title = str(row.get("title") or "").strip()
+            if not title or title in seen_titles:
+                continue
+            raw_date = str(row.get("createDate") or row.get("date") or "").strip()
+            parsed_dt = _parse_notice_date(raw_date)
+            if parsed_dt is None:
+                continue
+            seen_titles.add(title)
+            raw_items.append(
+                {
+                    "id": str(row.get("id") or ""),
+                    "category": str(row.get("category") or "").strip(),
+                    "title": title[:140],
+                    "createDate": parsed_dt.date().isoformat(),
+                }
+            )
+        if raw_items:
+            await _cache_set(cache_key, raw_items, _TTL_COUNCIL)
+
+    cutoff_iso = (local.date() - timedelta(days=days)).isoformat()
+    filtered = [item for item in raw_items if str(item.get("createDate") or "") >= cutoff_iso]
+    return filtered[:limit]

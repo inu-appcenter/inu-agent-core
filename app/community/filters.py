@@ -26,6 +26,8 @@ _PROFANITY_RE = re.compile(
 _HALLUCINATED_FIELD_STATE_RE = re.compile(
     r"(줄\s*(?:좀\s*)?(?:길|있|짧)|웨이팅|자리\s*(?:거의\s*)?(?:다\s*찼|없네|꽉\s*찼|널널|많이\s*남)|먹을\s*만해|존맛|노맛|맛있더라|맛없더라|휴강|단수|정전)"
 )
+_NONEXISTENT_FACILITY_RE = re.compile(r"((?:[4-9]|[1-9]\d+)\s*긱|제\s*(?:[4-9]|[1-9]\d+)\s*기숙사)")
+_TOKEN_RE = re.compile(r"[가-힣A-Za-z0-9]{2,}")
 
 BANNED_AI_PHRASES = (
     "안녕하세요",
@@ -70,6 +72,18 @@ BANNED_FACT_WORDS = (
 )
 
 
+def _is_title_content_redundant(title: str, content: str) -> bool:
+    if content.strip() == "ㅈㄱㄴ":
+        return False
+    if len(content.strip()) > 32:
+        return False
+    title_tokens = _TOKEN_RE.findall(title)
+    if len(title_tokens) < 3:
+        return False
+    matched = sum(1 for tok in title_tokens if tok in content)
+    return (matched / len(title_tokens)) >= 0.75
+
+
 def inspect_post(category: str, title: str, content: str) -> List[str]:
     """생성된 게시글의 하드 필터 위반 사유 목록을 반환한다."""
     issues: List[str] = []
@@ -83,6 +97,10 @@ def inspect_post(category: str, title: str, content: str) -> List[str]:
             issues.append(f"ㅈㄱㄴ 제목 길이 부족({len(title)}자)")
     elif not (14 <= len(content) <= 140):
         issues.append(f"본문 길이({len(content)}자)")
+    if _NONEXISTENT_FACILITY_RE.search(combined):
+        issues.append("존재하지 않는 시설명(인천대 생활원은 1~3기숙사만 존재)")
+    if _is_title_content_redundant(title, content):
+        issues.append("제목-본문 동어반복")
     for phrase in BANNED_AI_PHRASES:
         if phrase in combined:
             issues.append(f"금지 표현({phrase})")
@@ -122,6 +140,8 @@ def inspect_reply(should_reply: bool, reply: str, *, check_field_hallucination: 
             issues.append(f"금지 표현({phrase})")
     if _PROFANITY_RE.search(reply):
         issues.append("비속어 포함")
+    if _NONEXISTENT_FACILITY_RE.search(reply):
+        issues.append("존재하지 않는 시설명(인천대 생활원은 1~3기숙사만 존재)")
     if check_field_hallucination and _HALLUCINATED_FIELD_STATE_RE.search(reply):
         issues.append("현장 혼잡도/맛 환각")
     if _EMOJI_RE.search(reply):
