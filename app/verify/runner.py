@@ -19,9 +19,9 @@ from app.verify.schemas import VerifyCallbackPayload, VerifyJobRequest
 from app.verify.validator import validate_candidates
 
 JOB_TIMEOUT_SECONDS = 130.0
-_MAX_JOB_TIMEOUT_SECONDS = 300.0
+_MAX_JOB_TIMEOUT_SECONDS = 900.0
 _MAX_CONCURRENT_JOBS = 4
-_LOCK_TTL_SECONDS = 360
+_LOCK_TTL_SECONDS = 960
 _STATUS_TTL_SECONDS = 3600
 _CALLBACK_MAX_RETRIES = 3
 _CALLBACK_BASE_DELAY_SECONDS = 1.0
@@ -152,7 +152,7 @@ async def execute_verify_job(
     fetch_fn: Optional[FetchFn] = None,
 ) -> VerifyCallbackPayload:
     """단일 검증 잡을 실행하고 결과를 콜백으로 전송한다."""
-    async def _execute_with_session(session: Any) -> VerifyCallbackPayload:
+    async def _execute_with_session(session: Any, sessionmaker: Any = None) -> VerifyCallbackPayload:
         if req.strategy == "ENTITY_DRIVEN":
             deep_cfg = req.deepVerify
             if deep_cfg is None or not deep_cfg.enabled:
@@ -160,9 +160,9 @@ async def execute_verify_job(
 
                 deep_cfg = DeepVerifyConfig(
                     enabled=True,
-                    maxItems=min(len(req.currentItems), 20),
-                    maxTurnsPerItem=3,
-                    timeoutPerItemSeconds=20.0,
+                    maxItems=min(len(req.currentItems), 100),
+                    maxTurnsPerItem=5,
+                    timeoutPerItemSeconds=30.0,
                     includeUnmentionedCurrentItems=True,
                     allowBrowserFallback=False,
                 )
@@ -172,6 +172,7 @@ async def execute_verify_job(
                 [],
                 entity_req,
                 session=session,
+                sessionmaker=sessionmaker,
                 tool_llm_fn=tool_llm_fn,
                 search_fn=search_fn,
                 fetch_fn=fetch_fn,
@@ -217,6 +218,7 @@ async def execute_verify_job(
                 pages,
                 req,
                 session=session,
+                sessionmaker=sessionmaker,
                 tool_llm_fn=tool_llm_fn,
                 search_fn=search_fn,
                 fetch_fn=fetch_fn,
@@ -231,12 +233,14 @@ async def execute_verify_job(
 
     async def _run() -> VerifyCallbackPayload:
         if session_override is not None:
-            return await _execute_with_session(session_override)
+            return await _execute_with_session(session_override, sessionmaker=None)
         sm = get_sessionmaker()
         if sm is None:
             raise RuntimeError("DATABASE_URL이 설정되지 않았습니다.")
+        if req.strategy == "ENTITY_DRIVEN":
+            return await _execute_with_session(None, sessionmaker=sm)
         async with sm() as session:
-            return await _execute_with_session(session)
+            return await _execute_with_session(session, sessionmaker=sm)
 
     timeout_seconds = JOB_TIMEOUT_SECONDS
     if req.deepVerify is not None and req.deepVerify.enabled:

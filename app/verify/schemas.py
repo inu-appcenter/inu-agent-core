@@ -41,9 +41,9 @@ class DeepVerifyConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     enabled: bool = False
-    maxItems: int = Field(default=3, ge=1, le=20)
-    maxTurnsPerItem: int = Field(default=3, ge=1, le=5)
-    timeoutPerItemSeconds: float = Field(default=20.0, ge=5.0, le=45.0)
+    maxItems: int = Field(default=3, ge=1, le=100)
+    maxTurnsPerItem: int = Field(default=5, ge=1, le=8)
+    timeoutPerItemSeconds: float = Field(default=30.0, ge=5.0, le=60.0)
     includeUnmentionedCurrentItems: bool = True
     allowBrowserFallback: bool = False
     extraAllowedHosts: List[str] = Field(default_factory=list, max_length=20)
