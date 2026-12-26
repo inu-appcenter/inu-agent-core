@@ -19,32 +19,58 @@ from app.proactive.nudge_guard import KST
 BOT_SEED_REPLY_PROBABILITY = 0.30
 
 
-async def _count_today_logs(session: AsyncSession, action_type: str, now_kst: datetime) -> int:
-    local = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
-    start_of_day = local.replace(hour=0, minute=0, second=0, microsecond=0)
-    cnt = (
-        await session.execute(
-            select(func.count(CommunityBotLog.id))
-            .where(CommunityBotLog.action_type == action_type)
-            .where(CommunityBotLog.created_at >= start_of_day)
-        )
-    ).scalar_one()
-    return int(cnt or 0)
+async def _count_today_logs(session: Optional[AsyncSession], action_type: str, now_kst: datetime) -> int:
+    if session is None:
+        return 0
+    try:
+        local = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
+        start_of_day = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        cnt = (
+            await session.execute(
+                select(func.count(CommunityBotLog.id))
+                .where(CommunityBotLog.action_type == action_type)
+                .where(CommunityBotLog.created_at >= start_of_day)
+            )
+        ).scalar_one()
+        return int(cnt or 0)
+    except Exception as exc:
+        logger.debug(f"[COMMUNITY_BOT] count logs fallback ({type(exc).__name__})")
+        return 0
 
 
-async def _load_recent_post_embeddings(session: AsyncSession, now_kst: datetime, days: int = 14) -> List[List[float]]:
-    cutoff = now_kst - timedelta(days=days)
-    rows = (
-        await session.execute(
-            select(CommunityBotLog.embedding_json)
-            .where(CommunityBotLog.action_type == "post")
-            .where(CommunityBotLog.created_at >= cutoff)
-            .where(CommunityBotLog.embedding_json.is_not(None))
-            .order_by(CommunityBotLog.created_at.desc())
-            .limit(40)
-        )
-    ).scalars().all()
-    return [r for r in rows if isinstance(r, list) and r]
+async def _load_recent_post_embeddings(session: Optional[AsyncSession], now_kst: datetime, days: int = 14) -> List[List[float]]:
+    if session is None:
+        return []
+    try:
+        cutoff = now_kst - timedelta(days=days)
+        rows = (
+            await session.execute(
+                select(CommunityBotLog.embedding_json)
+                .where(CommunityBotLog.action_type == "post")
+                .where(CommunityBotLog.created_at >= cutoff)
+                .where(CommunityBotLog.embedding_json.is_not(None))
+                .order_by(CommunityBotLog.created_at.desc())
+                .limit(40)
+            )
+        ).scalars().all()
+        return [r for r in rows if isinstance(r, list) and r]
+    except Exception as exc:
+        logger.debug(f"[COMMUNITY_BOT] load embeddings fallback ({type(exc).__name__})")
+        return []
+
+
+async def _safe_record_log(session: Optional[AsyncSession], row: CommunityBotLog) -> None:
+    if session is None:
+        return
+    try:
+        session.add(row)
+        await session.commit()
+    except Exception as exc:
+        logger.warning(f"[COMMUNITY_BOT] log write skipped ({type(exc).__name__})")
+        try:
+            await session.rollback()
+        except Exception:
+            pass
 
 
 def _choose_bot_for_seed(bots: List[Dict[str, Any]], seed: CommunitySeed, rng: random.Random) -> Optional[Dict[str, Any]]:
@@ -66,20 +92,22 @@ def _select_reply_target(
     bots: List[Dict[str, Any]],
     now_kst: datetime,
     rng: random.Random,
+    *,
+    force: bool = False,
 ) -> Optional[tuple[Dict[str, Any], Dict[str, Any]]]:
     eligible_bots = [
         b for b in bots
-        if int(b.get("todayReplyCount") or 0) < int(b.get("dailyReplyLimit") or 0)
+        if force or int(b.get("todayReplyCount") or 0) < int(b.get("dailyReplyLimit") or 0)
     ]
     if not eligible_bots:
         return None
 
     local = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
     for cand in candidates:
-        if int(cand.get("botReplyCount") or 0) > 0:
+        if not force and int(cand.get("botReplyCount") or 0) > 0:
             continue
         created_raw = str(cand.get("createdAt") or "").strip()
-        if created_raw:
+        if created_raw and not force:
             try:
                 created_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
                 if created_dt.tzinfo is None:
@@ -93,7 +121,7 @@ def _select_reply_target(
         author_is_bot = bool(cand.get("authorIsBot"))
         author_code = cand.get("authorBotCode")
         if author_is_bot:
-            if rng.random() > BOT_SEED_REPLY_PROBABILITY:
+            if not force and rng.random() > BOT_SEED_REPLY_PROBABILITY:
                 continue
             pool = [
                 b for b in eligible_bots
@@ -109,13 +137,14 @@ def _select_reply_target(
 
 
 async def run_community_post_cycle(
-    session: AsyncSession,
+    session: Optional[AsyncSession],
     now_kst: Optional[datetime] = None,
     *,
     portal_client: Optional[PortalCommunityClient] = None,
     llm_fn: ChatLLMFn = default_chat_llm,
     embed_fn: EmbedFn = default_embed_fn,
     dry_run: Optional[bool] = None,
+    force: bool = False,
     rng: Optional[random.Random] = None,
 ) -> Dict[str, Any]:
     local = now_kst or datetime.now(KST)
@@ -123,25 +152,31 @@ async def run_community_post_cycle(
     is_dry = settings.COMMUNITY_BOT_DRY_RUN if dry_run is None else dry_run
     r = rng or random.Random()
 
-    if local.hour < 8:
+    if not force and local.hour < 8:
         return {"status": "skipped_quiet_hours"}
 
-    today_count = await _count_today_logs(session, "post", local)
-    if today_count >= int(settings.COMMUNITY_BOT_DAILY_POST_LIMIT):
-        return {"status": "skipped_daily_limit", "today": today_count}
+    if not force:
+        today_count = await _count_today_logs(session, "post", local)
+        if today_count >= int(settings.COMMUNITY_BOT_DAILY_POST_LIMIT):
+            return {"status": "skipped_daily_limit", "today": today_count}
 
     client = portal_client or PortalCommunityClient()
     bots = await client.get_active_bots()
     if not bots:
         return {"status": "skipped_no_active_bots"}
 
-    cooldown_keys = await load_recent_seed_keys(session, local)
+    cooldown_keys = set()
+    if session is not None and not force:
+        try:
+            cooldown_keys = await load_recent_seed_keys(session, local)
+        except Exception:
+            cooldown_keys = set()
     candidates = await collect_live_seeds(session, local)
     seed = pick_weighted_seed(candidates, cooldown_keys, local, rng=r)
     if seed is None:
         return {"status": "skipped_no_seed"}
 
-    bot = _choose_bot_for_seed(bots, seed, r)
+    bot = r.choice(bots) if force else _choose_bot_for_seed(bots, seed, r)
     if bot is None:
         return {"status": "skipped_bot_limits"}
 
@@ -181,19 +216,19 @@ async def run_community_post_cycle(
         dry_run=is_dry,
         created_at=local,
     )
-    session.add(log_row)
-    await session.commit()
-    logger.info(f"[COMMUNITY_BOT] post dry_run={is_dry} code={bot['code']} postId={created_post_id} title={title}")
-    return {"status": "ok", "dry_run": is_dry, "post_id": created_post_id, "persona_code": bot["code"], "title": title}
+    await _safe_record_log(session, log_row)
+    logger.info(f"[COMMUNITY_BOT] post dry_run={is_dry} force={force} code={bot['code']} postId={created_post_id} title={title}")
+    return {"status": "ok", "dry_run": is_dry, "post_id": created_post_id, "persona_code": bot["code"], "category": category, "title": title, "content": content}
 
 
 async def run_community_reply_cycle(
-    session: AsyncSession,
+    session: Optional[AsyncSession],
     now_kst: Optional[datetime] = None,
     *,
     portal_client: Optional[PortalCommunityClient] = None,
     llm_fn: ChatLLMFn = default_chat_llm,
     dry_run: Optional[bool] = None,
+    force: bool = False,
     rng: Optional[random.Random] = None,
 ) -> Dict[str, Any]:
     local = now_kst or datetime.now(KST)
@@ -201,20 +236,21 @@ async def run_community_reply_cycle(
     is_dry = settings.COMMUNITY_BOT_DRY_RUN if dry_run is None else dry_run
     r = rng or random.Random()
 
-    if local.hour < 8:
+    if not force and local.hour < 8:
         return {"status": "skipped_quiet_hours"}
 
-    today_count = await _count_today_logs(session, "reply", local)
-    if today_count >= int(settings.COMMUNITY_BOT_DAILY_REPLY_LIMIT):
-        return {"status": "skipped_daily_limit", "today": today_count}
+    if not force:
+        today_count = await _count_today_logs(session, "reply", local)
+        if today_count >= int(settings.COMMUNITY_BOT_DAILY_REPLY_LIMIT):
+            return {"status": "skipped_daily_limit", "today": today_count}
 
     client = portal_client or PortalCommunityClient()
     bots = await client.get_active_bots()
-    candidates = await client.get_candidates(hours=3, max_replies=1)
+    candidates = await client.get_candidates(hours=24 if force else 3, max_replies=5 if force else 1)
     if not bots or not candidates:
         return {"status": "skipped_no_candidates"}
 
-    picked = _select_reply_target(candidates, bots, local, r)
+    picked = _select_reply_target(candidates, bots, local, r, force=force)
     if picked is None:
         return {"status": "skipped_no_eligible_target"}
 
@@ -251,7 +287,6 @@ async def run_community_reply_cycle(
         dry_run=is_dry,
         created_at=local,
     )
-    session.add(log_row)
-    await session.commit()
-    logger.info(f"[COMMUNITY_BOT] reply dry_run={is_dry} code={bot['code']} postId={target_post_id}")
+    await _safe_record_log(session, log_row)
+    logger.info(f"[COMMUNITY_BOT] reply dry_run={is_dry} force={force} code={bot['code']} postId={target_post_id}")
     return {"status": "ok", "dry_run": is_dry, "target_post_id": target_post_id, "persona_code": bot["code"], "reply": reply_text}

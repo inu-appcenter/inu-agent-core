@@ -121,3 +121,47 @@ async def test_worker_dry_run_logs_without_publishing(monkeypatch):
         fake_client.create_reply.assert_not_called()
 
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_force_bypasses_quiet_hours_without_db(monkeypatch):
+    fake_client = AsyncMock()
+    fake_client.get_active_bots.return_value = [
+        {
+            "code": "persona_002",
+            "displayName": "통학러",
+            "personaRole": "통학 학생",
+            "tonePrompt": "털털한 반말",
+            "preferredCategories": "자유게시판",
+            "dailyPostLimit": 0,
+            "dailyReplyLimit": 0,
+            "allowBotSeedReply": True,
+            "todayPostCount": 9,
+            "todayReplyCount": 9,
+        }
+    ]
+    quiet_now = datetime(2026, 12, 27, 2, 0, tzinfo=KST)
+
+    async def fake_collect(_session, _now):
+        return [CommunitySeed("weather", "weather:2026-12-27", "자유게시판", "송도 6도 구름", "초단문 1줄")]
+
+    monkeypatch.setattr("app.community.worker.collect_live_seeds", fake_collect)
+
+    async def fake_llm(_sys, _usr, _temp):
+        return json.dumps({"category": "자유게시판", "title": "새벽에 춥네", "content": "바람 많이 불어서 창문 닫아야겠다"}, ensure_ascii=False)
+
+    async def fake_embed(_text):
+        return None
+
+    res = await run_community_post_cycle(
+        None,
+        now_kst=quiet_now,
+        portal_client=fake_client,
+        llm_fn=fake_llm,
+        embed_fn=fake_embed,
+        dry_run=True,
+        force=True,
+        rng=random.Random(1),
+    )
+    assert res["status"] == "ok"
+    assert res["title"] == "새벽에 춥네"

@@ -11,6 +11,7 @@ from app.core.redis_client import redis_manager
 from app.core.request_context import normalize_request_id, request_id_var
 from app.api.v1.router import api_v1_router
 from app.mcp.server import router as mcp_router
+from app.api.internal.community_bot import router as internal_community_bot_router
 from app.api.internal.crawler import router as internal_crawler_router
 from app.api.internal.jobs import router as internal_jobs_router
 from app.api.internal.proactive import router as internal_proactive_router
@@ -135,6 +136,7 @@ app.include_router(internal_crawler_router)
 app.include_router(internal_jobs_router)
 app.include_router(internal_proactive_router)
 app.include_router(internal_verify_router)
+app.include_router(internal_community_bot_router)
 
 
 @app.get("/", summary="Root index")
