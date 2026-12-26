@@ -153,17 +153,24 @@ class ProactiveScheduler:
             except Exception as exc:
                 logger.warning(f"[PROACTIVE_SCHED] memory consolidate error ({type(exc).__name__})")
 
-        # 6) 커뮤니티 트랙 1 워커 (COMMUNITY_BOT_ENABLED=true일 때만 동작)
-        if settings.COMMUNITY_BOT_ENABLED and now.minute in (17, 43):
+        # 6) 커뮤니티 트랙 1 워커 (시간대 가중치 랜덤 슬롯 + 5분 간격 글별 랜덤 지연 댓글)
+        if settings.COMMUNITY_BOT_ENABLED and 8 <= now.hour <= 23:
             async def _run_community():
                 try:
+                    from app.community.schedule_plan import get_or_create_daily_slots
                     from app.community.worker import run_community_post_cycle, run_community_reply_cycle
 
+                    hhmm = now.strftime("%H:%M")
+                    slots = await get_or_create_daily_slots(now, int(settings.COMMUNITY_BOT_DAILY_POST_LIMIT))
+                    should_post = hhmm in slots
+                    should_reply = (now.minute % 5 == 0)
+                    if not should_post and not should_reply:
+                        return
                     async with sm() as session:
-                        if now.minute == 17 and now.hour in (10, 12, 16, 20):
+                        if should_post:
                             p_res = await run_community_post_cycle(session, now_kst=now)
                             logger.info(f"[COMMUNITY_BOT] post cycle {p_res}")
-                        if now.minute == 43:
+                        if should_reply:
                             r_res = await run_community_reply_cycle(session, now_kst=now)
                             logger.info(f"[COMMUNITY_BOT] reply cycle {r_res}")
                 except Exception as exc:
