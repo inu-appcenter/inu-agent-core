@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
+from app.agent.campus_search import prefetch_campus_web
 from app.agent.knowledge_search import prefetch_knowledge
 from app.agent.loop_step import LoopState, evaluate_no_tool_guards, prepare_step_inputs
 from app.agent.policy import (
@@ -223,3 +224,198 @@ async def test_prepare_step_inputs_includes_short_draft_note_when_prefetched():
 
     assert "[사전 조회된 학교 공식 근거 — 최우선 참고]" in messages[0]["content"]
     assert "[초안 작성]" in messages[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_prefetch_campus_web_returns_none_on_timeout():
+    class _FakeSessionCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            return False
+
+    async def slow_hybrid(*_args, **_kwargs):
+        import asyncio
+        await asyncio.sleep(1.0)
+        return {"count": 1, "results": [{"title": "x", "score": 0.9}]}
+
+    with (
+        patch("app.agent.campus_search.campus_search_enabled", return_value=True),
+        patch.object(settings, "CAMPUS_SEARCH_PREFETCH_ENABLED", True),
+        patch("app.agent.campus_search.get_sessionmaker", return_value=lambda: _FakeSessionCtx()),
+        patch("app.agent.campus_search.hybrid_search", side_effect=slow_hybrid),
+    ):
+        result = await prefetch_campus_web("입학관리과 101호", timeout=0.05)
+
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_prefetch_campus_web_filters_low_reranker_scores_and_returns_hits():
+    class _FakeSessionCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            return False
+
+    payload = {
+        "count": 2,
+        "reranker_used": True,
+        "results": [
+            {
+                "title": "[캠퍼스맵] 01.대학본부 (송도캠퍼스)",
+                "url": "https://www.inu.ac.kr/inu/739/subview.do?artclSeq=9",
+                "score": 0.94,
+                "snippet": "1층 101호 입학관리과",
+            },
+            {
+                "title": "무관한 안내",
+                "url": "https://www.inu.ac.kr/inu/100/subview.do",
+                "score": 0.08,
+                "snippet": "관련 없음",
+            },
+        ],
+    }
+
+    with (
+        patch("app.agent.campus_search.campus_search_enabled", return_value=True),
+        patch.object(settings, "CAMPUS_SEARCH_PREFETCH_ENABLED", True),
+        patch("app.agent.campus_search.get_sessionmaker", return_value=lambda: _FakeSessionCtx()),
+        patch("app.agent.campus_search.hybrid_search", new=AsyncMock(return_value=payload)),
+    ):
+        raw = await prefetch_campus_web("입학관리과 101호", min_score=0.15)
+
+    assert raw is not None
+    parsed = json.loads(raw)
+    assert parsed["prefetched"] is True
+    assert parsed["source"] == "campus_web"
+    assert parsed["count"] == 1
+    assert parsed["results"][0]["title"] == "[캠퍼스맵] 01.대학본부 (송도캠퍼스)"
+
+
+@pytest.mark.asyncio
+async def test_run_loop_prefetches_knowledge_and_campus_web_in_parallel_and_passes_both_to_review():
+    runtime = AgentRuntime()
+    task = AgentTask(
+        task_id="task_prefetch_both",
+        client="WEB",
+        messages=[{"role": "user", "content": "입학관리과 101호가 어디야"}],
+        turn_count=1,
+    )
+    rt = build_run_context("WEB", {"hasExtension": True}, "입학관리과 101호가 어디야")
+    knowledge_payload = json.dumps(
+        {
+            "queries": ["입학관리과 101호가 어디야"],
+            "prefetched": True,
+            "count": 1,
+            "results": [{"id": "K1", "source": "notice", "title": "계절학기", "text": "학사과 1호관 104호"}],
+        },
+        ensure_ascii=False,
+    )
+    campus_payload = json.dumps(
+        {
+            "queries": ["입학관리과 101호가 어디야"],
+            "prefetched": True,
+            "source": "campus_web",
+            "count": 1,
+            "results": [
+                {
+                    "title": "[캠퍼스맵] 01.대학본부 (송도캠퍼스)",
+                    "url": "https://www.inu.ac.kr/inu/739/subview.do?artclSeq=9",
+                    "score": 0.94,
+                    "snippet": "1층 101호 입학관리과",
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+    async def fake_stream_with_tools(messages, tools, tool_choice, temperature):
+        assert "학사과 1호관 104호" in messages[0]["content"]
+        assert "01.대학본부" in messages[0]["content"]
+        yield ("content_chunk", "입학관리과 101호는 01.대학본부 1층에 있어요.")
+        yield ("done", {"content": "입학관리과 101호는 01.대학본부 1층에 있어요.", "tool_calls": []})
+
+    async def fake_review_tokens(question, draft, evidence, today):
+        assert "학사과 1호관 104호" in evidence
+        assert "01.대학본부" in evidence
+        yield "입학관리과 101호는 송도캠퍼스 01.대학본부 1층에 있어요.\n"
+        yield "출처: [캠퍼스맵] 01.대학본부 (송도캠퍼스) https://www.inu.ac.kr/inu/739/subview.do?artclSeq=9"
+
+    events = []
+    with (
+        patch.object(settings, "AI_SERVER_INTERNAL_API_KEY", "test-key"),
+        patch.object(settings, "KNOWLEDGE_PREFETCH_ENABLED", True),
+        patch.object(settings, "CAMPUS_SEARCH_ENABLED", True),
+        patch.object(settings, "CAMPUS_SEARCH_PREFETCH_ENABLED", True),
+        patch("app.agent.runtime.campus_search_enabled", return_value=True),
+        patch.object(runtime, "_select_tools", new=AsyncMock(return_value=[])),
+        patch("app.agent.runtime.load_memory_hints", new=AsyncMock(return_value="")),
+        patch("app.agent.runtime.prefetch_knowledge", new=AsyncMock(return_value=knowledge_payload)),
+        patch("app.agent.runtime.prefetch_campus_web", new=AsyncMock(return_value=campus_payload)),
+        patch("app.agent.runtime.llm_client.stream_chat_with_tools", side_effect=fake_stream_with_tools),
+        patch("app.agent.runtime.stream_review_tokens", side_effect=fake_review_tokens),
+        patch("app.agent.runtime.agent_task_store.save", new=AsyncMock()),
+    ):
+        async for ev in runtime._run_loop(task, rt):
+            events.append(ev)
+
+    assert rt.prefetched_knowledge_hit is True
+    assert rt.prefetched_campus_web_hit is True
+    assert any(ev.event_type == "STATUS" and ev.status_title == "학교 공식 자료 확인 완료" for ev in events)
+    assert any(ev.event_type == "STATUS" and ev.status_title == "교내 사이트 통합검색 완료" for ev in events)
+    tokens = "".join(ev.content or "" for ev in events if ev.event_type == "TOKEN")
+    assert "01.대학본부" in tokens
+
+
+@pytest.mark.asyncio
+async def test_absence_hold_retries_once_when_prefetch_only_answer_claims_not_found():
+    runtime = AgentRuntime()
+    task = AgentTask(
+        task_id="task_absence_prefetch",
+        client="WEB",
+        messages=[{"role": "user", "content": "입학관리과 101호가 어디야"}],
+        turn_count=1,
+    )
+    rt = build_run_context("WEB", {"hasExtension": True}, "입학관리과 101호가 어디야")
+    knowledge_payload = json.dumps(
+        {
+            "queries": ["입학관리과 101호가 어디야"],
+            "prefetched": True,
+            "count": 1,
+            "results": [{"id": "K1", "source": "notice", "title": "계절학기", "text": "학사과 1호관 104호"}],
+        },
+        ensure_ascii=False,
+    )
+
+    step_calls = {"n": 0}
+
+    async def fake_stream_with_tools(messages, tools, tool_choice, temperature):
+        step_calls["n"] += 1
+        msg = "자료에서 입학관리과 101호의 위치를 확인하지 못했습니다."
+        yield ("content_chunk", msg)
+        yield ("done", {"content": msg, "tool_calls": []})
+
+    async def fake_review_tokens(question, draft, evidence, today):
+        yield draft
+
+    with (
+        patch.object(settings, "AI_SERVER_INTERNAL_API_KEY", "test-key"),
+        patch.object(settings, "KNOWLEDGE_PREFETCH_ENABLED", True),
+        patch.object(settings, "CAMPUS_SEARCH_PREFETCH_ENABLED", True),
+        patch("app.agent.runtime.campus_search_enabled", return_value=True),
+        patch.object(runtime, "_select_tools", new=AsyncMock(return_value=[])),
+        patch("app.agent.runtime.load_memory_hints", new=AsyncMock(return_value="")),
+        patch("app.agent.runtime.prefetch_knowledge", new=AsyncMock(return_value=knowledge_payload)),
+        patch("app.agent.runtime.prefetch_campus_web", new=AsyncMock(return_value=None)),
+        patch("app.agent.runtime.llm_client.stream_chat_with_tools", side_effect=fake_stream_with_tools),
+        patch("app.agent.runtime.stream_review_tokens", side_effect=fake_review_tokens),
+        patch("app.agent.runtime.agent_task_store.save", new=AsyncMock()),
+    ):
+        async for _ev in runtime._run_loop(task, rt):
+            pass
+
+    # absence_hold가 최초 1회 발동해 재시도한 뒤 2회차에서는 무한 루프 없이 종료한다.
+    assert step_calls["n"] == 2

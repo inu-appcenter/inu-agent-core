@@ -42,11 +42,11 @@ _UNCHECKED_NO_RE = re.compile(
 _MENU_SPLIT_RE = re.compile(r"\s*(?:>|›|＞|→)\s*")
 _MENU_TAIL_STOP_RE = re.compile(r"\*\*|`| 메뉴|에서|으로|로 |을 |를 |,|\.|$")
 
-_ABSENCE_RE = re.compile(r"없습니다|없어요|없는 것으로|운영되지 않|운영하지 않|존재하지 않")
+_ABSENCE_RE = re.compile(r"없습니다|없어요|없는 것으로|운영되지 않|운영하지 않|존재하지 않|확인하지 못했|찾지 못했|확인되지 않")
 _ABSENCE_NOTE = (
-    "방금 쓴 답은 '없다'고 단정하지만 이번 질문에서 안내 페이지를 하나도 열어 보지 않았습니다. "
-    "lookup_campus_sites나 read_site_guide가 알려 준 관련 안내 페이지를 browser_open으로 열거나 "
-    "search_knowledge로 찾아 확인한 뒤 답하세요. 확인해도 없으면 그때 없다고 하세요."
+    "방금 쓴 답은 '없다'거나 확인하지 못했다고 단정하지만 이번 질문에서 추가 자료나 안내 페이지를 열어 보지 않았습니다. "
+    "아직 확인하지 않은 search_campus_web, search_notices, search_knowledge 또는 관련 페이지의 browser_open으로 "
+    "한 번 더 확인한 뒤 답하세요. 확인해도 없으면 그때 없다고 하세요."
 )
 
 _TIMING_RE = re.compile(r"언제|기간|마감|며칠|까지 ?신청|신청 ?해야|신청하")

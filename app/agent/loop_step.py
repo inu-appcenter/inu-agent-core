@@ -93,6 +93,7 @@ async def prepare_step_inputs(
             "- 이 근거로 충분히 답할 수 있으면 근거의 정확한 명칭·수치·주의사항·출처 URL을 그대로 써서 답하세요.\n"
             "- 근거에 없는 앱 이름·절차·메뉴 경로·권장사항을 지어내지 마세요.\n"
             "- 개인 학적/성적/시간표 조회나 추가 공지·페이지 확인이 필요하면 필요한 도구를 이어서 호출하세요.\n"
+            "- 사전 조회 근거에 답이 없으면 바로 확인 불가로 단정하지 말고 search_campus_web, search_notices, browser_open 등 필요한 도구를 이어서 호출하세요.\n"
             f"{rt.prefetched_knowledge}"
         )
         if settings.REVIEW_SHORT_DRAFT:
@@ -101,6 +102,14 @@ async def prepare_step_inputs(
                 "(명칭·숫자·조건·예외·주의사항·출처 URL)만 짧은 항목으로 쓰세요. 인사·꾸밈말은 쓰지 마세요."
             )
         notes.append(prefetch_block)
+    if rt.prefetched_campus_web:
+        notes.append(
+            "[사전 조회된 교내 사이트 통합검색 근거]\n"
+            "아래는 본교 안내(캠퍼스맵 건물·호실·시설 포함)·학과·패밀리 사이트 통합검색에서 미리 찾은 근거입니다.\n"
+            "- 질문의 답이 여기에 있으면 정확한 명칭·위치·호실·수치·출처 URL을 그대로 써서 답하세요.\n"
+            "- 세부 원문이나 첨부가 더 필요하면 해당 URL을 browser_open으로 확인하세요.\n"
+            f"{rt.prefetched_campus_web}"
+        )
     if task.browser.get("refresh_pending"):
         notes.append(
             "[작업 화면] 사용자가 브라우저를 직접 조작한 뒤 돌려줬습니다. 화면이 바뀌었을 수 있으니 "

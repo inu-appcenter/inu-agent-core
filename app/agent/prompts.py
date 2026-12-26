@@ -91,7 +91,7 @@ def build_agent_system_prompt(
     knowledge_enabled = knowledge_search_enabled()
     knowledge_rules = KNOWLEDGE_RULES if knowledge_enabled else ""
     campus_web_route = (
-        "\n     · 학과 홈페이지(졸업요건·교육과정·교수진·연락처) 및 패밀리 사이트(생활원·국제교류과·정보전산원·교육혁신본부·현장실습·생협·그레이트북스센터 등) 안내 → `search_campus_web` 우선, 세부 원문이나 첨부 확인이 필요하면 해당 URL을 `browser_open`."
+        "\n     · 본교 안내·캠퍼스맵(건물·호실·시설), 학과 홈페이지(졸업요건·교육과정·교수진·연락처) 및 패밀리 사이트(생활원·국제교류과·정보전산원·교육혁신본부·현장실습·생협·그레이트북스센터 등) 안내 → `search_campus_web` 우선, 세부 원문이나 첨부 확인이 필요하면 해당 URL을 `browser_open`."
         if campus_search_enabled()
         else ""
     )

@@ -1,6 +1,7 @@
 """인천대학교 패밀리·학과 사이트 통합 검색 도구 (search_campus_web)."""
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, Dict, List, Optional
 
@@ -49,7 +50,7 @@ def search_campus_web_schema() -> Dict[str, Any]:
         "function": {
             "name": SEARCH_CAMPUS_WEB,
             "description": (
-                "미리 색인해 둔 인천대학교 학과·학부 홈페이지(64곳), 일반대학원, 패밀리 사이트"
+                "미리 색인해 둔 인천대학교 본교 안내(캠퍼스맵 건물·층별 호실·시설 포함), 학과·학부 홈페이지(64곳), 일반대학원, 패밀리 사이트"
                 "(생활원·국제교류과·정보전산원·교육혁신본부·현장실습지원센터·취업경력개발원·생협·그레이트북스센터 등)에서 "
                 "안내 페이지와 공지 URL을 키워드+의미 하이브리드로 빠르게 찾습니다. "
                 "학칙·본교 규정은 search_knowledge를, 최근 모집·신청 일정은 search_notices를 우선 쓰세요."
@@ -125,3 +126,70 @@ async def search_campus_web(
     else:
         payload["hint"] = "색인된 결과가 없습니다. 검색어를 바꾸거나 search_notices·browser_open으로 직접 확인하세요."
     return json.dumps(payload, ensure_ascii=False)
+
+
+async def prefetch_campus_web(
+    query: str,
+    *,
+    limit: Optional[int] = None,
+    timeout: Optional[float] = None,
+    min_score: Optional[float] = None,
+    embedder: Optional[CrawlerEmbedder] = None,
+) -> Optional[str]:
+    """0단계 병렬 프리페치용 단건 교내 사이트 통합검색.
+
+    실패·타임아웃·0건(또는 리랭커 최소 점수 미달) 시 예외 없이 None을 반환한다.
+    """
+    if not campus_search_enabled() or not settings.CAMPUS_SEARCH_PREFETCH_ENABLED:
+        return None
+    cleaned = str(query or "").strip()[:200]
+    if not cleaned:
+        return None
+    sessionmaker = get_sessionmaker()
+    if sessionmaker is None:
+        return None
+
+    resolved_limit = max(1, min(MAX_LIMIT, int(limit if limit is not None else settings.CAMPUS_SEARCH_PREFETCH_LIMIT)))
+    resolved_timeout = float(timeout if timeout is not None else settings.CAMPUS_SEARCH_PREFETCH_TIMEOUT)
+    resolved_min_score = float(min_score if min_score is not None else settings.CAMPUS_SEARCH_PREFETCH_MIN_SCORE)
+
+    async def _run() -> Dict[str, Any]:
+        async with sessionmaker() as session:
+            return await hybrid_search(
+                session,
+                [cleaned],
+                limit=resolved_limit,
+                embedder=embedder,
+            )
+
+    try:
+        payload = await asyncio.wait_for(_run(), timeout=resolved_timeout)
+    except asyncio.TimeoutError:
+        logger.warning(f"[CAMPUS_PREFETCH] timeout ({resolved_timeout}s) for query={cleaned[:60]}")
+        return None
+    except Exception as exc:
+        logger.warning(f"[CAMPUS_PREFETCH] failed ({type(exc).__name__}) for query={cleaned[:60]}")
+        return None
+
+    results = list(payload.get("results") or [])
+    reranker_used = bool(payload.get("reranker_used"))
+    if reranker_used and resolved_min_score > 0:
+        results = [r for r in results if float(r.get("score") or 0.0) >= resolved_min_score]
+    if not results:
+        return None
+
+    for item in results:
+        if item.get("snippet"):
+            item["snippet"] = annotate_dates(item["snippet"])
+
+    return json.dumps(
+        {
+            "queries": [cleaned],
+            "prefetched": True,
+            "source": "campus_web",
+            "count": len(results),
+            "reranker_used": reranker_used,
+            "results": results,
+        },
+        ensure_ascii=False,
+    )
