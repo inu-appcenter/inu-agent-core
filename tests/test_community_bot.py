@@ -16,7 +16,13 @@ from app.community.schedule_plan import (
     build_daily_post_slots,
     reply_delay_minutes_for_post,
 )
-from app.community.seed_picker import CommunitySeed, filter_available_seeds, pick_weighted_seed
+from app.community.seed_picker import (
+    CommunitySeed,
+    build_everyday_seeds,
+    build_schedule_seed_text,
+    filter_available_seeds,
+    pick_weighted_seed,
+)
 from app.community.worker import run_community_post_cycle, run_community_reply_cycle
 from app.db.base import Base
 from app.db.models import CommunityBotLog
@@ -28,6 +34,13 @@ def test_filters_catch_ai_slop_profanity_and_parrot():
     assert inspect_post("자유게시판", "오늘 날씨", "송도 바람 존나 많이 부네")
     assert inspect_post("자유게시판", "복수전공 준비 시기", "2학년 때 시작하면 괜찮을까요")
     assert inspect_post("자유게시판", "오늘 좀 낫네", "구름 끼어서 걷기 괜찮더라") == []
+    assert inspect_post("정보게시판", "복전 증원 요청", "필수과목 증원 잘 해주시나요?") == []
+    assert inspect_post("새내기게시판", "1긱 3긱 차이", "새내기인데 어디가 더 무난한가요?") == []
+    assert inspect_post("기숙사", "3긱 2학년 추합 대부분 얼마나 도나요?", "ㅈㄱㄴ") == []
+    assert inspect_post("기숙사", "3긱 추합?", "ㅈㄱㄴ")
+    assert inspect_post("수강신청", "다음 학기 시간표", "3연강이랑 공강 중 뭐가 더 나을까")
+    assert inspect_post("장학금", "국가장학금 신청", "다들 신청 완료하셨나요?")
+    assert inspect_post("학산도서관", "도서관 몇 시쯤 감", "오전 9시면 무난할까요?")
 
     assert inspect_reply(True, "진짜 중간고사라 그런지 자리 없네")
     assert inspect_reply(True, "평일은 9시부터 21시까지 운영함")
@@ -215,3 +228,45 @@ async def test_post_cycle_dampens_on_organic_traffic():
     assert res["status"] == "skipped_organic_traffic"
     assert res["organic_count"] == 3
     fake_client.create_post.assert_not_called()
+
+
+def test_everyday_seeds_gate_umbrella_time_weather_and_vacation():
+    # 맑고 추운 방학 새벽 2시: 우산/점심/산책/통학 제외, 방학 시드 포함
+    night_vac = datetime(2026, 12, 27, 2, 20, tzinfo=KST)
+    seeds_night = build_everyday_seeds(night_vac, weather="맑음 -2도", cafeteria="일요일이라 쉽니다")
+    keys_night = {s.seed_key for s in seeds_night}
+    assert not any("umbrella" in k for k in keys_night)
+    assert not any("daily_lunch_choice" in k for k in keys_night)
+    assert not any("daily_walk" in k for k in keys_night)
+    assert not any("daily_bus_wait" in k for k in keys_night)
+    assert any("vac_dorm_wait" in k for k in keys_night)
+    assert any("vac_freshman" in k for k in keys_night)
+
+    # 비 오는 학기 중 평일 점심 12시: 우산/점심 포함, 산책 제외, 주말 제외
+    rainy_lunch = datetime(2026, 10, 14, 12, 10, tzinfo=KST)
+    seeds_lunch = build_everyday_seeds(rainy_lunch, weather="비 14도", cafeteria="제육볶음")
+    keys_lunch = {s.seed_key for s in seeds_lunch}
+    assert any("weather_umbrella" in k for k in keys_lunch)
+    assert any("daily_lunch_choice" in k for k in keys_lunch)
+    assert not any("daily_walk" in k for k in keys_lunch)
+    assert not any("daily_weekend" in k for k in keys_lunch)
+
+
+def test_schedule_seed_text_distinguishes_ongoing_and_upcoming():
+    today = datetime(2026, 12, 27, 12, 0, tzinfo=KST).date()
+    ongoing = build_schedule_seed_text("동계 계절학기", "2026-12-22", "2027-01-15", today)
+    upcoming = build_schedule_seed_text("수강신청", "2027-02-01", "2027-02-05", today)
+    assert "현재 진행 중" in ongoing
+    assert "다가오는" in upcoming
+
+
+def test_same_day_weather_cooldown_blocks_walk_and_umbrella():
+    now = datetime(2026, 10, 14, 15, 0, tzinfo=KST)
+    candidates = [
+        CommunitySeed("weather", "weather:2026-10-14", "자유게시판", "오늘 날씨", "초단문 1줄"),
+        CommunitySeed("weather", "weather_umbrella:2026-10-14", "자유게시판", "우산", "초단문 1줄"),
+        CommunitySeed("everyday", "everyday:2026-W41:daily_walk", "자유게시판", "산책", "초단문 1줄"),
+        CommunitySeed("everyday", "everyday:2026-W41:daily_assignment", "자유게시판", "할 일", "초단문 1줄"),
+    ]
+    pool = filter_available_seeds(candidates, {"weather:2026-10-14"}, now)
+    assert [s.seed_key for s in pool] == ["everyday:2026-W41:daily_assignment"]

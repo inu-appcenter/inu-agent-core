@@ -5,7 +5,7 @@ import math
 import re
 from typing import List, Sequence
 
-ALLOWED_CATEGORIES = ("자유게시판", "수강신청", "장학금", "학산도서관", "기숙사")
+ALLOWED_CATEGORIES = ("자유게시판", "정보게시판", "기숙사", "새내기게시판")
 SIM_THRESHOLD = 0.72
 EMBED_MODEL = "text-embedding-kure"
 
@@ -78,7 +78,10 @@ def inspect_post(category: str, title: str, content: str) -> List[str]:
         issues.append(f"비허용 카테고리({category})")
     if not (5 <= len(title) <= 28):
         issues.append(f"제목 길이({len(title)}자)")
-    if not (14 <= len(content) <= 140):
+    if content.strip() == "ㅈㄱㄴ":
+        if len(title) < 10:
+            issues.append(f"ㅈㄱㄴ 제목 길이 부족({len(title)}자)")
+    elif not (14 <= len(content) <= 140):
         issues.append(f"본문 길이({len(content)}자)")
     for phrase in BANNED_AI_PHRASES:
         if phrase in combined:
