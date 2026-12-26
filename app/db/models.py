@@ -462,3 +462,23 @@ class AgentCampusSnapshot(Base):
             "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
         }
 
+
+class CommunityBotLog(Base):
+    """커뮤니티 트랙 1(익명 학생 페르소나) 발행·댓글 이력 및 쿨다운/임베딩 저장소."""
+
+    __tablename__ = "community_bot_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    action_type: Mapped[str] = mapped_column(String(16), nullable=False, index=True)  # post | reply | re_reply
+    persona_code: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    seed_type: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    seed_key: Mapped[Optional[str]] = mapped_column(String(160), nullable=True, index=True)
+    target_post_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    created_post_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    title: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding_json: Mapped[Optional[List[float]]] = mapped_column(JSON, nullable=True)
+    dry_run: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
+
+
