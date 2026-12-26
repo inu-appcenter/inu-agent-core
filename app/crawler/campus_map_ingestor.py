@@ -9,9 +9,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
-from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
@@ -22,7 +21,7 @@ from app.core.logging import logger
 from app.crawler.embedder import CrawlerEmbedder, default_embedder
 from app.crawler.extractor import ExtractedPage
 from app.crawler.indexer import index_html_page
-from app.db.crawl_models import CrawlSite
+from app.db.crawl_models import CrawlFrontier, CrawlSite
 
 CAMPUS_MAP_PAGE_URL = "https://www.inu.ac.kr/inu/739/subview.do"
 CAMPUS_MAP_HOST = "www.inu.ac.kr"
@@ -226,6 +225,9 @@ async def _resolve_campus_site(session: Any) -> Optional[CrawlSite]:
     for s in sites:
         if (s.site_id or "").lower() in {"www", "inu", "inu_main"}:
             return s
+    for s in sites:
+        if (getattr(s, "path_prefix", "") or "").strip().lower() in {"", "/", "/inu"}:
+            return s
     return sites[0]
 
 
@@ -343,25 +345,51 @@ async def ingest_official_campus_map(
                 attachments=[],
             )
             anchor_texts = [
-                str(detail.get("artclNm") or item.get("artclNm") or "").strip(),
-                str(detail.get("ctgrNm") or "").strip(),
-                "캠퍼스맵",
+                a
+                for a in [
+                    str(detail.get("artclNm") or item.get("artclNm") or "").strip(),
+                    str(detail.get("ctgrNm") or "").strip(),
+                    "캠퍼스맵",
+                ]
+                if a
             ]
-            frontier_stub = SimpleNamespace(
-                url_hash=url_hash,
-                canonical_url=canonical_url,
-                host=CAMPUS_MAP_HOST,
-                anchor_texts=[a for a in anchor_texts if a],
-            )
             try:
-                res = await index_html_page(
-                    session,
-                    site=site,
-                    frontier_item=frontier_stub,  # type: ignore[arg-type]
-                    extracted=extracted,
-                    embedder=emb,
-                    now=ts,
-                )
+                async with session.begin_nested():
+                    frontier = (
+                        await session.execute(
+                            select(CrawlFrontier).where(CrawlFrontier.url_hash == url_hash)
+                        )
+                    ).scalar_one_or_none()
+                    if frontier is None:
+                        frontier = CrawlFrontier(
+                            url_hash=url_hash,
+                            canonical_url=canonical_url,
+                            site_id=site.site_id,
+                            host=CAMPUS_MAP_HOST,
+                            depth=1,
+                            status="fetched",
+                            http_status=200,
+                            anchor_texts=anchor_texts,
+                            next_crawl_at=ts + timedelta(days=30),
+                            last_crawled_at=ts,
+                        )
+                        session.add(frontier)
+                        await session.flush()
+                    else:
+                        frontier.status = "fetched"
+                        frontier.http_status = 200
+                        frontier.anchor_texts = anchor_texts
+                        frontier.next_crawl_at = ts + timedelta(days=30)
+                        frontier.last_crawled_at = ts
+
+                    res = await index_html_page(
+                        session,
+                        site=site,
+                        frontier_item=frontier,
+                        extracted=extracted,
+                        embedder=emb,
+                        now=ts,
+                    )
                 if res.changed:
                     stats["indexed"] += 1
                 else:
