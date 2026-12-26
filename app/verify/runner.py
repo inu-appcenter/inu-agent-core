@@ -12,14 +12,16 @@ from app.core.config import settings
 from app.core.http_client import http_client_manager
 from app.core.logging import logger
 from app.db.base import get_sessionmaker
-from app.verify.corpus import compute_combined_hash, fetch_corpus_pages, fetch_corpus_pages_multi
+from app.verify.corpus import SearchFn, compute_combined_hash, fetch_corpus_pages, fetch_corpus_pages_multi
+from app.verify.deep_verifier import FetchFn, ToolLLMFn, run_deep_verification
 from app.verify.extractor import LLMCallFn, extract_proposals, select_prompt_pages
 from app.verify.schemas import VerifyCallbackPayload, VerifyJobRequest
 from app.verify.validator import validate_candidates
 
 JOB_TIMEOUT_SECONDS = 130.0
+_MAX_JOB_TIMEOUT_SECONDS = 240.0
 _MAX_CONCURRENT_JOBS = 4
-_LOCK_TTL_SECONDS = 180
+_LOCK_TTL_SECONDS = 300
 _STATUS_TTL_SECONDS = 3600
 _CALLBACK_MAX_RETRIES = 3
 _CALLBACK_BASE_DELAY_SECONDS = 1.0
@@ -145,18 +147,17 @@ async def execute_verify_job(
     llm_fn: Optional[LLMCallFn] = None,
     http_client: Optional[httpx.AsyncClient] = None,
     session_override: Any = None,
+    tool_llm_fn: Optional[ToolLLMFn] = None,
+    search_fn: Optional[SearchFn] = None,
+    fetch_fn: Optional[FetchFn] = None,
 ) -> VerifyCallbackPayload:
     """단일 검증 잡을 실행하고 결과를 콜백으로 전송한다."""
-    async def _run() -> VerifyCallbackPayload:
-        if session_override is not None:
-            raw_pages = await fetch_corpus_pages_multi(session_override, req.resolved_sources())
-        else:
-            sm = get_sessionmaker()
-            if sm is None:
-                raise RuntimeError("DATABASE_URL이 설정되지 않았습니다.")
-            async with sm() as session:
-                raw_pages = await fetch_corpus_pages_multi(session, req.resolved_sources())
-
+    async def _execute_with_session(session: Any) -> VerifyCallbackPayload:
+        raw_pages = (
+            await fetch_corpus_pages_multi(session, req.resolved_sources(), search_fn=search_fn)
+            if search_fn is not None
+            else await fetch_corpus_pages_multi(session, req.resolved_sources())
+        )
         pages = select_prompt_pages(raw_pages)
         if not pages:
             return VerifyCallbackPayload(
@@ -179,6 +180,16 @@ async def execute_verify_job(
 
         candidates = await extract_proposals(pages, req, llm_fn=llm_fn)
         proposals = validate_candidates(candidates, pages, req)
+        if req.deepVerify is not None and req.deepVerify.enabled:
+            proposals = await run_deep_verification(
+                proposals,
+                pages,
+                req,
+                session=session,
+                tool_llm_fn=tool_llm_fn,
+                search_fn=search_fn,
+                fetch_fn=fetch_fn,
+            )
         return VerifyCallbackPayload(
             jobId=req.jobId,
             domain=req.domain,
@@ -187,16 +198,32 @@ async def execute_verify_job(
             proposals=proposals,
         )
 
+    async def _run() -> VerifyCallbackPayload:
+        if session_override is not None:
+            return await _execute_with_session(session_override)
+        sm = get_sessionmaker()
+        if sm is None:
+            raise RuntimeError("DATABASE_URL이 설정되지 않았습니다.")
+        async with sm() as session:
+            return await _execute_with_session(session)
+
+    timeout_seconds = JOB_TIMEOUT_SECONDS
+    if req.deepVerify is not None and req.deepVerify.enabled:
+        timeout_seconds = min(
+            _MAX_JOB_TIMEOUT_SECONDS,
+            JOB_TIMEOUT_SECONDS + req.deepVerify.maxItems * req.deepVerify.timeoutPerItemSeconds,
+        )
+
     await _save_job_status(req.jobId, {"jobId": req.jobId, "domain": req.domain, "status": "RUNNING"})
     try:
         async with _semaphore:
-            payload = await asyncio.wait_for(_run(), timeout=JOB_TIMEOUT_SECONDS)
+            payload = await asyncio.wait_for(_run(), timeout=timeout_seconds)
     except asyncio.TimeoutError:
         payload = VerifyCallbackPayload(
             jobId=req.jobId,
             domain=req.domain,
             status="FAILED",
-            errorDetail=f"{int(JOB_TIMEOUT_SECONDS)}초 타임아웃 초과",
+            errorDetail=f"{int(timeout_seconds)}초 타임아웃 초과",
         )
     except Exception as exc:
         logger.error(f"[VERIFY] job={req.jobId} failed ({type(exc).__name__})", exc_info=True)

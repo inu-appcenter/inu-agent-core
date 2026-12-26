@@ -420,3 +420,135 @@ def test_validator_corrects_wrong_page_index_when_quote_exists_in_other_page():
     assert out[0].evidence.quoteVerified is True
     assert out[0].evidence.sourceUrl == "https://www.inu.ac.kr/bbs/ui/642/999/artclView.do"
     assert out[0].evidence.contentHash == "hash-1"
+
+
+class _FakeScalarResult:
+    def __init__(self, items):
+        self._items = items
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return list(self._items)
+
+
+class _FakeSession:
+    def __init__(self, rows):
+        self._rows = rows
+
+    async def execute(self, stmt):
+        return _FakeScalarResult(self._rows)
+
+
+@pytest.mark.asyncio
+async def test_fetch_corpus_search_min_score_cutoff_returns_empty():
+    low_page = _make_page(10, "https://www.inu.ac.kr/bbs/ui/10/artclView.do", "www.inu.ac.kr", "h10", "무관한 행사 공지")
+    fake_search = AsyncMock(
+        return_value={
+            "results": [
+                {"url": low_page.canonical_url, "score": 0.12, "published_at": "2026-12-20"},
+            ]
+        }
+    )
+    spec = SourceSpec(searchQueries=["복지회관 입점"], minScore=0.35, maxAgeDays=180, maxPages=4)
+    pages = await fetch_corpus_pages_multi(_FakeSession([low_page]), [spec], search_fn=fake_search)
+    assert pages == []
+    assert fake_search.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_corpus_search_filters_max_age_and_marks_role():
+    now_year = datetime.now(timezone.utc).year
+    recent_pub = datetime.now(timezone.utc)
+    old_pub = datetime(now_year - 2, 1, 1, tzinfo=timezone.utc)
+
+    p_recent = _make_page(1, "https://www.inu.ac.kr/bbs/ui/1/artclView.do", "www.inu.ac.kr", "h1", "신규 입점")
+    p_recent.published_at = recent_pub
+    p_old = _make_page(2, "https://www.inu.ac.kr/bbs/ui/2/artclView.do", "www.inu.ac.kr", "h2", "옛날 입점")
+    p_old.published_at = old_pub
+    p_undated_artcl = _make_page(3, "https://www.inu.ac.kr/bbs/ui/3/artclView.do", "www.inu.ac.kr", "h3", "날짜 없는 공지")
+    p_undated_artcl.published_at = None
+    p_undated_subview = _make_page(4, "https://www.inu.ac.kr/inu/642/subview.do", "www.inu.ac.kr", "h4", "상시 안내")
+    p_undated_subview.published_at = None
+
+    fake_search = AsyncMock(
+        return_value={
+            "results": [
+                {"url": p_recent.canonical_url, "score": 0.85},
+                {"url": p_old.canonical_url, "score": 0.90},
+                {"url": p_undated_artcl.canonical_url, "score": 0.88},
+                {"url": p_undated_subview.canonical_url, "score": 0.70},
+            ]
+        }
+    )
+    spec = SourceSpec(searchQueries=["복지회관 편의시설"], minScore=0.35, maxAgeDays=180, maxPages=4)
+    pages = await fetch_corpus_pages_multi(
+        _FakeSession([p_recent, p_old, p_undated_artcl, p_undated_subview]),
+        [spec],
+        search_fn=fake_search,
+    )
+    assert [p.id for p in pages] == [1, 4]
+    assert all(p.source_role == "SEARCH" for p in pages)
+
+
+def test_extractor_formats_role_and_published_at_header():
+    ref = _make_page(1, "https://www.inu.ac.kr/inu/642/subview.do", "www.inu.ac.kr", "hr", "복지회관 매장 목록")
+    ref.published_at = None
+    srch = _make_page(2, "https://www.inu.ac.kr/bbs/ui/2/artclView.do", "www.inu.ac.kr", "hs", "신규 카페 안내")
+    srch.published_at = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)
+
+    pages = deduplicate_pages([ref], source_role="REFERENCE") + deduplicate_pages([srch], source_role="SEARCH")
+    messages, _ = build_messages(pages, _make_req())
+    user_content = messages[1]["content"]
+    assert "[PAGE index=0 role=REFERENCE published_at=unknown]" in user_content
+    assert "[PAGE index=1 role=SEARCH published_at=2026-12-20]" in user_content
+
+
+@pytest.mark.asyncio
+async def test_fetch_corpus_search_rejects_nan_and_non_numeric_scores():
+    p1 = _make_page(1, "https://www.inu.ac.kr/bbs/ui/1/artclView.do", "www.inu.ac.kr", "h1", "a")
+    p2 = _make_page(2, "https://www.inu.ac.kr/bbs/ui/2/artclView.do", "www.inu.ac.kr", "h2", "b")
+    p3 = _make_page(3, "https://www.inu.ac.kr/bbs/ui/3/artclView.do", "www.inu.ac.kr", "h3", "c")
+    fake_search = AsyncMock(
+        return_value={
+            "reranker_used": True,
+            "results": [
+                {"url": p1.canonical_url, "score": float("nan")},
+                {"url": p2.canonical_url, "score": "invalid"},
+                {"url": p3.canonical_url, "score": 0.62},
+            ],
+        }
+    )
+    spec = SourceSpec(searchQueries=["복지회관"], minScore=0.35, maxPages=4)
+    pages = await fetch_corpus_pages_multi(_FakeSession([p1, p2, p3]), [spec], search_fn=fake_search)
+    assert [p.id for p in pages] == [3]
+
+
+@pytest.mark.asyncio
+async def test_fetch_corpus_search_prefers_www_host_and_runs_queries_separately():
+    p_sub = _make_page(1, "https://civil.inu.ac.kr/inu/642/subview.do", "civil.inu.ac.kr", "same-h", "복지회관")
+    p_www = _make_page(2, "https://www.inu.ac.kr/inu/642/subview.do", "www.inu.ac.kr", "same-h", "복지회관")
+
+    calls = []
+
+    async def fake_search(session, queries, site_hint=None, limit=6):
+        calls.append(list(queries))
+        if queries == ["질의1"]:
+            return {"reranker_used": True, "results": [{"url": p_sub.canonical_url, "score": 0.9}]}
+        return {"reranker_used": True, "results": [{"url": p_www.canonical_url, "score": 0.5}]}
+
+    spec = SourceSpec(searchQueries=["질의1", "질의2"], minScore=0.35, maxPages=4)
+    pages = await fetch_corpus_pages_multi(_FakeSession([p_sub, p_www]), [spec], search_fn=fake_search)
+    assert calls == [["질의1"], ["질의2"]]
+    assert len(pages) == 1
+    assert pages[0].host == "www.inu.ac.kr"
+
+
+@pytest.mark.asyncio
+async def test_fetch_corpus_blank_search_queries_falls_back_to_path_patterns():
+    p1 = _make_page(1, "https://www.inu.ac.kr/inu/642/subview.do", "www.inu.ac.kr", "h1", "기준 페이지")
+    spec = SourceSpec(searchQueries=["   "], pathPatterns=["%/inu/642/subview.do"], maxPages=1)
+    pages = await fetch_corpus_pages_multi(_FakeSession([p1]), [spec])
+    assert [p.id for p in pages] == [1]
+    assert pages[0].source_role == "REFERENCE"

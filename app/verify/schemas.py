@@ -16,7 +16,37 @@ class SourceSpec(BaseModel):
     )
     siteIds: List[str] = Field(default_factory=list, max_length=50)
     keywords: List[str] = Field(default_factory=list, max_length=20)
+    searchQueries: List[str] = Field(
+        default_factory=list,
+        max_length=5,
+        description="hybrid_search(pg_trgm + pgvector + Reranker) 질의 목록",
+    )
+    siteHint: Optional[str] = Field(default=None, max_length=100)
+    minScore: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=2.0,
+        description="리랭커/검색 점수 하한 컷오프 (미달 시 결과 제외, 0건 반환 가능)",
+    )
+    maxAgeDays: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=3650,
+        description="게시일(published_at) 기준 최대 경과 일수",
+    )
     maxPages: int = Field(default=5, ge=1, le=20)
+
+
+class DeepVerifyConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    maxItems: int = Field(default=3, ge=1, le=5)
+    maxTurnsPerItem: int = Field(default=3, ge=1, le=5)
+    timeoutPerItemSeconds: float = Field(default=20.0, ge=5.0, le=45.0)
+    includeUnmentionedCurrentItems: bool = True
+    allowBrowserFallback: bool = False
+    extraAllowedHosts: List[str] = Field(default_factory=list, max_length=20)
 
 
 class VerifyJobRequest(BaseModel):
@@ -34,6 +64,7 @@ class VerifyJobRequest(BaseModel):
     currentItems: List[Dict[str, Any]] = Field(default_factory=list, max_length=500)
     idField: str = Field(default="id", min_length=1, max_length=64)
     strictQuote: bool = False
+    deepVerify: Optional[DeepVerifyConfig] = None
 
     @model_validator(mode="after")
     def _ensure_source_present(self) -> "VerifyJobRequest":
@@ -68,6 +99,8 @@ class VerifyProposal(BaseModel):
     reason: str
     confidence: Literal["HIGH", "MEDIUM", "LOW"] = "MEDIUM"
     dedupKey: str
+    deepVerified: bool = False
+    deepTraceSteps: int = 0
 
 
 class VerifyCallbackPayload(BaseModel):
