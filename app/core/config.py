@@ -90,6 +90,12 @@ class Settings(BaseSettings):
     PROACTIVE_DAY_LLM_CONCURRENCY: int = 2
     PROACTIVE_NIGHT_LLM_CONCURRENCY: int = 16
 
+    # Community Track 1 Bot (safe defaults: disabled & dry-run)
+    COMMUNITY_BOT_ENABLED: bool = False
+    COMMUNITY_BOT_DRY_RUN: bool = True
+    COMMUNITY_BOT_DAILY_POST_LIMIT: int = 3
+    COMMUNITY_BOT_DAILY_REPLY_LIMIT: int = 5
+
     # Campus Web Unified Search & Crawler
     CAMPUS_SEARCH_ENABLED: bool = True
     CAMPUS_SEARCH_PREFETCH_ENABLED: bool = True

@@ -153,7 +153,25 @@ class ProactiveScheduler:
             except Exception as exc:
                 logger.warning(f"[PROACTIVE_SCHED] memory consolidate error ({type(exc).__name__})")
 
-        # 6) 사용자 예약 작업 실행
+        # 6) 커뮤니티 트랙 1 워커 (COMMUNITY_BOT_ENABLED=true일 때만 동작)
+        if settings.COMMUNITY_BOT_ENABLED and now.minute in (17, 43):
+            async def _run_community():
+                try:
+                    from app.community.worker import run_community_post_cycle, run_community_reply_cycle
+
+                    async with sm() as session:
+                        if now.minute == 17 and now.hour in (10, 12, 16, 20):
+                            p_res = await run_community_post_cycle(session, now_kst=now)
+                            logger.info(f"[COMMUNITY_BOT] post cycle {p_res}")
+                        if now.minute == 43:
+                            r_res = await run_community_reply_cycle(session, now_kst=now)
+                            logger.info(f"[COMMUNITY_BOT] reply cycle {r_res}")
+                except Exception as exc:
+                    logger.warning(f"[COMMUNITY_BOT] tick error ({type(exc).__name__})")
+
+            self._spawn_bg(_run_community(), name=f"community-bot-{now.strftime('%Y%m%d%H%M')}")
+
+        # 7) 사용자 예약 작업 실행
         await self._run_due_jobs(sm, now)
 
     @staticmethod
