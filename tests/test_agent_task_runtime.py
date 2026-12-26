@@ -869,6 +869,7 @@ def test_unoffered_tool_name_is_not_remapped_to_another_registry_tool(monkeypatc
     llm = use_recording_llm(monkeypatch, [
         tool_step(("made_up_search_tool", {"q": "휴학"})),
         answer_step("확인하지 못했습니다."),
+        answer_step("확인하지 못했습니다."),
     ])
     events = start("휴학 최대 기간?")
 
