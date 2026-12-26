@@ -71,6 +71,7 @@ async def init_db(url: Optional[str] = None) -> bool:
 
     # 모델이 Base.metadata에 등록되도록 여기서 import
     from app.db import crawl_models, models  # noqa: F401
+    from app.verify import subscription_models  # noqa: F401
 
     _engine = _create_engine(target)
     _sessionmaker = async_sessionmaker(_engine, class_=AsyncSession, expire_on_commit=False)

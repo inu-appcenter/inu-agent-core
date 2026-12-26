@@ -224,6 +224,26 @@ def select_deep_verify_targets(
     seen_target_ids: Set[str] = set()
     seen_proposal_keys: Set[str] = set()
 
+    if req.strategy == "ENTITY_DRIVEN":
+        for item in req.currentItems:
+            if len(targets) >= config.maxItems:
+                break
+            if not isinstance(item, dict) or item.get(req.idField) is None:
+                continue
+            item_id = str(item[req.idField])
+            if item_id in seen_target_ids:
+                continue
+            seen_target_ids.add(item_id)
+            targets.append(
+                {
+                    "kind": "CURRENT_ITEM",
+                    "targetId": item_id,
+                    "proposal": None,
+                    "currentItem": item,
+                }
+            )
+        return targets
+
     # 1순위: 인용 미검증 또는 NEEDS_REVIEW 판정 제안
     prioritized = sorted(
         [p for p in proposals if _is_needs_review(p)],

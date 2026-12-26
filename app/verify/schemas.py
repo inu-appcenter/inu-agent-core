@@ -41,7 +41,7 @@ class DeepVerifyConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     enabled: bool = False
-    maxItems: int = Field(default=3, ge=1, le=5)
+    maxItems: int = Field(default=3, ge=1, le=20)
     maxTurnsPerItem: int = Field(default=3, ge=1, le=5)
     timeoutPerItemSeconds: float = Field(default=20.0, ge=5.0, le=45.0)
     includeUnmentionedCurrentItems: bool = True
@@ -54,6 +54,7 @@ class VerifyJobRequest(BaseModel):
 
     jobId: str = Field(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
     domain: str = Field(..., min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
+    strategy: Literal["CORPUS_SOURCE", "ENTITY_DRIVEN"] = "CORPUS_SOURCE"
     mode: Literal["VERIFY", "DISCOVER", "BOTH"] = "BOTH"
     callbackUrl: str = Field(..., min_length=1, max_length=1024)
     source: Optional[SourceSpec] = None
@@ -68,6 +69,10 @@ class VerifyJobRequest(BaseModel):
 
     @model_validator(mode="after")
     def _ensure_source_present(self) -> "VerifyJobRequest":
+        if self.strategy == "ENTITY_DRIVEN":
+            if not self.currentItems:
+                raise ValueError("ENTITY_DRIVEN 전략에서는 currentItems가 최소 1건 이상 필요합니다.")
+            return self
         if not self.sources and self.source is None:
             raise ValueError("source 또는 sources 중 하나는 반드시 지정해야 합니다.")
         return self
@@ -76,6 +81,19 @@ class VerifyJobRequest(BaseModel):
         if self.sources:
             return list(self.sources)
         return [self.source] if self.source is not None else []
+
+
+class VerifySubscriptionUpsertRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    domain: str = Field(..., min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
+    callbackUrl: str = Field(..., min_length=1, max_length=1024)
+    mode: Literal["VERIFY", "DISCOVER", "BOTH"] = "BOTH"
+    matchTopic: str = Field(..., min_length=2, max_length=500)
+    itemSchema: Dict[str, Any]
+    instructions: str = Field(..., min_length=1, max_length=6000)
+    maxJobsPerDay: int = Field(default=10, ge=1, le=50)
+    enabled: bool = True
 
 
 class VerifyEvidence(BaseModel):
