@@ -19,9 +19,9 @@ from app.verify.schemas import VerifyCallbackPayload, VerifyJobRequest
 from app.verify.validator import validate_candidates
 
 JOB_TIMEOUT_SECONDS = 130.0
-_MAX_JOB_TIMEOUT_SECONDS = 240.0
+_MAX_JOB_TIMEOUT_SECONDS = 300.0
 _MAX_CONCURRENT_JOBS = 4
-_LOCK_TTL_SECONDS = 300
+_LOCK_TTL_SECONDS = 360
 _STATUS_TTL_SECONDS = 3600
 _CALLBACK_MAX_RETRIES = 3
 _CALLBACK_BASE_DELAY_SECONDS = 1.0
@@ -153,6 +153,37 @@ async def execute_verify_job(
 ) -> VerifyCallbackPayload:
     """단일 검증 잡을 실행하고 결과를 콜백으로 전송한다."""
     async def _execute_with_session(session: Any) -> VerifyCallbackPayload:
+        if req.strategy == "ENTITY_DRIVEN":
+            deep_cfg = req.deepVerify
+            if deep_cfg is None or not deep_cfg.enabled:
+                from app.verify.schemas import DeepVerifyConfig
+
+                deep_cfg = DeepVerifyConfig(
+                    enabled=True,
+                    maxItems=min(len(req.currentItems), 20),
+                    maxTurnsPerItem=3,
+                    timeoutPerItemSeconds=20.0,
+                    includeUnmentionedCurrentItems=True,
+                    allowBrowserFallback=False,
+                )
+            entity_req = req.model_copy(update={"deepVerify": deep_cfg})
+            proposals = await run_deep_verification(
+                [],
+                [],
+                entity_req,
+                session=session,
+                tool_llm_fn=tool_llm_fn,
+                search_fn=search_fn,
+                fetch_fn=fetch_fn,
+            )
+            return VerifyCallbackPayload(
+                jobId=req.jobId,
+                domain=req.domain,
+                status="COMPLETED",
+                latestContentHash=None,
+                proposals=proposals,
+            )
+
         raw_pages = (
             await fetch_corpus_pages_multi(session, req.resolved_sources(), search_fn=search_fn)
             if search_fn is not None

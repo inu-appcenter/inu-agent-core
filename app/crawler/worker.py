@@ -404,6 +404,26 @@ class CrawlerWorker:
                 new_notice_candidates,
                 embedder=self.embedder,
             )
+
+            try:
+                from app.verify.subscription_dispatcher import ChangedPageEvent, dispatch_verify_subscriptions
+
+                stream_events = [
+                    ChangedPageEvent(
+                        url=n.url,
+                        title=n.title,
+                        body_text=n.body,
+                        content_hash=n.content_hash,
+                    )
+                    for n in new_notice_candidates
+                ]
+                await dispatch_verify_subscriptions(
+                    self.sessionmaker,
+                    stream_events,
+                    embedder=self.embedder,
+                )
+            except Exception as exc:
+                logger.debug(f"[VERIFY_STREAM] worker hook skipped ({type(exc).__name__})")
         return processed
 
     async def run(
