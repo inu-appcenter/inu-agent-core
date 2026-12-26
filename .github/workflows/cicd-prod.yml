@@ -113,7 +113,7 @@ jobs:
 
             # Docker Hub 로그인 및 최신 이미지 Pull
             printf '%s\n' '${{ secrets.TOKEN }}' | docker login -u ${{ secrets.USERNAME }} --password-stdin
-            docker compose pull agent-core
+            docker compose pull agent-core crawler-worker
             
             # 컨테이너 실행
             docker compose up -d --remove-orphans
