@@ -75,6 +75,8 @@ class RunContext:
     used_knowledge: bool = False
     prefetched_knowledge: str = ""
     prefetched_knowledge_hit: bool = False
+    prefetched_campus_web: str = ""
+    prefetched_campus_web_hit: bool = False
     autonomy_level: str = "confirm_all"
 
 
@@ -205,6 +207,18 @@ def _has_prior_turn_evidence(task: AgentTask) -> bool:
     return False
 
 
+def combined_prefetched_evidence(rt: Optional[RunContext]) -> str:
+    """0단계에서 병렬 조회된 지식·교내 통합검색 근거를 단일 문자열로 결합한다."""
+    if rt is None:
+        return ""
+    parts: List[str] = []
+    if rt.prefetched_knowledge:
+        parts.append(rt.prefetched_knowledge)
+    if rt.prefetched_campus_web:
+        parts.append(rt.prefetched_campus_web)
+    return "\n".join(parts)
+
+
 def _turn_evidence(
     task: AgentTask,
     rt: Optional[RunContext] = None,
@@ -213,8 +227,9 @@ def _turn_evidence(
     max_prior_chars: int = 4000,
 ) -> str:
     parts: List[str] = []
-    if rt is not None and rt.prefetched_knowledge:
-        parts.append(rt.prefetched_knowledge)
+    combined = combined_prefetched_evidence(rt)
+    if combined:
+        parts.append(combined)
     cur_tools: List[str] = []
     prior_tools: List[str] = []
     seen_users = 0

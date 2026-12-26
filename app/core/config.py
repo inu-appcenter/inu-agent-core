@@ -92,6 +92,10 @@ class Settings(BaseSettings):
 
     # Campus Web Unified Search & Crawler
     CAMPUS_SEARCH_ENABLED: bool = True
+    CAMPUS_SEARCH_PREFETCH_ENABLED: bool = True
+    CAMPUS_SEARCH_PREFETCH_TIMEOUT: float = 3.5
+    CAMPUS_SEARCH_PREFETCH_LIMIT: int = 4
+    CAMPUS_SEARCH_PREFETCH_MIN_SCORE: float = 0.15
     CRAWLER_EMBEDDING_BASE_URL: str = ""
     CRAWLER_EMBEDDING_API_KEY: str = ""
     CRAWLER_EMBEDDING_MODEL: str = "nlpai-lab/KURE-v1"

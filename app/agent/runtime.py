@@ -61,7 +61,12 @@ from app.agent.interrupts import (
     pause_task,
     resolve_pending_with_message,
 )
-from app.agent.campus_search import SEARCH_CAMPUS_WEB, search_campus_web
+from app.agent.campus_search import (
+    SEARCH_CAMPUS_WEB,
+    campus_search_enabled,
+    prefetch_campus_web,
+    search_campus_web,
+)
 from app.agent.knowledge_search import (
     SEARCH_KNOWLEDGE,
     knowledge_search_enabled,
@@ -125,6 +130,7 @@ from app.agent.turn_context import (
     _user_turn,
     assign_call_ids,
     build_run_context,
+    combined_prefetched_evidence,
     should_review_answer,
     task_source,
 )
@@ -400,20 +406,44 @@ class AgentRuntime:
         ls = LoopState()
         latest_user = task.latest_user_message()
         has_prior_evidence = _has_prior_turn_evidence(task)
-        can_prefetch = (
+        should_prefetch = should_prefetch_knowledge(latest_user, has_prior_evidence)
+        can_prefetch_knowledge = (
             not rt.prefetched_knowledge_hit
             and knowledge_search_enabled()
             and settings.KNOWLEDGE_PREFETCH_ENABLED
-            and should_prefetch_knowledge(latest_user, has_prior_evidence)
+            and should_prefetch
         )
-        if can_prefetch:
-            hints_text, prefetched_raw = await asyncio.gather(
+        can_prefetch_campus = (
+            not rt.prefetched_campus_web_hit
+            and campus_search_enabled()
+            and settings.CAMPUS_SEARCH_PREFETCH_ENABLED
+            and should_prefetch
+        )
+        if can_prefetch_knowledge or can_prefetch_campus:
+            async def _noop_prefetch() -> Optional[str]:
+                return None
+
+            hints_text, prefetched_raw, prefetched_campus_raw = await asyncio.gather(
                 load_memory_hints(task, self._retrieval_query(task)),
-                prefetch_knowledge(
-                    latest_user,
-                    limit=settings.KNOWLEDGE_PREFETCH_LIMIT,
-                    timeout=settings.KNOWLEDGE_PREFETCH_TIMEOUT,
-                    context={"inuchat_history": _extract_inuchat_history(task), "session_id": task.task_id},
+                (
+                    prefetch_knowledge(
+                        latest_user,
+                        limit=settings.KNOWLEDGE_PREFETCH_LIMIT,
+                        timeout=settings.KNOWLEDGE_PREFETCH_TIMEOUT,
+                        context={"inuchat_history": _extract_inuchat_history(task), "session_id": task.task_id},
+                    )
+                    if can_prefetch_knowledge
+                    else _noop_prefetch()
+                ),
+                (
+                    prefetch_campus_web(
+                        latest_user,
+                        limit=settings.CAMPUS_SEARCH_PREFETCH_LIMIT,
+                        timeout=settings.CAMPUS_SEARCH_PREFETCH_TIMEOUT,
+                        min_score=settings.CAMPUS_SEARCH_PREFETCH_MIN_SCORE,
+                    )
+                    if can_prefetch_campus
+                    else _noop_prefetch()
                 ),
             )
             ls.playbook_hint_text = hints_text
@@ -426,6 +456,16 @@ class AgentRuntime:
                     status_id=f"prefetch_{uuid4().hex[:8]}",
                     status_title="학교 공식 자료 확인 완료",
                     status_category="INU_AI_KNOWLEDGE",
+                    status_state="completed",
+                )
+            if prefetched_campus_raw:
+                rt.prefetched_campus_web = _truncate(prefetched_campus_raw, KNOWLEDGE_RESULT_CHARS)
+                rt.prefetched_campus_web_hit = True
+                yield AgentStreamEvent(
+                    event_type="STATUS",
+                    status_id=f"prefetch_campus_{uuid4().hex[:8]}",
+                    status_title="교내 사이트 통합검색 완료",
+                    status_category="CAMPUS_SEARCH",
                     status_state="completed",
                 )
         else:
@@ -460,9 +500,12 @@ class AgentRuntime:
             evidence = _turn_evidence(task, rt)
             has_evidence = bool(evidence.strip())
             followup_hold = not ls.retried_unchecked_no and _user_turn(task) > 1 and not has_evidence
+            has_prefetched = rt.prefetched_knowledge_hit or rt.prefetched_campus_web_hit
             absence_hold = (
-                not ls.checked_absence and _looked_up_this_turn(task)
-                and not _opened_page_this_turn(task) and not _turn_auth_blocked(task)
+                not ls.checked_absence
+                and (_looked_up_this_turn(task) or has_prefetched)
+                and not _opened_page_this_turn(task)
+                and not _turn_auth_blocked(task)
             )
             guard_hold = declined_pending or is_prompt_leak_attempt(task.latest_user_message())
             zero_tool_hold = (
@@ -807,7 +850,7 @@ class AgentRuntime:
             draft,
             shown,
             review_tokens_fn=stream_review_tokens,
-            extra_evidence=(rt.prefetched_knowledge if rt is not None else ""),
+            extra_evidence=combined_prefetched_evidence(rt),
         ):
             yield line
 
@@ -818,7 +861,7 @@ class AgentRuntime:
             self._prompt_messages(task),
             note,
             stream_chat_fn=llm_client.stream_chat,
-            extra_evidence=rt.prefetched_knowledge,
+            extra_evidence=combined_prefetched_evidence(rt),
         ):
             yield ev
         async for ev in self._complete(task):
