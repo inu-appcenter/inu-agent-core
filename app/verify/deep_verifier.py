@@ -370,6 +370,30 @@ async def _default_tool_llm(messages: List[Dict[str, Any]], tools: List[Dict[str
     )
 
 
+def _extract_tool_call(tc: Dict[str, Any], turn: int) -> Tuple[str, str, Dict[str, Any]]:
+    """OpenAI 중첩 tool_calls 포맷(function.name/arguments)과 평면 포맷을 모두 정규화한다."""
+    tc_id = str(tc.get("id") or f"call_{turn}")
+    fn_obj = tc.get("function")
+    if isinstance(fn_obj, dict):
+        fn_name = str(fn_obj.get("name") or "").strip()
+        raw_args = fn_obj.get("arguments")
+    else:
+        fn_name = str(tc.get("name") or "").strip()
+        raw_args = tc.get("arguments")
+
+    args: Dict[str, Any] = {}
+    if isinstance(raw_args, dict):
+        args = raw_args
+    elif isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                args = parsed
+        except json.JSONDecodeError:
+            logger.warning(f"[VERIFY_DEEP] failed to parse tool arguments JSON for tool={fn_name}")
+    return tc_id, fn_name, args
+
+
 def _wrap_untrusted(text: str) -> str:
     clipped = (text or "")[:_MAX_TOOL_RESULT_CHARS]
     return f"<UNTRUSTED_WEB_CONTENT>\n{_sanitize_untrusted(clipped)}\n</UNTRUSTED_WEB_CONTENT>"
@@ -452,13 +476,15 @@ async def deep_verify_item(
             break
 
         for tc in tool_calls:
-            tc_id = str(tc.get("id") or f"call_{turn}")
-            fn_name = str(tc.get("name") or "")
-            args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+            tc_id, fn_name, args = _extract_tool_call(tc, turn)
+            logger.info(
+                f"[VERIFY_DEEP] job={req.jobId} target={target_id} turn={steps_used} tool={fn_name or 'empty'}"
+            )
 
             if fn_name == "submit_verdict":
                 action = str(args.get("action") or "").upper().strip()
                 if action == "KEEP":
+                    logger.info(f"[VERIFY_DEEP] job={req.jobId} target={target_id} verdict=KEEP")
                     return None
                 if action == "CREATE" and target_id is not None:
                     messages.append(
@@ -474,6 +500,9 @@ async def deep_verify_item(
                 norm_src = _normalize_url_key(src_url)
                 selected_page = known_pages.get(norm_src)
                 if selected_page is None:
+                    logger.info(
+                        f"[VERIFY_DEEP] job={req.jobId} target={target_id} rejected=unvisited_url url={src_url}"
+                    )
                     messages.append(
                         {
                             "role": "tool",
@@ -497,6 +526,9 @@ async def deep_verify_item(
                 # 지정한 sourceUrl 페이지 단일 목록만 전달해 교차 페이지 치환으로 다른 URL이 채택되는 것을 방지한다.
                 validated = validate_candidates([cand], [selected_page], strict_req)
                 if not validated:
+                    logger.info(
+                        f"[VERIFY_DEEP] job={req.jobId} target={target_id} rejected=schema_or_quote action={action}"
+                    )
                     messages.append(
                         {
                             "role": "tool",
@@ -508,6 +540,9 @@ async def deep_verify_item(
                     continue
 
                 upgraded = validated[0]
+                logger.info(
+                    f"[VERIFY_DEEP] job={req.jobId} target={target_id} accepted action={upgraded.action} steps={steps_used} url={upgraded.evidence.sourceUrl}"
+                )
                 return upgraded.model_copy(update={"deepVerified": True, "deepTraceSteps": steps_used})
 
             if fn_name == "verify_campus_search":

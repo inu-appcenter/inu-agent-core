@@ -439,3 +439,102 @@ async def test_deep_verify_browser_read_blocks_disallowed_redirect_final_url():
     assert len(tool_outputs) == 1
     assert "차단됨" in tool_outputs[0]
     assert merged[0].deepVerified is False
+
+
+@pytest.mark.asyncio
+async def test_deep_verify_parses_openai_nested_tool_calls_format():
+    """llm_client.chat_with_tools()의 실제 반환 포맷(function.name/arguments)을 정상 파싱하는지 검증."""
+    import json
+
+    base_page = deduplicate_pages(
+        [
+            SimpleNamespace(
+                id=1,
+                canonical_url="https://www.inu.ac.kr/inu/642/subview.do",
+                host="www.inu.ac.kr",
+                title="편의/복지",
+                body_text="쿱스켓(복지회관점)_생협 | 11호관 복지회관 1층 | 834-4704",
+                content_hash="h642",
+                crawled_at=datetime(2026, 12, 25, tzinfo=timezone.utc),
+            )
+        ]
+    )
+    req = _make_req(
+        currentItems=[{"id": 61, "name": "CU 복지회관점", "locationLabel": "11호관"}],
+        deepVerify=DeepVerifyConfig(enabled=True, maxItems=1, maxTurnsPerItem=3, timeoutPerItemSeconds=5.0),
+    )
+
+    responses = [
+        {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "verify_fetch_url",
+                        "arguments": json.dumps({"url": "https://www.inu.ac.kr/inu/642/subview.do"}),
+                    },
+                }
+            ],
+            "raw_message": {"role": "assistant", "content": None},
+        },
+        {
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {
+                        "name": "submit_verdict",
+                        "arguments": {
+                            "action": "UPDATE",
+                            "proposedValue": {
+                                "name": "쿱스켓(복지회관점)_생협",
+                                "locationLabel": "11호관 복지회관 1층",
+                                "roomNumber": "1층",
+                                "recommendation": "APPLY_PROPOSED",
+                            },
+                            "quote": "쿱스켓(복지회관점)_생협 | 11호관 복지회관 1층 | 834-4704",
+                            "sourceUrl": "https://www.inu.ac.kr/inu/642/subview.do",
+                            "reason": "상호 변경 확인",
+                            "confidence": "HIGH",
+                        },
+                    },
+                }
+            ],
+            "raw_message": {"role": "assistant", "content": None},
+        },
+    ]
+    idx = 0
+
+    async def fake_llm(messages, tools):
+        nonlocal idx
+        out = responses[idx]
+        idx += 1
+        return out
+
+    fake_fetch = AsyncMock(
+        return_value=(
+            "https://www.inu.ac.kr/inu/642/subview.do",
+            "편의/복지",
+            "쿱스켓(복지회관점)_생협 | 11호관 복지회관 1층 | 834-4704",
+            "h642",
+        )
+    )
+
+    merged = await run_deep_verification(
+        [],
+        base_page,
+        req,
+        approved_hosts=set(),
+        tool_llm_fn=fake_llm,
+        fetch_fn=fake_fetch,
+    )
+    assert fake_fetch.await_count == 1
+    assert len(merged) == 1
+    assert merged[0].deepVerified is True
+    assert merged[0].deepTraceSteps == 2
+    assert merged[0].targetId == "61"
+    assert merged[0].proposedValue["name"] == "쿱스켓(복지회관점)_생협"
+    assert merged[0].evidence.quoteVerified is True
