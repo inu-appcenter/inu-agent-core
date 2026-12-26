@@ -66,10 +66,19 @@ def test_format_campus_map_body_includes_metadata_and_rooms():
     assert "1층: 101호 입학관리과, 104호 학사과" in body
 
 
+class _FakeNestedTx:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
 class _FakeSession:
     def __init__(self, site):
         self._site = site
         self.committed = False
+        self.added = []
 
     async def __aenter__(self):
         return self
@@ -77,7 +86,19 @@ class _FakeSession:
     async def __aexit__(self, *args):
         return False
 
+    def begin_nested(self):
+        return _FakeNestedTx()
+
+    def add(self, obj):
+        self.added.append(obj)
+
+    async def flush(self):
+        return None
+
     async def execute(self, stmt):
+        sql_text = str(stmt)
+        if "crawl_frontier" in sql_text:
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
         return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [self._site]))
 
     async def commit(self):
