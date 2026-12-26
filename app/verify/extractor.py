@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import timedelta, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from app.core.logging import logger
@@ -13,6 +14,7 @@ from app.verify.schemas import VerifyJobRequest
 
 LLMCallFn = Callable[[List[Dict[str, Any]], Dict[str, Any]], Awaitable[str]]
 
+_KST = timezone(timedelta(hours=9))
 _MAX_BODY_CHARS_PER_PAGE = 12000
 _MAX_TOTAL_BODY_CHARS = 24000
 _JSON_OBJ_RE = re.compile(r"\{.*\}", re.S)
@@ -87,8 +89,17 @@ def _format_pages(pages: Sequence[CorpusPage]) -> Tuple[str, List[CorpusPage]]:
         safe_title = _sanitize_untrusted(page.title)
         remaining -= take
         included.append(page)
+        if page.published_at is not None:
+            pub_dt = (
+                page.published_at.replace(tzinfo=timezone.utc)
+                if page.published_at.tzinfo is None
+                else page.published_at
+            )
+            pub_str = pub_dt.astimezone(_KST).date().isoformat()
+        else:
+            pub_str = "unknown"
         parts.append(
-            f"[PAGE index={idx}]\n"
+            f"[PAGE index={idx} role={page.source_role} published_at={pub_str}]\n"
             f"<UNTRUSTED_WEB_CONTENT>\n"
             f"url: {safe_url}\n"
             f"title: {safe_title}\n"
@@ -124,7 +135,8 @@ def build_messages(
         "- UPDATE/ARCHIVE는 targetId에 currentItems의 식별자 값을 문자열로 넣으세요.\n"
         "- CREATE는 targetId를 null로 두세요.\n"
         "- CREATE/UPDATE는 proposedValue를 반드시 위 JSON Schema에 맞춰 채우세요.\n"
-        "- pageIndex는 근거를 발췌한 [PAGE index=N]의 N입니다.\n"
+        "- pageIndex는 근거를 발췌한 [PAGE index=N role=... published_at=...]의 N입니다.\n"
+        "- role=REFERENCE는 공식 기준 안내 페이지, role=SEARCH는 검색으로 추가 수집된 공지/문서입니다. 충돌 시 더 최신 published_at 근거를 우선 검토하고 사유에 날짜를 적으세요.\n"
         "- quote는 반드시 해당 페이지 body 안에 존재하는 원문 한 줄을 오탈자·생략·요약 없이 그대로 복사하세요.\n"
         "- 출력 형식 예시: {\"proposals\":[{\"action\":\"UPDATE\",\"targetId\":\"53\",\"pageIndex\":0,\"proposedValue\":{...},\"quote\":\"원문 한 줄 그대로\",\"reason\":\"변경 사유\",\"confidence\":\"HIGH\"}]}\n"
         "- 변경 사항이 없으면 {\"proposals\": []}를 반환하세요.",

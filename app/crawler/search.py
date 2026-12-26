@@ -574,6 +574,7 @@ async def hybrid_search(
         raw_vec_rows = await _run_postgres_vec(session, query_vec) if query_vec else []
 
         results: Optional[List[Dict[str, Any]]] = None
+        reranker_used = False
         if effective_reranker is not None:
             stage1_vec = [r for r in raw_vec_rows if float(r.get("dist", 1.0)) <= RERANK_STAGE1_VECTOR_DISTANCE]
             stage1 = _merge_rrf(
@@ -590,6 +591,7 @@ async def hybrid_search(
                     results = await _apply_reranker(
                         effective_reranker, raw_combined, stage1, hint_site_ids=hint_set, limit=limit
                     )
+                    reranker_used = True
                 except Exception as exc:
                     logger.warning(f"[CAMPUS_SEARCH] reranker failed, falling back to RRF: {exc}")
 
@@ -617,6 +619,7 @@ async def hybrid_search(
             limit,
             reranker=effective_reranker,
         )
+        reranker_used = effective_reranker is not None
 
     return {
         "count": len(results),
@@ -624,5 +627,6 @@ async def hybrid_search(
         "site_hint": effective_hint,
         "highlight_terms": highlight_terms,
         "degraded_keyword_only": degraded,
+        "reranker_used": reranker_used,
         "results": results,
     }

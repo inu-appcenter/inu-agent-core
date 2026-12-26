@@ -16,6 +16,24 @@ class SourceSpec(BaseModel):
     )
     siteIds: List[str] = Field(default_factory=list, max_length=50)
     keywords: List[str] = Field(default_factory=list, max_length=20)
+    searchQueries: List[str] = Field(
+        default_factory=list,
+        max_length=5,
+        description="hybrid_search(pg_trgm + pgvector + Reranker) 질의 목록",
+    )
+    siteHint: Optional[str] = Field(default=None, max_length=100)
+    minScore: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=2.0,
+        description="리랭커/검색 점수 하한 컷오프 (미달 시 결과 제외, 0건 반환 가능)",
+    )
+    maxAgeDays: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=3650,
+        description="게시일(published_at) 기준 최대 경과 일수",
+    )
     maxPages: int = Field(default=5, ge=1, le=20)
 
 
