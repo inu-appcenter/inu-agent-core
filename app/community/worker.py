@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.community.generator import ChatLLMFn, EmbedFn, default_chat_llm, default_embed_fn, generate_post, generate_reply
 from app.community.portal_client import PortalCommunityClient
+from app.community.schedule_plan import reply_delay_minutes_for_post
 from app.community.seed_picker import CommunitySeed, collect_live_seeds, load_recent_seed_keys, pick_weighted_seed
 from app.core.config import settings
 from app.core.logging import logger
@@ -17,6 +18,7 @@ from app.db.models import CommunityBotLog
 from app.proactive.nudge_guard import KST
 
 BOT_SEED_REPLY_PROBABILITY = 0.30
+ORGANIC_TRAFFIC_DAMPEN_THRESHOLD = 3
 
 
 async def _count_today_logs(session: Optional[AsyncSession], action_type: str, now_kst: datetime) -> int:
@@ -113,7 +115,8 @@ def _select_reply_target(
                 if created_dt.tzinfo is None:
                     created_dt = created_dt.replace(tzinfo=KST)
                 age_min = (local - created_dt.astimezone(KST)).total_seconds() / 60.0
-                if age_min < 10 or age_min > 180:
+                min_delay = reply_delay_minutes_for_post(int(cand.get("postId") or 0))
+                if age_min < min_delay or age_min > 180:
                     continue
             except ValueError:
                 pass
@@ -161,6 +164,14 @@ async def run_community_post_cycle(
             return {"status": "skipped_daily_limit", "today": today_count}
 
     client = portal_client or PortalCommunityClient()
+    if not force:
+        try:
+            recent = await client.get_candidates(hours=2, max_replies=10)
+            organic_count = sum(1 for c in recent if not bool(c.get("authorIsBot")))
+            if organic_count >= ORGANIC_TRAFFIC_DAMPEN_THRESHOLD:
+                return {"status": "skipped_organic_traffic", "organic_count": organic_count}
+        except Exception:
+            pass
     bots = await client.get_active_bots()
     if not bots:
         return {"status": "skipped_no_active_bots"}
@@ -245,6 +256,14 @@ async def run_community_reply_cycle(
             return {"status": "skipped_daily_limit", "today": today_count}
 
     client = portal_client or PortalCommunityClient()
+    if not force:
+        try:
+            recent = await client.get_candidates(hours=2, max_replies=10)
+            organic_count = sum(1 for c in recent if not bool(c.get("authorIsBot")))
+            if organic_count >= ORGANIC_TRAFFIC_DAMPEN_THRESHOLD:
+                return {"status": "skipped_organic_traffic", "organic_count": organic_count}
+        except Exception:
+            pass
     bots = await client.get_active_bots()
     candidates = await client.get_candidates(hours=24 if force else 3, max_replies=5 if force else 1)
     if not bots or not candidates:
