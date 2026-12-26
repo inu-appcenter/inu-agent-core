@@ -157,6 +157,11 @@ def validate_candidates(
         seen_dedup.add(dedup_key)
 
         reason = str(cand.get("reason") or "").strip()[:500] or f"{action} 제안"
+        raw_uncertainty = cand.get("uncertaintyNote")
+        uncertainty_note: Optional[str] = None
+        if isinstance(raw_uncertainty, str):
+            cleaned_uncertainty = raw_uncertainty.strip()[:500]
+            uncertainty_note = cleaned_uncertainty if cleaned_uncertainty else None
 
         verified.append(
             VerifyProposal(
@@ -166,6 +171,7 @@ def validate_candidates(
                 proposedValue=proposed_value,
                 evidence=evidence,
                 reason=reason,
+                uncertaintyNote=uncertainty_note,
                 confidence=confidence,  # type: ignore[arg-type]
                 dedupKey=dedup_key,
             )

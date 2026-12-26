@@ -187,6 +187,11 @@ async def test_deep_verify_search_fetch_submit_verdict_upgrades_proposal():
     assert len(merged) == 1
     assert merged[0].deepVerified is True
     assert merged[0].deepTraceSteps == 3
+    assert merged[0].deepTrace == [
+        "검색: 카페ING 도서관점 (1건)",
+        "조회: https://www.inu.ac.kr/bbs/ui/999/artclView.do",
+        "판정: UPDATE",
+    ]
     assert merged[0].evidence.quoteVerified is True
     assert merged[0].evidence.sourceUrl == "https://www.inu.ac.kr/bbs/ui/999/artclView.do"
     assert merged[0].proposedValue["name"] == "카페ING 도서관점"
