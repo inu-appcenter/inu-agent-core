@@ -168,6 +168,15 @@ async def run_community_post_cycle(
             return {"status": "skipped_daily_limit", "today": today_count}
 
     client = portal_client or PortalCommunityClient()
+    if not force:
+        try:
+            flags = await client.get_feature_flags()
+        except Exception as exc:
+            logger.warning(f"[COMMUNITY_BOT] post flag check failed ({type(exc).__name__})")
+            return {"status": "skipped_feature_flag_disabled"}
+        if isinstance(flags, dict) and not flags.get("postEnabled", False):
+            return {"status": "skipped_feature_flag_disabled"}
+
     recent_posts: List[Dict[str, Any]] = []
     try:
         recent_posts = await client.get_candidates(hours=48 if force else 2, max_replies=10)
@@ -314,6 +323,15 @@ async def run_community_reply_cycle(
             return {"status": "skipped_daily_limit", "today": today_count}
 
     client = portal_client or PortalCommunityClient()
+    if not force:
+        try:
+            flags = await client.get_feature_flags()
+        except Exception as exc:
+            logger.warning(f"[COMMUNITY_BOT] reply flag check failed ({type(exc).__name__})")
+            return {"status": "skipped_feature_flag_disabled"}
+        if isinstance(flags, dict) and not flags.get("replyEnabled", False):
+            return {"status": "skipped_feature_flag_disabled"}
+
     candidates = await client.get_candidates(hours=24 if force else 3, max_replies=5 if force else 1)
     if not force:
         cutoff_2h = local - timedelta(hours=2)
