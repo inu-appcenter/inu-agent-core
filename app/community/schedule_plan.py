@@ -37,11 +37,15 @@ def build_daily_post_slots(
     max_daily_limit: int,
     *,
     is_off_day: Optional[bool] = None,
+    active_start_hour: int = 8,
+    active_end_hour: int = 2,
     rng: Optional[random.Random] = None,
 ) -> List[str]:
-    """하루 발행 시각("HH:MM") 목록을 시간대 가중치 + 최소 90분 간격으로 생성한다."""
+    """하루 발행 시각("HH:MM") 목록을 시간대 가중치 + 최소 간격으로 생성한다."""
     if max_daily_limit <= 0:
         return []
+    from app.community.runtime_config import is_within_active_hours
+
     local = day_kst.astimezone(KST) if day_kst.tzinfo else day_kst.replace(tzinfo=KST)
     if is_off_day is None:
         hctx = get_holiday_context(local)
@@ -60,13 +64,31 @@ def build_daily_post_slots(
         high = max(low, max_daily_limit)
     target_count = r.randint(low, high)
 
-    weights = [w for _, _, w in HOURLY_WEIGHT_BUCKETS]
+    allowed_hours = [h for h in range(24) if is_within_active_hours(h, active_start_hour, active_end_hour)]
+    if not allowed_hours:
+        allowed_hours = list(range(24))
+
+    filtered_buckets: List[Tuple[int, int, float]] = []
+    for start_h, end_h, weight in HOURLY_WEIGHT_BUCKETS:
+        hrs = [h for h in range(start_h, end_h + 1) if h in allowed_hours]
+        if hrs:
+            filtered_buckets.append((hrs[0], hrs[-1], weight))
+
+    if filtered_buckets:
+        buckets = filtered_buckets
+        weights = [w for _, _, w in buckets]
+    else:
+        buckets = [(h, h, 1.0) for h in allowed_hours]
+        weights = [1.0 for _ in buckets]
+
     chosen_minutes: List[int] = []
     for _ in range(target_count * 40):
         if len(chosen_minutes) >= target_count:
             break
-        start_h, end_h, _ = r.choices(HOURLY_WEIGHT_BUCKETS, weights=weights, k=1)[0]
+        start_h, end_h, _ = r.choices(buckets, weights=weights, k=1)[0]
         hour = r.randint(start_h, end_h)
+        if hour not in allowed_hours:
+            hour = r.choice(allowed_hours)
         minute = r.randint(0, 59)
         total_min = hour * 60 + minute
         if all(abs(total_min - existing) >= MIN_POST_GAP_MINUTES for existing in chosen_minutes):
@@ -76,11 +98,18 @@ def build_daily_post_slots(
     return [f"{m // 60:02d}:{m % 60:02d}" for m in chosen_minutes]
 
 
-async def get_or_create_daily_slots(now_kst: datetime, max_daily_limit: int) -> List[str]:
-    """오늘 날짜의 랜덤 발행 슬롯을 Redis에서 조회하거나 1회 생성해 저장한다."""
+async def get_or_create_daily_slots(
+    now_kst: datetime,
+    max_daily_limit: int,
+    *,
+    active_start_hour: int = 8,
+    active_end_hour: int = 2,
+) -> List[str]:
+    """오늘 날짜·정책 해시별 랜덤 발행 슬롯을 Redis에서 조회하거나 1회 생성해 저장한다."""
     local = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
     date_key = local.strftime("%Y-%m-%d")
-    redis_key = f"community:bot:slots:{date_key}"
+    policy_key = f"{date_key}:{max_daily_limit}:{active_start_hour}:{active_end_hour}"
+    redis_key = f"community:bot:slots:{policy_key}"
 
     try:
         from app.core.redis_client import redis_manager
@@ -92,17 +121,27 @@ async def get_or_create_daily_slots(now_kst: datetime, max_daily_limit: int) -> 
                 parsed = json.loads(raw)
                 if isinstance(parsed, list):
                     return [str(x) for x in parsed]
-            slots = build_daily_post_slots(local, max_daily_limit)
+            slots = build_daily_post_slots(
+                local,
+                max_daily_limit,
+                active_start_hour=active_start_hour,
+                active_end_hour=active_end_hour,
+            )
             await client.set(redis_key, json.dumps(slots), ex=_REDIS_TTL_SECONDS)
             return slots
     except Exception:
         pass
 
-    cached = _mem_daily_slots.get(date_key)
+    cached = _mem_daily_slots.get(policy_key)
     if cached is not None:
         return cached
-    slots = build_daily_post_slots(local, max_daily_limit)
-    _mem_daily_slots[date_key] = slots
+    slots = build_daily_post_slots(
+        local,
+        max_daily_limit,
+        active_start_hour=active_start_hour,
+        active_end_hour=active_end_hour,
+    )
+    _mem_daily_slots[policy_key] = slots
     return slots
 
 

@@ -20,6 +20,7 @@ from app.community.generator import (
     plan_community_post,
 )
 from app.community.portal_client import PortalCommunityClient
+from app.community.runtime_config import is_within_active_hours, load_runtime_config
 from app.community.schedule_plan import reply_delay_minutes_for_post
 from app.community.seed_picker import load_recent_seed_keys
 from app.core.config import settings
@@ -159,23 +160,22 @@ async def run_community_post_cycle(
     is_dry = settings.COMMUNITY_BOT_DRY_RUN if dry_run is None else dry_run
     r = rng or random.Random()
 
-    if not force and 2 <= local.hour < 8:
+    client = portal_client or PortalCommunityClient()
+    runtime_cfg = await load_runtime_config(client)
+    policy = runtime_cfg.policy
+
+    if not force and not is_within_active_hours(local.hour, policy.active_start_hour, policy.active_end_hour):
         return {"status": "skipped_quiet_hours"}
 
     if not force:
+        if not runtime_cfg.flags.get("postEnabled", False):
+            return {"status": "skipped_feature_flag_disabled"}
         today_count = await _count_today_logs(session, "post", local)
-        if today_count >= int(settings.COMMUNITY_BOT_DAILY_POST_LIMIT):
+        if today_count >= policy.daily_post_limit:
             return {"status": "skipped_daily_limit", "today": today_count}
 
-    client = portal_client or PortalCommunityClient()
-    if not force:
-        try:
-            flags = await client.get_feature_flags()
-        except Exception as exc:
-            logger.warning(f"[COMMUNITY_BOT] post flag check failed ({type(exc).__name__})")
-            return {"status": "skipped_feature_flag_disabled"}
-        if isinstance(flags, dict) and not flags.get("postEnabled", False):
-            return {"status": "skipped_feature_flag_disabled"}
+    if not runtime_cfg.bot_categories:
+        return {"status": "skipped_no_allowed_categories"}
 
     recent_posts: List[Dict[str, Any]] = []
     try:
@@ -222,9 +222,10 @@ async def run_community_post_cycle(
         cooldown_keys=cooldown_keys,
     )
 
+    campus_fact_prob = max(0.0, min(1.0, policy.campus_fact_ratio / 100.0))
     target_mode = (
         "campus_fact"
-        if briefing.has_fact_sources() and r.random() < CAMPUS_FACT_MODE_PROBABILITY
+        if briefing.has_fact_sources() and r.random() < campus_fact_prob
         else "timely_everyday"
     )
     plan = await plan_community_post(
@@ -232,6 +233,7 @@ async def run_community_post_cycle(
         briefing=briefing,
         cooldown_keys=cooldown_keys,
         target_mode=target_mode,
+        allowed_categories=runtime_cfg.bot_categories,
         llm_fn=llm_fn,
     )
     if plan is None:
@@ -248,6 +250,7 @@ async def run_community_post_cycle(
         plan=plan,
         verified_fact=verified_fact,
         recent_embeddings=recent_vecs,
+        allowed_categories=runtime_cfg.bot_categories,
         llm_fn=llm_fn,
         embed_fn=embed_fn,
     )
@@ -267,19 +270,19 @@ async def run_community_post_cycle(
         if created_post_id is None:
             return {"status": "publish_failed"}
 
-    log_row = CommunityBotLog(
-        action_type="post",
-        persona_code=str(bot["code"]),
-        seed_type=plan["mode"],
-        seed_key=plan["topic_key"],
-        created_post_id=created_post_id,
-        title=title,
-        content=content,
-        embedding_json=vec,
-        dry_run=is_dry,
-        created_at=local,
-    )
-    await _safe_record_log(session, log_row)
+        log_row = CommunityBotLog(
+            action_type="post",
+            persona_code=str(bot["code"]),
+            seed_type=plan["mode"],
+            seed_key=plan["topic_key"],
+            created_post_id=created_post_id,
+            title=title,
+            content=content,
+            embedding_json=vec,
+            dry_run=False,
+            created_at=local,
+        )
+        await _safe_record_log(session, log_row)
     logger.info(
         f"[COMMUNITY_BOT] post dry_run={is_dry} force={force} mode={plan['mode']} "
         f"topic={plan['topic_key']} rag={bool(verified_fact)} code={bot['code']} postId={created_post_id} title={title}"
@@ -394,16 +397,16 @@ async def run_community_reply_cycle(
             if reply_id is None:
                 return {"status": "publish_failed", "target_post_id": target_post_id}
 
-        log_row = CommunityBotLog(
-            action_type="reply",
-            persona_code=str(bot["code"]),
-            target_post_id=target_post_id,
-            title=str(target_post.get("title") or ""),
-            content=reply_text,
-            dry_run=is_dry,
-            created_at=local,
-        )
-        await _safe_record_log(session, log_row)
+            log_row = CommunityBotLog(
+                action_type="reply",
+                persona_code=str(bot["code"]),
+                target_post_id=target_post_id,
+                title=str(target_post.get("title") or ""),
+                content=reply_text,
+                dry_run=False,
+                created_at=local,
+            )
+            await _safe_record_log(session, log_row)
         logger.info(
             f"[COMMUNITY_BOT] reply dry_run={is_dry} force={force} "
             f"code={bot['code']} postId={target_post_id} tried={tried_post_ids}"

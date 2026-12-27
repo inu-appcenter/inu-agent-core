@@ -19,6 +19,15 @@ from app.community.filters import (
 )
 from app.community.generator import ChatLLMFn, RagLookupFn, _parse_json_obj, default_chat_llm
 from app.community.portal_client import PortalCommunityClient
+from app.community.runtime_config import (
+    CategorySpec,
+    DEFAULT_ROUNDUP_THEMES,
+    RoundupThemeSpec,
+    format_category_prompt_block,
+    is_within_active_hours,
+    load_runtime_config,
+    resolve_roundup_themes,
+)
 from app.core.config import settings
 from app.core.logging import logger
 from app.db.models import CommunityBotLog
@@ -151,8 +160,16 @@ def _is_narrow_audience(event: CuratableEvent) -> bool:
     return False
 
 
-def _classify_roundup_theme(event: CuratableEvent) -> Optional[Tuple[str, str, str]]:
+def _classify_roundup_theme(
+    event: CuratableEvent,
+    themes: Optional[Sequence[RoundupThemeSpec]] = None,
+) -> Optional[Tuple[str, str, str]]:
     text = f"{event.category_hint} {event.title}".lower()
+    if themes is not None:
+        for t in themes:
+            if any(k.lower() in text for k in t.keywords):
+                return t.theme, t.board_category, t.default_rag_query
+        return None
     for theme_name, board_cat, keywords, default_rag in ROUNDUP_THEMES:
         if any(k in text for k in keywords):
             return theme_name, board_cat, default_rag
@@ -161,6 +178,8 @@ def _classify_roundup_theme(event: CuratableEvent) -> Optional[Tuple[str, str, s
 
 def find_roundup_cluster(
     events: Sequence[CuratableEvent],
+    *,
+    themes: Optional[Sequence[RoundupThemeSpec]] = None,
 ) -> Optional[Tuple[str, str, str, List[CuratableEvent]]]:
     """소수 대상이 아닌 미평가 이벤트 중 같은 테마가 2건 이상 모인 가장 큰 묶음을 반환한다."""
     buckets: Dict[str, Tuple[str, str, List[CuratableEvent]]] = {}
@@ -171,7 +190,7 @@ def find_roundup_cluster(
             continue
         if ev.source_type not in ("notice", "council"):
             continue
-        classified = _classify_roundup_theme(ev)
+        classified = _classify_roundup_theme(ev, themes=themes)
         if not classified:
             continue
         theme_name, board_cat, default_rag = classified
@@ -229,10 +248,15 @@ def build_multi_reference_block(events: Sequence[CuratableEvent]) -> str:
     return "[참고 자료]\n" + "\n".join(lines)
 
 
-def _decision_from_score(total: int) -> str:
-    if total >= PUSH_SCORE_THRESHOLD:
+def _decision_from_score(
+    total: int,
+    *,
+    post_threshold: int = POST_SCORE_THRESHOLD,
+    push_threshold: int = PUSH_SCORE_THRESHOLD,
+) -> str:
+    if total >= push_threshold:
         return "POST_AND_PUSH_READY"
-    if total >= POST_SCORE_THRESHOLD:
+    if total >= post_threshold:
         return "POST_ONLY"
     return "SKIP"
 
@@ -428,13 +452,22 @@ async def evaluate_event_value(
     event: CuratableEvent,
     recent_ai_titles: Sequence[str],
     now_kst: datetime,
+    *,
+    allowed_categories: Optional[Sequence[CategorySpec]] = None,
+    post_threshold: int = POST_SCORE_THRESHOLD,
+    push_threshold: int = PUSH_SCORE_THRESHOLD,
     llm_fn: ChatLLMFn = default_chat_llm,
 ) -> Optional[Dict[str, Any]]:
+    cat_specs = tuple(allowed_categories) if allowed_categories else tuple(CategorySpec(n) for n in ALLOWED_CATEGORIES)
+    allowed_names = tuple(c.name for c in cat_specs)
+    default_cat = "정보게시판" if "정보게시판" in allowed_names else allowed_names[0]
+    cat_block = format_category_prompt_block(cat_specs)
     local = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
     recent_block = "\n".join(f"- {t}" for t in recent_ai_titles[:8]) if recent_ai_titles else "- 없음"
     user_prompt = (
         f"[현재 시각]\n- {local.strftime('%Y-%m-%d %H:%M KST')}\n\n"
         f"[최근 발행한 횃불이 AI 글]\n{recent_block}\n\n"
+        f"[허용 카테고리 (반드시 이 목록에서만 선택)]\n{cat_block}\n\n"
         f"[평가 대상 이벤트]\n"
         f"- 출처: {event.source_type} ({event.writer}, {event.date_str})\n"
         f"- 분류: {event.category_hint}\n"
@@ -456,9 +489,9 @@ async def evaluate_event_value(
     student_benefit = _clamp_int(parsed.get("student_benefit"), 0, 25)
     novelty = _clamp_int(parsed.get("novelty"), 0, 15)
     total = target_scope + urgency + student_benefit + novelty
-    category = str(parsed.get("category") or "정보게시판").strip()
-    if category not in ALLOWED_CATEGORIES:
-        category = "정보게시판"
+    category = str(parsed.get("category") or default_cat).strip()
+    if category not in allowed_names:
+        category = default_cat
 
     return {
         "target_scope": target_scope,
@@ -466,7 +499,7 @@ async def evaluate_event_value(
         "student_benefit": student_benefit,
         "novelty": novelty,
         "total": total,
-        "decision": _decision_from_score(total),
+        "decision": _decision_from_score(total, post_threshold=post_threshold, push_threshold=push_threshold),
         "category": category,
         "reason": str(parsed.get("reason") or "").strip()[:180],
         "rag_query": str(parsed.get("rag_query") or "").strip()[:160],
@@ -477,11 +510,15 @@ async def compose_ai_post(
     event: CuratableEvent,
     evaluation: Dict[str, Any],
     verified_fact: Optional[str] = None,
+    *,
+    allowed_categories: Optional[Sequence[CategorySpec]] = None,
     llm_fn: ChatLLMFn = default_chat_llm,
 ) -> Optional[Dict[str, str]]:
+    cat_specs = tuple(allowed_categories) if allowed_categories else tuple(CategorySpec(n) for n in ALLOWED_CATEGORIES)
+    allowed_names = tuple(c.name for c in cat_specs)
     fact_block = verified_fact.strip() if verified_fact and verified_fact.strip() else "별도 RAG 조회 없음 (원문 범위 안에서만 작성)"
     user_prompt = (
-        f"[권장 카테고리]\n- {evaluation['category']}\n\n"
+        f"[권장 카테고리]\n- {evaluation['category']} (허용: {list(allowed_names)})\n\n"
         f"[원문 이벤트]\n"
         f"- 출처: {event.writer} ({event.date_str})\n"
         f"- 제목: {event.title}\n"
@@ -499,7 +536,7 @@ async def compose_ai_post(
         return None
 
     category = str(parsed.get("category") or evaluation["category"]).strip()
-    if category not in ALLOWED_CATEGORIES:
+    if category not in allowed_names:
         category = evaluation["category"]
     title = str(parsed.get("title") or "").strip()[:60]
     body = str(parsed.get("content") or "").strip()
@@ -518,15 +555,19 @@ async def compose_roundup_post(
     board_category: str,
     events: Sequence[CuratableEvent],
     verified_fact: Optional[str] = None,
+    *,
+    allowed_categories: Optional[Sequence[CategorySpec]] = None,
     llm_fn: ChatLLMFn = default_chat_llm,
 ) -> Optional[Dict[str, str]]:
+    cat_specs = tuple(allowed_categories) if allowed_categories else tuple(CategorySpec(n) for n in ALLOWED_CATEGORIES)
+    allowed_names = tuple(c.name for c in cat_specs)
     fact_block = verified_fact.strip() if verified_fact and verified_fact.strip() else "별도 RAG 조회 없음 (원문 범위 안에서만 작성)"
     items_text = "\n\n".join(
         f"[{i}] {ev.title} ({ev.writer}, {ev.date_str})\n- 발췌: {ev.body[:400]}"
         for i, ev in enumerate(events, 1)
     )
     user_prompt = (
-        f"[테마]\n- {theme_name} (권장 카테고리: {board_category}, 총 {len(events)}건)\n\n"
+        f"[테마]\n- {theme_name} (권장 카테고리: {board_category}, 허용: {list(allowed_names)}, 총 {len(events)}건)\n\n"
         f"[묶음 공지 목록]\n{items_text}\n\n"
         f"[확인된 공식 팩트]\n- {fact_block}\n"
     )
@@ -541,7 +582,7 @@ async def compose_roundup_post(
         return None
 
     category = str(parsed.get("category") or board_category).strip()
-    if category not in ALLOWED_CATEGORIES:
+    if category not in allowed_names:
         category = board_category
     title = str(parsed.get("title") or "").strip()[:60]
     body = str(parsed.get("content") or "").strip()
@@ -569,17 +610,22 @@ async def run_ai_curation_cycle(
     local = local.astimezone(KST) if local.tzinfo else local.replace(tzinfo=KST)
     is_dry = settings.COMMUNITY_BOT_DRY_RUN if dry_run is None else dry_run
 
-    if not force and not (8 <= local.hour < 22):
+    client = portal_client or PortalCommunityClient()
+    runtime_cfg = await load_runtime_config(client)
+    policy = runtime_cfg.policy
+
+    if not force and not is_within_active_hours(local.hour, policy.ai_active_start_hour, policy.ai_active_end_hour):
         return {"status": "skipped_quiet_hours"}
 
-    client = portal_client or PortalCommunityClient()
     if not force:
-        flags = await client.get_feature_flags()
-        if not flags.get("aiPostEnabled", False):
+        if not runtime_cfg.flags.get("aiPostEnabled", False):
             return {"status": "skipped_feature_flag_disabled"}
         today_count = await _count_today_ai_posts(session, local)
-        if today_count >= DAILY_AI_POST_LIMIT:
+        if today_count >= policy.ai_daily_post_limit:
             return {"status": "skipped_daily_limit", "today": today_count}
+
+    if not runtime_cfg.ai_categories:
+        return {"status": "skipped_no_allowed_categories"}
 
     events = await collect_curatable_events(local)
     evaluated_keys = await _load_evaluated_keys(session)
@@ -590,12 +636,13 @@ async def run_ai_curation_cycle(
     last_post_dt = await _last_ai_post_time(session)
 
     # 1) 묶음 비교 정리(ROUNDUP) 우선 시도
-    cluster = find_roundup_cluster(candidates)
+    resolved_themes = resolve_roundup_themes(runtime_cfg)
+    cluster = find_roundup_cluster(candidates, themes=resolved_themes) if resolved_themes else None
     if cluster is not None:
         theme_name, board_cat, default_rag, group_events = cluster
         if not force and last_post_dt is not None:
             elapsed_min = (local - last_post_dt).total_seconds() / 60.0
-            if elapsed_min < MIN_AI_POST_GAP_MINUTES:
+            if elapsed_min < policy.ai_min_gap_minutes:
                 return {"status": "skipped_min_gap", "elapsed_minutes": round(elapsed_min, 1), "theme": theme_name}
 
         verified_fact = await rag_fn(default_rag) if (rag_fn is not None and default_rag) else None
@@ -604,6 +651,7 @@ async def run_ai_curation_cycle(
             board_cat,
             group_events,
             verified_fact=verified_fact,
+            allowed_categories=runtime_cfg.ai_categories,
             llm_fn=llm_fn,
         )
         if composed_roundup is not None:
@@ -619,38 +667,38 @@ async def run_ai_curation_cycle(
                 if created_post_id is None:
                     return {"status": "publish_failed", "mode": "ROUNDUP", "theme": theme_name}
 
-            primary = group_events[0]
-            await _safe_log(
-                session,
-                CommunityBotLog(
-                    action_type="ai_post",
-                    persona_code=OFFICIAL_AI_BOT_CODE,
-                    seed_type="ROUNDUP",
-                    seed_key=primary.seed_key,
-                    created_post_id=created_post_id,
-                    title=composed_roundup["title"][:255],
-                    content=composed_roundup["content"],
-                    dry_run=is_dry,
-                    created_at=local,
-                ),
-            )
-            for extra in group_events[1:]:
+                primary = group_events[0]
                 await _safe_log(
                     session,
                     CommunityBotLog(
-                        action_type="ai_eval",
+                        action_type="ai_post",
                         persona_code=OFFICIAL_AI_BOT_CODE,
-                        seed_type="ROUNDUP_INCLUDED",
-                        seed_key=extra.seed_key,
+                        seed_type="ROUNDUP",
+                        seed_key=primary.seed_key,
                         created_post_id=created_post_id,
-                        title=extra.title[:255],
-                        content=f"included_in={primary.seed_key}",
-                        dry_run=is_dry,
+                        title=composed_roundup["title"][:255],
+                        content=composed_roundup["content"],
+                        dry_run=False,
                         created_at=local,
                     ),
                 )
+                for extra in group_events[1:]:
+                    await _safe_log(
+                        session,
+                        CommunityBotLog(
+                            action_type="ai_eval",
+                            persona_code=OFFICIAL_AI_BOT_CODE,
+                            seed_type="ROUNDUP_INCLUDED",
+                            seed_key=extra.seed_key,
+                            created_post_id=created_post_id,
+                            title=extra.title[:255],
+                            content=f"included_in={primary.seed_key}",
+                            dry_run=False,
+                            created_at=local,
+                        ),
+                    )
             logger.info(
-                f"[AI_CURATOR] roundup published theme={theme_name} count={len(group_events)} "
+                f"[AI_CURATOR] roundup dry_run={is_dry} theme={theme_name} count={len(group_events)} "
                 f"postId={created_post_id} rag={bool(verified_fact)}"
             )
             return {
@@ -662,6 +710,7 @@ async def run_ai_curation_cycle(
                 "post_id": created_post_id,
                 "category": composed_roundup["category"],
                 "title": composed_roundup["title"],
+                "content": composed_roundup["content"],
             }
 
     # 2) 단독 속보 평가 (소수 대상은 사전 차단)
@@ -671,22 +720,31 @@ async def run_ai_curation_cycle(
     for event in candidates[:MAX_EVAL_PER_CYCLE]:
         if _is_narrow_audience(event):
             evaluated_summary.append({"seed_key": event.seed_key, "score": 0, "decision": "SKIP_NARROW", "reason": "소수 대상 단독 발행 제외"})
-            await _safe_log(
-                session,
-                CommunityBotLog(
-                    action_type="ai_eval",
-                    persona_code=OFFICIAL_AI_BOT_CODE,
-                    seed_type="SKIP_NARROW",
-                    seed_key=event.seed_key,
-                    title=event.title[:255],
-                    content="소수/단일학과 대상 단독 발행 제외",
-                    dry_run=is_dry,
-                    created_at=local,
-                ),
-            )
+            if not is_dry:
+                await _safe_log(
+                    session,
+                    CommunityBotLog(
+                        action_type="ai_eval",
+                        persona_code=OFFICIAL_AI_BOT_CODE,
+                        seed_type="SKIP_NARROW",
+                        seed_key=event.seed_key,
+                        title=event.title[:255],
+                        content="소수/단일학과 대상 단독 발행 제외",
+                        dry_run=False,
+                        created_at=local,
+                    ),
+                )
             continue
 
-        evaluation = await evaluate_event_value(event, recent_titles, local, llm_fn=llm_fn)
+        evaluation = await evaluate_event_value(
+            event,
+            recent_titles,
+            local,
+            allowed_categories=runtime_cfg.ai_categories,
+            post_threshold=policy.ai_post_score_threshold,
+            push_threshold=policy.ai_push_score_threshold,
+            llm_fn=llm_fn,
+        )
         if evaluation is None:
             continue
 
@@ -695,24 +753,25 @@ async def run_ai_curation_cycle(
         evaluated_summary.append({"seed_key": event.seed_key, "score": total, "decision": decision, "reason": evaluation["reason"]})
 
         if decision == "SKIP":
-            await _safe_log(
-                session,
-                CommunityBotLog(
-                    action_type="ai_eval",
-                    persona_code=OFFICIAL_AI_BOT_CODE,
-                    seed_type="SKIP",
-                    seed_key=event.seed_key,
-                    title=event.title[:255],
-                    content=f"score={total} {evaluation['reason']}",
-                    dry_run=is_dry,
-                    created_at=local,
-                ),
-            )
+            if not is_dry:
+                await _safe_log(
+                    session,
+                    CommunityBotLog(
+                        action_type="ai_eval",
+                        persona_code=OFFICIAL_AI_BOT_CODE,
+                        seed_type="SKIP",
+                        seed_key=event.seed_key,
+                        title=event.title[:255],
+                        content=f"score={total} {evaluation['reason']}",
+                        dry_run=False,
+                        created_at=local,
+                    ),
+                )
             continue
 
         if not force and last_post_dt is not None and total < URGENT_BYPASS_SCORE:
             elapsed_min = (local - last_post_dt).total_seconds() / 60.0
-            if elapsed_min < MIN_AI_POST_GAP_MINUTES:
+            if elapsed_min < policy.ai_min_gap_minutes:
                 return {
                     "status": "skipped_min_gap",
                     "elapsed_minutes": round(elapsed_min, 1),
@@ -722,7 +781,13 @@ async def run_ai_curation_cycle(
         rag_query = evaluation.get("rag_query") or _auto_rag_query_for_event(event)
         verified_fact = await rag_fn(rag_query) if (rag_fn is not None and rag_query) else None
 
-        composed = await compose_ai_post(event, evaluation, verified_fact=verified_fact, llm_fn=llm_fn)
+        composed = await compose_ai_post(
+            event,
+            evaluation,
+            verified_fact=verified_fact,
+            allowed_categories=runtime_cfg.ai_categories,
+            llm_fn=llm_fn,
+        )
         if composed is None:
             continue
 
@@ -738,20 +803,20 @@ async def run_ai_curation_cycle(
             if created_post_id is None:
                 return {"status": "publish_failed", "seed_key": event.seed_key, "evaluated": evaluated_summary}
 
-        await _safe_log(
-            session,
-            CommunityBotLog(
-                action_type="ai_post",
-                persona_code=OFFICIAL_AI_BOT_CODE,
-                seed_type=decision,
-                seed_key=event.seed_key,
-                created_post_id=created_post_id,
-                title=composed["title"][:255],
-                content=composed["content"],
-                dry_run=is_dry,
-                created_at=local,
-            ),
-        )
+            await _safe_log(
+                session,
+                CommunityBotLog(
+                    action_type="ai_post",
+                    persona_code=OFFICIAL_AI_BOT_CODE,
+                    seed_type=decision,
+                    seed_key=event.seed_key,
+                    created_post_id=created_post_id,
+                    title=composed["title"][:255],
+                    content=composed["content"],
+                    dry_run=False,
+                    created_at=local,
+                ),
+            )
         logger.info(
             f"[AI_CURATOR] published dry_run={is_dry} force={force} decision={decision} "
             f"score={total} postId={created_post_id} key={event.seed_key} rag={bool(verified_fact)}"
@@ -766,6 +831,7 @@ async def run_ai_curation_cycle(
             "post_id": created_post_id,
             "category": composed["category"],
             "title": composed["title"],
+            "content": composed["content"],
             "evaluated": evaluated_summary,
         }
 

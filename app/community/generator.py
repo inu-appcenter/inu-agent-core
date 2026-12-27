@@ -16,6 +16,7 @@ from app.community.filters import (
     inspect_post,
     inspect_reply,
 )
+from app.community.runtime_config import CategorySpec, format_category_prompt_block
 from app.community.seed_picker import STYLE_SLOTS
 from app.core.config import settings
 from app.core.logging import logger
@@ -179,9 +180,14 @@ async def plan_community_post(
     briefing: LiveCampusBriefing,
     cooldown_keys: Set[str],
     target_mode: str,
+    allowed_categories: Optional[Sequence[CategorySpec]] = None,
     llm_fn: ChatLLMFn = default_chat_llm,
 ) -> Optional[Dict[str, str]]:
     """실시간 캠퍼스 브리핑을 바탕으로 에이전트가 게시글 주제·카테고리·RAG 질의를 직접 기획한다."""
+    cat_specs = tuple(allowed_categories) if allowed_categories else tuple(CategorySpec(n) for n in ALLOWED_CATEGORIES)
+    allowed_names = tuple(c.name for c in cat_specs)
+    default_cat = allowed_names[0] if allowed_names else "자유게시판"
+    cat_block = format_category_prompt_block(cat_specs)
     effective_mode = target_mode if (target_mode != "campus_fact" or briefing.has_fact_sources()) else "timely_everyday"
     cooldown_preview = ", ".join(sorted(cooldown_keys)[:25]) if cooldown_keys else "없음"
     feedback: Optional[str] = None
@@ -194,7 +200,8 @@ async def plan_community_post(
             f"- 이름: {bot.get('displayName')}\n"
             f"- 역할: {bot.get('personaRole')}\n"
             f"- 말투: {bot.get('tonePrompt')}\n"
-            f"- 선호 게시판: {bot.get('preferredCategories') or '자유게시판'}\n\n"
+            f"- 선호 게시판: {bot.get('preferredCategories') or default_cat}\n\n"
+            f"[이번 사이클 허용 게시판 (반드시 이 목록에서만 선택)]\n{cat_block}\n\n"
             f"[목표 모드]\n- {effective_mode}\n"
         )
         if feedback:
@@ -212,7 +219,7 @@ async def plan_community_post(
             continue
 
         topic_key = str(parsed.get("topic_key") or "").strip()[:100]
-        category = str(parsed.get("category") or "자유게시판").strip()
+        category = str(parsed.get("category") or default_cat).strip()
         style_slot = str(parsed.get("style_slot") or "구어체 2줄").strip()
         angle = str(parsed.get("angle") or "").strip()[:200]
         rag_query = str(parsed.get("rag_query") or "").strip()[:160]
@@ -224,8 +231,8 @@ async def plan_community_post(
         if topic_key in cooldown_keys:
             feedback = f"topic_key({topic_key})가 이미 쿨다운에 있다. 다른 주제를 골라라."
             continue
-        if category not in ALLOWED_CATEGORIES:
-            category = "자유게시판"
+        if category not in allowed_names:
+            category = default_cat
         if style_slot not in STYLE_SLOTS:
             style_slot = "구어체 2줄"
         if mode not in ("campus_fact", "timely_everyday"):
@@ -249,10 +256,15 @@ async def generate_post(
     plan: Dict[str, str],
     verified_fact: Optional[str] = None,
     recent_embeddings: Sequence[List[float]] = (),
+    allowed_categories: Optional[Sequence[CategorySpec]] = None,
     llm_fn: ChatLLMFn = default_chat_llm,
     embed_fn: EmbedFn = default_embed_fn,
 ) -> Optional[Tuple[str, str, str, Optional[List[float]]]]:
     """기획안과 확인된 공식 팩트를 바탕으로 게시글 (category, title, content, embedding)을 생성한다."""
+    cat_specs = tuple(allowed_categories) if allowed_categories else tuple(CategorySpec(n) for n in ALLOWED_CATEGORIES)
+    allowed_names = tuple(c.name for c in cat_specs)
+    default_cat = allowed_names[0] if allowed_names else "자유게시판"
+    cat_block = format_category_prompt_block(cat_specs)
     feedback: Optional[str] = None
     fact_block = verified_fact.strip() if verified_fact and verified_fact.strip() else "별도 공식 RAG 조회 없음 (실시간 현황 밖 사실 단정 금지)"
 
@@ -263,6 +275,7 @@ async def generate_post(
             f"[페르소나]\n"
             f"- 유형: {bot.get('personaRole') or bot.get('displayName')}\n"
             f"- 말투: {bot.get('tonePrompt') or '편한 구어체'}\n\n"
+            f"[이번 사이클 허용 게시판 (반드시 이 목록에서만 선택)]\n{cat_block}\n\n"
             f"[기획]\n"
             f"- 모드: {plan.get('mode')}\n"
             f"- 권장 카테고리: {plan.get('category')}\n"
@@ -283,10 +296,10 @@ async def generate_post(
             feedback = "유효한 JSON 한 개만 출력하세요."
             continue
 
-        cat = str(parsed.get("category") or plan.get("category") or "자유게시판").strip()
+        cat = str(parsed.get("category") or plan.get("category") or default_cat).strip()
         title = str(parsed.get("title") or "").strip()
         content = str(parsed.get("content") or "").strip()
-        issues = inspect_post(cat, title, content)
+        issues = inspect_post(cat, title, content, allowed_categories=allowed_names)
         if issues:
             feedback = " / ".join(issues)
             continue

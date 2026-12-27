@@ -337,6 +337,8 @@ def test_daily_post_slots_respect_gap_and_day_type():
 @pytest.mark.asyncio
 async def test_quiet_hours_allow_midnight_to_1am_and_skip_3am():
     fake_client = AsyncMock()
+    fake_client.get_runtime_config.return_value = None
+    fake_client.get_feature_flags.return_value = {"postEnabled": True, "replyEnabled": True, "aiPostEnabled": True}
     fake_client.get_active_bots.return_value = []
 
     res_late = await run_community_post_cycle(

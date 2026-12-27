@@ -84,11 +84,17 @@ def _is_title_content_redundant(title: str, content: str) -> bool:
     return (matched / len(title_tokens)) >= 0.75
 
 
-def inspect_post(category: str, title: str, content: str) -> List[str]:
+def inspect_post(
+    category: str,
+    title: str,
+    content: str,
+    *,
+    allowed_categories: Sequence[str] = ALLOWED_CATEGORIES,
+) -> List[str]:
     """생성된 게시글의 하드 필터 위반 사유 목록을 반환한다."""
     issues: List[str] = []
     combined = f"{title}\n{content}"
-    if category not in ALLOWED_CATEGORIES:
+    if category not in allowed_categories:
         issues.append(f"비허용 카테고리({category})")
     if not (5 <= len(title) <= 28):
         issues.append(f"제목 길이({len(title)}자)")
