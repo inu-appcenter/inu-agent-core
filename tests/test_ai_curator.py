@@ -10,7 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.community.ai_curator import (
     CuratableEvent,
     OFFICIAL_AI_BOT_CODE,
+    _is_narrow_audience,
     build_reference_block,
+    find_roundup_cluster,
     run_ai_curation_cycle,
 )
 from app.db.base import Base
@@ -36,15 +38,44 @@ def _sample_events() -> list[CuratableEvent]:
             source_type="notice",
             source_id="2376",
             seed_key="ai:notice:2376",
-            title="2027-1학기 국가장학금 마감 임박 연장 안내",
-            category_hint="장학금",
+            title="2027-1학기 전과 신청 기간 연장 안내",
+            category_hint="학사",
             body="기존 12월 26일 마감이 12월 30일 18시로 연장됐습니다. 전교생 대상.",
-            writer="학생지원과",
+            writer="학사과",
             date_str="2026-12-27",
             internal_path="/home/notice/2376",
             external_url="https://www.inu.ac.kr/bbs/inu/249/435299/artclView",
         ),
     ]
+
+
+def test_narrow_audience_blocks_grad_and_single_dept_work_study():
+    narrow_grad = _sample_events()[0]
+    narrow_dept = CuratableEvent(
+        source_type="notice",
+        source_id="2374",
+        seed_key="ai:notice:2374",
+        title="[전기공학과]2026-2(겨울방학) 국가근로장학생 모집 안내",
+        category_hint="장학금",
+        body="모집인원 1명",
+        writer="전기공학과",
+        date_str="2026-12-24",
+        internal_path="/home/notice/2374",
+    )
+    wide = CuratableEvent(
+        source_type="notice",
+        source_id="2373",
+        seed_key="ai:notice:2373",
+        title="[교외장학] 2027년 우양재단 신규장학생 모집 안내",
+        category_hint="장학금",
+        body="교외장학금 신규 선발",
+        writer="학생지원과",
+        date_str="2026-12-24",
+        internal_path="/home/notice/2373",
+    )
+    assert _is_narrow_audience(narrow_grad) is True
+    assert _is_narrow_audience(narrow_dept) is True
+    assert _is_narrow_audience(wide) is False
 
 
 def test_build_reference_block_allows_internal_and_trusted_external_only():
@@ -94,44 +125,46 @@ async def test_ai_curator_skips_when_feature_flag_disabled():
 
 
 @pytest.mark.asyncio
-async def test_ai_curator_scores_skips_low_and_publishes_high_with_refs(monkeypatch):
+async def test_ai_curator_creates_roundup_and_blocks_all_included_keys(monkeypatch):
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     sm = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
+    scholarship_events = [
+        CuratableEvent("notice", "2373", "ai:notice:2373", "[교외장학] 2027년 우양재단 신규장학생 모집", "장학금", "신규 선발", "학생지원과", "2026-12-24", "/home/notice/2373"),
+        CuratableEvent("notice", "2369", "ai:notice:2369", "[교외장학] 2027년도 유한재단 신규장학생 선발", "장학금", "등록금 지원", "학생지원과", "2026-12-24", "/home/notice/2369"),
+        CuratableEvent("notice", "2370", "ai:notice:2370", "[교외장학] 인천공항 가치점프 7기 교육봉사자 모집", "장학금", "교육봉사 모집", "학생지원과", "2026-12-24", "/home/notice/2370"),
+    ]
+
+    assert find_roundup_cluster(scholarship_events) is not None
+
     async def fake_collect(_now):
-        return _sample_events()
+        return scholarship_events
 
     monkeypatch.setattr("app.community.ai_curator.collect_curatable_events", fake_collect)
 
     fake_client = AsyncMock()
     fake_client.get_feature_flags.return_value = {"aiPostEnabled": True}
-    fake_client.create_post.return_value = 777
+    fake_client.create_post.return_value = 888
+
+    rag_calls = []
+
+    async def fake_rag(q):
+        rag_calls.append(q)
+        return "교외장학금은 중복 수혜 여부를 사전 확인해야 함"
 
     async def fake_llm(sys_prompt, usr_prompt, _temp):
-        if "채점" in sys_prompt:
-            if "학·석사" in usr_prompt:
-                return json.dumps(
-                    {"target_scope": 8, "urgency": 15, "student_benefit": 12, "novelty": 12, "category": "정보게시판", "reason": "일부 학생 대상", "rag_query": ""},
-                    ensure_ascii=False,
-                )
-            return json.dumps(
-                {"target_scope": 30, "urgency": 30, "student_benefit": 25, "novelty": 14, "category": "정보게시판", "reason": "전교생 장학 마감 연장", "rag_query": "국가장학금 가구원 동의"},
-                ensure_ascii=False,
-            )
-        assert "가구원 동의 필수" in usr_prompt
+        assert "묶음 정리 글" in sys_prompt
+        assert "중복 수혜 여부" in usr_prompt
         return json.dumps(
             {
                 "category": "정보게시판",
-                "title": "[일정 변경] 국가장학금 신청 마감 12/30 연장",
-                "content": "2027-1학기 국가장학금 신청 마감이 12월 26일에서 12월 30일 18시로 연장됐어요.\n\n· 대상: 전교생\n· 참고: 가구원 정보제공 동의도 함께 챙겨 주세요.\n\n세부 기준과 서류는 아래 참고 자료에서 확인해 보세요.",
+                "title": "[장학 모음] 교외장학·교육봉사 3건 비교",
+                "content": "겨울방학에 지원 가능한 교외장학·교육봉사 공지 3건을 한눈에 정리했어요.\n\n1) 우양재단 신규장학생\n· 핵심: 교외장학 신규 선발\n2) 유한재단 신규장학생\n· 핵심: 등록금 지원 후보자 선발\n3) 인천공항 가치점프 7기\n· 핵심: 교육봉사자 모집\n\n· 공통 체크: 중복 수혜 제한 여부를 지원 전 확인해 보세요.\n\n세부 자격과 제출 서류는 아래 참고 자료에서 각 공지를 바로 열어 확인해 보세요.",
             },
             ensure_ascii=False,
         )
-
-    async def fake_rag(_q):
-        return "한국장학재단 가구원 동의 필수"
 
     now = datetime(2026, 12, 28, 10, 30, tzinfo=KST)
     async with sm() as session:
@@ -145,16 +178,15 @@ async def test_ai_curator_scores_skips_low_and_publishes_high_with_refs(monkeypa
             force=False,
         )
         assert res["status"] == "ok"
-        assert res["decision"] == "POST_AND_PUSH_READY"
-        assert res["score"] == 99
-        assert res["post_id"] == 777
-        kwargs = fake_client.create_post.call_args.kwargs
-        assert kwargs["persona_code"] == OFFICIAL_AI_BOT_CODE
-        assert kwargs["anonymous"] is False
-        assert "/home/notice/2376" in kwargs["content"]
-        assert "https://www.inu.ac.kr/bbs/inu/249/435299/artclView" in kwargs["content"]
+        assert res["decision"] == "ROUNDUP"
+        assert res["theme"] == "장학/근로"
+        assert len(rag_calls) == 1
+        content = fake_client.create_post.call_args.kwargs["content"]
+        assert "/home/notice/2373" in content
+        assert "/home/notice/2369" in content
+        assert "/home/notice/2370" in content
 
-        # 같은 이벤트는 영구 중복 차단
+        # 3건 모두 영구 기록되어 다음 사이클은 skipped_no_new_events
         res2 = await run_ai_curation_cycle(
             session,
             now_kst=now + timedelta(minutes=30),
@@ -170,70 +202,57 @@ async def test_ai_curator_scores_skips_low_and_publishes_high_with_refs(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_ai_curator_respects_min_gap_and_urgent_bypass(monkeypatch):
+async def test_single_post_auto_triggers_rag_and_skips_narrow(monkeypatch):
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     sm = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
-    now = datetime(2026, 12, 28, 11, 0, tzinfo=KST)
-    async with sm() as session:
-        session.add(
-            CommunityBotLog(
-                action_type="ai_post",
-                persona_code=OFFICIAL_AI_BOT_CODE,
-                seed_type="POST_ONLY",
-                seed_key="ai:notice:1",
-                title="직전 글",
-                content="내용",
-                dry_run=True,
-                created_at=now - timedelta(minutes=30),
-            )
-        )
-        await session.commit()
-
     async def fake_collect(_now):
-        return [_sample_events()[0]]
+        return _sample_events()
 
     monkeypatch.setattr("app.community.ai_curator.collect_curatable_events", fake_collect)
     fake_client = AsyncMock()
     fake_client.get_feature_flags.return_value = {"aiPostEnabled": True}
+    fake_client.create_post.return_value = 901
 
-    # 75점: 2시간 간격 가드에 걸려 skipped_min_gap
-    async def llm_75(sys_prompt, _usr, _temp):
+    rag_calls = []
+
+    async def fake_rag(q):
+        rag_calls.append(q)
+        return "2개 학기 이상 이수 및 평점 기준 충족 필요"
+
+    async def fake_llm(sys_prompt, usr_prompt, _temp):
         if "채점" in sys_prompt:
-            return json.dumps({"target_scope": 20, "urgency": 20, "student_benefit": 20, "novelty": 15, "category": "정보게시판", "reason": "보통", "rag_query": ""}, ensure_ascii=False)
-        return "{}"
+            assert "학·석사" not in usr_prompt
+            return json.dumps(
+                {"target_scope": 28, "urgency": 28, "student_benefit": 22, "novelty": 14, "category": "정보게시판", "reason": "전교생 전과 연장", "rag_query": ""},
+                ensure_ascii=False,
+            )
+        assert "2개 학기 이상 이수" in usr_prompt
+        return json.dumps(
+            {
+                "category": "정보게시판",
+                "title": "[일정 변경] 전과 신청 기간 12/30 연장",
+                "content": "2027-1학기 전과 신청 마감이 12월 26일에서 12월 30일 18시로 연장됐어요.\n\n· 대상: 전교생\n· 규정 체크: 2개 학기 이상 이수 및 평점 기준 충족이 필요해요.\n\n세부 기준과 서류는 아래 참고 자료에서 확인해 보세요.",
+            },
+            ensure_ascii=False,
+        )
 
+    now = datetime(2026, 12, 28, 11, 0, tzinfo=KST)
     async with sm() as session:
         res = await run_ai_curation_cycle(
             session,
             now_kst=now,
             portal_client=fake_client,
-            llm_fn=llm_75,
-            rag_fn=None,
-            dry_run=True,
+            llm_fn=fake_llm,
+            rag_fn=fake_rag,
+            dry_run=False,
             force=False,
         )
-        assert res["status"] == "skipped_min_gap"
-
-    # 92점: 긴급 예외 통과
-    async def llm_92(sys_prompt, _usr, _temp):
-        if "채점" in sys_prompt:
-            return json.dumps({"target_scope": 28, "urgency": 28, "student_benefit": 22, "novelty": 14, "category": "정보게시판", "reason": "긴급", "rag_query": ""}, ensure_ascii=False)
-        return json.dumps({"category": "정보게시판", "title": "[일정 변경] 학사 일정 긴급 변경", "content": "학사 일정이 긴급하게 변경됐어요.\n\n· 변경 내용: 마감 기한 조정\n· 대상: 전교생\n\n세부 기준과 서류는 아래 참고 자료에서 확인해 보세요."}, ensure_ascii=False)
-
-    async with sm() as session:
-        res_urgent = await run_ai_curation_cycle(
-            session,
-            now_kst=now,
-            portal_client=fake_client,
-            llm_fn=llm_92,
-            rag_fn=None,
-            dry_run=True,
-            force=False,
-        )
-        assert res_urgent["status"] == "ok"
-        assert res_urgent["score"] == 92
+        assert res["status"] == "ok"
+        assert res["score"] == 92
+        assert len(rag_calls) == 1
+        assert "전과" in rag_calls[0]
 
     await engine.dispose()
