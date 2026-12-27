@@ -11,6 +11,7 @@ from app.community.ai_curator import (
     CuratableEvent,
     OFFICIAL_AI_BOT_CODE,
     _is_narrow_audience,
+    build_multi_reference_block,
     build_reference_block,
     find_roundup_cluster,
     run_ai_curation_cycle,
@@ -76,6 +77,54 @@ def test_narrow_audience_blocks_grad_and_single_dept_work_study():
     assert _is_narrow_audience(narrow_grad) is True
     assert _is_narrow_audience(narrow_dept) is True
     assert _is_narrow_audience(wide) is False
+
+
+def test_roundup_excludes_result_notices_and_preserves_long_ref_titles():
+    events = [
+        CuratableEvent(
+            "notice",
+            "2371",
+            "ai:notice:2371",
+            "[교외장학] 2027년 인천대학교 장학재단 선발 결과 안내",
+            "장학금",
+            "선발 결과 발표",
+            "학생지원과",
+            "2026-12-24",
+            "/home/notice/2371",
+        ),
+        CuratableEvent(
+            "notice",
+            "2372",
+            "ai:notice:2372",
+            "[교외장학] 2027년 A재단 신규장학생 모집 안내",
+            "장학금",
+            "신규 선발",
+            "학생지원과",
+            "2026-12-24",
+            "/home/notice/2372",
+        ),
+        CuratableEvent(
+            "notice",
+            "2373",
+            "ai:notice:2373",
+            "[교외장학] 2027년 우양재단 신규장학생 및 교육봉사자 통합 모집 안내",
+            "장학금",
+            "신규 선발",
+            "학생지원과",
+            "2026-12-24",
+            "/home/notice/2373",
+        ),
+    ]
+    cluster = find_roundup_cluster(events)
+    assert cluster is not None
+    _theme, _cat, _rag, items = cluster
+    ids = [ev.source_id for ev in items]
+    assert "2371" not in ids
+    assert ids == ["2372", "2373"]
+
+    block = build_multi_reference_block(items)
+    assert "2027년 우양재단 신규장학생 및 교육봉사자 통합 모집 안내: /home/notice/2373" in block
+    assert "[교외장학]" not in block
 
 
 def test_build_reference_block_allows_internal_and_trusted_external_only():

@@ -44,6 +44,7 @@ _NARROW_AUDIENCE_RE = re.compile(
 )
 _SINGLE_DEPT_TAG_RE = re.compile(r"\[[^\]]*학과\]")
 _SMALL_RECRUIT_RE = re.compile(r"(근로|조교|실험실)")
+_RESULT_ONLY_RE = re.compile(r"(선발\s*결과|수상자\s*발표|합격자\s*발표|심사\s*결과)")
 _AUTO_RAG_KEYWORDS: tuple[str, ...] = (
     "전과", "복수전공", "기숙사", "생활원", "수강신청", "장학", "계절학기", "졸업", "등록금",
 )
@@ -165,6 +166,8 @@ def find_roundup_cluster(
     for ev in events:
         if _is_narrow_audience(ev):
             continue
+        if _RESULT_ONLY_RE.search(ev.title):
+            continue
         if ev.source_type not in ("notice", "council"):
             continue
         classified = _classify_roundup_theme(ev)
@@ -214,7 +217,7 @@ def build_multi_reference_block(events: Sequence[CuratableEvent]) -> str:
     """묶음 비교 정리 글에 포함된 모든 공지의 INTIP 내부 링크를 부착한다."""
     lines: List[str] = []
     for ev in events:
-        short_title = re.sub(r"^\[[^\]]+\]\s*", "", ev.title).strip()[:28] or ev.title[:28]
+        short_title = re.sub(r"^\[[^\]]+\]\s*", "", ev.title).strip()[:80] or ev.title[:80]
         short_title = short_title.replace(":", " ")
         if ev.internal_path and ev.internal_path.startswith("/"):
             lines.append(f"- {short_title}: {ev.internal_path}")
