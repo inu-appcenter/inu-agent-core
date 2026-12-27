@@ -237,7 +237,7 @@ def build_multi_reference_block(events: Sequence[CuratableEvent]) -> str:
     """묶음 비교 정리 글에 포함된 모든 공지의 INTIP 내부 링크를 부착한다."""
     lines: List[str] = []
     for ev in events:
-        short_title = re.sub(r"^\[[^\]]+\]\s*", "", ev.title).strip()[:80] or ev.title[:80]
+        short_title = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", ev.title).strip()[:80] or ev.title[:80]
         short_title = short_title.replace(":", " ")
         if ev.internal_path and ev.internal_path.startswith("/"):
             lines.append(f"- {short_title}: {ev.internal_path}")
@@ -335,11 +335,14 @@ async def collect_curatable_events(now_kst: datetime) -> List[CuratableEvent]:
             )
         )
 
+    today_str = local.strftime("%Y-%m-%d")
     for s in schedules or []:
         title = str(s.get("title") or "").strip()
         start = str(s.get("start") or "").strip()
         end = str(s.get("end") or start).strip()
         if not title or not start:
+            continue
+        if len(start) >= 10 and start[:10] < today_str:
             continue
         events.append(
             CuratableEvent(
@@ -348,7 +351,7 @@ async def collect_curatable_events(now_kst: datetime) -> List[CuratableEvent]:
                 seed_key=f"ai:schedule:{title}:{start}",
                 title=title,
                 category_hint="학사일정",
-                body=f"학사일정 기간: {start} ~ {end}",
+                body=f"학사일정 기간: {start} ~ {end} (시작일: {start})",
                 writer="학사일정",
                 date_str=start,
                 internal_path=None,

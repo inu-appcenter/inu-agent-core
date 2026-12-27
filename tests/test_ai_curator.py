@@ -13,6 +13,7 @@ from app.community.ai_curator import (
     _is_narrow_audience,
     build_multi_reference_block,
     build_reference_block,
+    collect_curatable_events,
     find_roundup_cluster,
     run_ai_curation_cycle,
 )
@@ -125,6 +126,50 @@ def test_roundup_excludes_result_notices_and_preserves_long_ref_titles():
     block = build_multi_reference_block(items)
     assert "2027년 우양재단 신규장학생 및 교육봉사자 통합 모집 안내: /home/notice/2373" in block
     assert "[교외장학]" not in block
+
+    multi_tag = [
+        CuratableEvent(
+            "notice",
+            "2370",
+            "ai:notice:2370",
+            "[교외장학][인천공항공사 주최-사단법인점프 주관] 인천공항 가치점프 7기 대학생 교육봉사자 모집 홍보",
+            "장학금",
+            "교육봉사 모집",
+            "학생지원과",
+            "2026-12-24",
+            "/home/notice/2370",
+        ),
+    ]
+    multi_block = build_multi_reference_block(multi_tag)
+    assert "- 인천공항 가치점프 7기 대학생 교육봉사자 모집 홍보: /home/notice/2370" in multi_block
+    assert "[교외장학]" not in multi_block
+    assert "[인천공항공사" not in multi_block
+
+
+@pytest.mark.asyncio
+async def test_collect_curatable_events_skips_already_started_schedules(monkeypatch):
+    async def fake_notices(**_kwargs):
+        return []
+
+    async def fake_council(**_kwargs):
+        return []
+
+    async def fake_schedules(_now, days_ahead=5):
+        return [
+            {"title": "동계 계절학기", "start": "2026-12-22", "end": "2027-01-15"},
+            {"title": "전과 신청 시작", "start": "2026-12-28", "end": "2026-12-30"},
+            {"title": "새해 학사 일정", "start": "2026-12-31", "end": "2027-01-02"},
+        ]
+
+    monkeypatch.setattr("app.community.ai_curator.get_recent_portal_notices", fake_notices)
+    monkeypatch.setattr("app.community.ai_curator.get_recent_council_notice_items", fake_council)
+    monkeypatch.setattr("app.community.ai_curator.get_upcoming_campus_schedules", fake_schedules)
+
+    events = await collect_curatable_events(datetime(2026, 12, 28, 10, 0, tzinfo=KST))
+    titles = [ev.title for ev in events]
+    assert "동계 계절학기" not in titles
+    assert titles == ["전과 신청 시작", "새해 학사 일정"]
+    assert "시작일: 2026-12-28" in events[0].body
 
 
 def test_build_reference_block_allows_internal_and_trusted_external_only():
