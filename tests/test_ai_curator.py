@@ -305,3 +305,73 @@ async def test_single_post_auto_triggers_rag_and_skips_narrow(monkeypatch):
         assert "전과" in rag_calls[0]
 
     await engine.dispose()
+
+
+def test_roundup_classifies_freshman_theme_to_freshman_board():
+    events = [
+        CuratableEvent(
+            source_type="notice",
+            source_id="3001",
+            seed_key="ai:notice:3001",
+            title="2027학년도 신입생 수강신청 안내",
+            category_hint="학사",
+            body="신입생 수강신청 일정 안내",
+            writer="학사과",
+            date_str="2027-02-10",
+            internal_path="/home/notice/3001",
+        ),
+        CuratableEvent(
+            source_type="notice",
+            source_id="3002",
+            seed_key="ai:notice:3002",
+            title="2027학년도 신입생 오리엔테이션 모집 안내",
+            category_hint="일반",
+            body="신입생 오리엔테이션 참가 신청 안내",
+            writer="학생지원과",
+            date_str="2027-02-11",
+            internal_path="/home/notice/3002",
+        ),
+        CuratableEvent(
+            source_type="notice",
+            source_id="3003",
+            seed_key="ai:notice:3003",
+            title="2027학년도 대학원생 신입생 오리엔테이션 안내",
+            category_hint="일반",
+            body="대학원 신입생 오리엔테이션",
+            writer="대학원",
+            date_str="2027-02-11",
+            internal_path="/home/notice/3003",
+        ),
+    ]
+    cluster = find_roundup_cluster(events)
+    assert cluster is not None
+    theme, board_cat, _rag, items = cluster
+    assert theme == "새내기/신입생"
+    assert board_cat == "새내기게시판"
+    assert [ev.source_id for ev in items] == ["3001", "3002"]
+
+    english_ot_events = [
+        CuratableEvent(
+            source_type="notice",
+            source_id="4001",
+            seed_key="ai:notice:4001",
+            title="notice board photo upload guide",
+            category_hint="일반",
+            body="photo upload notice",
+            writer="정보전산원",
+            date_str="2027-02-12",
+            internal_path="/home/notice/4001",
+        ),
+        CuratableEvent(
+            source_type="notice",
+            source_id="4002",
+            seed_key="ai:notice:4002",
+            title="total system notice update",
+            category_hint="일반",
+            body="total update",
+            writer="정보전산원",
+            date_str="2027-02-12",
+            internal_path="/home/notice/4002",
+        ),
+    ]
+    assert find_roundup_cluster(english_ot_events) is None
