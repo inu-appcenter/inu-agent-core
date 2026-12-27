@@ -3,9 +3,8 @@
 """
 import json
 
-from app.agent.answer_review import EVIDENCE_CHARS, build_review_messages
 from app.agent.context_budget import compact_messages_to_budget, estimate_messages_tokens
-from app.agent.evidence_budget import build_review_evidence_pack, compact_tool_output
+from app.agent.evidence_budget import REVIEW_EVIDENCE_CHARS, build_review_evidence_pack, compact_tool_output
 from app.agent.state import AgentTask
 from app.agent.turn_context import RunContext
 
@@ -117,8 +116,8 @@ def test_build_review_evidence_pack_reproduces_graduation_incident_and_preserves
         prefetched_knowledge_hit=True,
     )
 
-    pack = build_review_evidence_pack(task, rt, total_chars=EVIDENCE_CHARS)
-    assert len(pack) <= EVIDENCE_CHARS
+    pack = build_review_evidence_pack(task, rt, total_chars=REVIEW_EVIDENCE_CHARS)
+    assert len(pack) <= REVIEW_EVIDENCE_CHARS
     assert "[근거: action_portal_get_grade_report (학생 본인·조회 결과)]" in pack
     assert '"totalCredits":"140"' in pack or '"totalCredits": "140"' in pack
     assert '"majorCredits":"98"' in pack or '"majorCredits": "98"' in pack
@@ -143,7 +142,7 @@ def test_build_review_evidence_pack_keeps_prefetch_when_search_knowledge_not_cal
         prefetched_knowledge="PREFETCH_ONLY_MARKER 학칙 제61조",
         prefetched_knowledge_hit=True,
     )
-    pack = build_review_evidence_pack(task, rt, total_chars=EVIDENCE_CHARS)
+    pack = build_review_evidence_pack(task, rt, total_chars=REVIEW_EVIDENCE_CHARS)
     assert "PREFETCH_ONLY_MARKER" in pack
 
 
@@ -168,10 +167,3 @@ def test_compact_messages_protects_current_turn_tools_from_stage1_600char_cut():
     assert "140" in joined
     old_msg = next(m for m in compacted if m.get("name") == "api_old_search")
     assert len(old_msg["content"]) <= 600
-
-
-def test_build_review_messages_stays_within_token_budget():
-    huge_evidence = "학칙 규정 텍스트입니다. " * 4000
-    messages = build_review_messages("졸업 학점?", "초안 답변", huge_evidence, "2026-12-27")
-    assert estimate_messages_tokens(messages) <= 32768 - 4096
-    assert "학생 본인·조회 결과" in messages[0]["content"]

@@ -3,7 +3,8 @@ Client Action Tool implementation
 Wraps Action Rules into LLM-callable tools that dispatch P2P ClientActionInstructions to mobile apps.
 """
 import re
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
+from urllib.parse import quote
 from uuid import uuid4
 
 from app.tools.base import BaseTool
@@ -49,6 +50,9 @@ def _normalize_term_args(arguments: Dict[str, Any]) -> None:
             arguments.pop("tmGbn")
 
 
+_INT_FIELDS = frozenset({"seatId", "roomId", "seatCharge", "companionCnt", "roomUseSectionId", "chargeId"})
+
+
 class ClientActionTool(BaseTool):
     """
     A tool that emits a ClientActionInstruction for on-device scraping (Coocon model).
@@ -59,19 +63,40 @@ class ClientActionTool(BaseTool):
         self.description = f"[{rule.domain}] {rule.title} - {rule.description}"
         self.category = rule.domain
 
+    def _allowed_arg_keys(self) -> set:
+        keys = set(re.findall(r"\{(\w+)\}", self.rule.target.url))
+        for k in self.rule.target.params.keys():
+            if k not in INTERNAL_ARG_KEYS:
+                keys.add(k)
+        for field_name in getattr(self.rule.target, "body_fields", {}).keys():
+            keys.add(field_name)
+        for col in self._body_columns():
+            if col not in INTERNAL_ARG_KEYS:
+                keys.add(col)
+        return keys
+
+    def _required_keys(self) -> List[str]:
+        seen: List[str] = []
+        for path_key in re.findall(r"\{(\w+)\}", self.rule.target.url):
+            if path_key not in seen:
+                seen.append(path_key)
+        for req_key in getattr(self.rule.target, "required_fields", []) or []:
+            if req_key not in INTERNAL_ARG_KEYS and req_key not in seen:
+                seen.append(req_key)
+        return seen
+
     def get_schema(self) -> Dict[str, Any]:
         """
         Produce function calling schema for LLM
         """
         # Dynamic parameter properties based on rule target params
         properties = {}
-        required: List[str] = []
+        required = self._required_keys()
         for path_key in re.findall(r"\{(\w+)\}", self.rule.target.url):
             properties[path_key] = {
-                "type": "integer" if path_key.endswith("Id") else "string",
+                "type": "integer" if (path_key.endswith("Id") or path_key in _INT_FIELDS) else "string",
                 "description": f"URL 경로 식별자: {path_key}",
             }
-            required.append(path_key)
         for k, v in self.rule.target.params.items():
             if k in INTERNAL_ARG_KEYS:
                 continue
@@ -81,10 +106,10 @@ class ClientActionTool(BaseTool):
             }
         for field_name, field_desc in getattr(self.rule.target, "body_fields", {}).items():
             properties[field_name] = {
-                "type": "integer" if field_name in ("seatId", "roomId", "seatCharge", "companionCnt", "roomUseSectionId", "chargeId") else "string",
+                "type": "integer" if field_name in _INT_FIELDS else "string",
                 "description": field_desc,
             }
-        # 변경 작업(SSV 데이터셋 본문)에 들어갈 컬럼도 인자로 노출 (예: 외박 startDt/endDt/reason)
+        # 변경 작업(SSV 데이터셋 본문)에 들어갈 컬럼도 인자로 노출
         for col in self._body_columns():
             if col in INTERNAL_ARG_KEYS:
                 continue
@@ -106,24 +131,75 @@ class ClientActionTool(BaseTool):
             },
         }
 
-    async def execute(self, arguments: Dict[str, Any], context: Dict[str, Any]) -> ClientActionInstruction:
+    def validate_and_normalize_args(self, arguments: Dict[str, Any]) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        """필수 인자 누락·정수 타입 오류·미정의 인자 누출을 검증한다."""
+        allowed = self._allowed_arg_keys()
+        raw = {k: v for k, v in dict(arguments or {}).items() if k not in INTERNAL_ARG_KEYS and k in allowed}
+        if "tmGbn" in self._body_columns():  # ERP SSV 조회만 10/20 코드. 강의계획서 다운로드는 1/2를 쓴다
+            _normalize_term_args(raw)
+        if isinstance(raw.get("hopeDate"), str):
+            hd = raw["hopeDate"].strip()
+            if len(hd) == 8 and hd.isdigit():
+                raw["hopeDate"] = f"{hd[:4]}-{hd[4:6]}-{hd[6:8]}"
+
+        missing: List[str] = []
+        for req_key in self._required_keys():
+            val = raw.get(req_key)
+            if val is None or (isinstance(val, str) and not val.strip()):
+                missing.append(req_key)
+
+        invalid: Dict[str, str] = {}
+        for k in list(raw.keys()):
+            if k in _INT_FIELDS or k.endswith("Id"):
+                val = raw[k]
+                if val is None or val == "":
+                    raw.pop(k, None)
+                    continue
+                if isinstance(val, bool):
+                    invalid[k] = "정수여야 합니다."
+                    continue
+                if isinstance(val, int):
+                    continue
+                try:
+                    s = str(val).strip()
+                    if re.fullmatch(r"-?\d+", s):
+                        raw[k] = int(s)
+                    else:
+                        invalid[k] = f"정수 형식이 아닙니다: {val}"
+                except (TypeError, ValueError):
+                    invalid[k] = f"정수 형식이 아닙니다: {val}"
+
+        if missing or invalid:
+            return raw, {
+                "ok": False,
+                "executed": False,
+                "error": "INVALID_ARGUMENTS",
+                "missing": missing,
+                "invalid": invalid,
+                "message": (
+                    "필수 인자가 누락되었거나 형식이 올바르지 않아 실행하지 않았습니다. "
+                    + (f"누락: {', '.join(missing)}. " if missing else "")
+                    + (f"형식 오류: {invalid}" if invalid else "")
+                ).strip(),
+            }
+        return raw, None
+
+    async def execute(self, arguments: Dict[str, Any], context: Dict[str, Any]) -> Any:
         """
         Produce instruction packet for the mobile app Action Runner
         """
         unique_action_id = f"act_{self.rule.action_id.lower()}_{uuid4().hex[:8]}"
 
-        arguments = {k: v for k, v in dict(arguments or {}).items() if k not in INTERNAL_ARG_KEYS}
-        if "tmGbn" in self._body_columns():  # ERP SSV 조회만 10/20 코드. 강의계획서 다운로드는 1/2를 쓴다
-            _normalize_term_args(arguments)
-        if isinstance(arguments.get("hopeDate"), str):
-            hd = arguments["hopeDate"].strip()
-            if len(hd) == 8 and hd.isdigit():
-                arguments["hopeDate"] = f"{hd[:4]}-{hd[4:6]}-{hd[6:8]}"
+        arguments, validation_err = self.validate_and_normalize_args(arguments)
+        if validation_err is not None:
+            return validation_err
         url = self.rule.target.url
         path_keys = set(re.findall(r"\{(\w+)\}", url))
         for pk in path_keys:
             if pk in arguments and arguments[pk] is not None:
-                url = url.replace(f"{{{pk}}}", str(arguments.pop(pk)))
+                raw_pk = arguments.pop(pk)
+                encoded_pk = str(raw_pk) if isinstance(raw_pk, int) else quote(str(raw_pk), safe="")
+                url = url.replace(f"{{{pk}}}", encoded_pk)
 
         body = self.rule.target.body_template
         body_columns = self._body_columns()

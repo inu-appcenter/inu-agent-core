@@ -19,7 +19,6 @@ from pydantic import BaseModel, Field
 
 from app.agent.integrations import check_intip_account
 from app.agent.persistence import load_profile_runtime_context, wrap_stream_with_persistence
-from app.agent.playbook import playbook_store
 from app.agent.route_memory import route_memory, submit_signal
 from app.agent.runtime import agent_runtime, task_source
 from app.agent.store import agent_task_store
@@ -211,20 +210,13 @@ async def list_memory(
     now = time.time()
     items = [dict(r.public(), expired=r.is_expired(now)) for r in routes if status is None or r.status == status]
     items.sort(key=lambda d: (d["status"] != "confirmed", -d["last_used_at"]))
-    playbooks = [
-        {"id": pb.playbook_id, "intent": pb.intent_text, "entry_url": pb.entry_url,
-         "success_count": pb.success_count, "fail_count": pb.fail_count}
-        for pb in await playbook_store.list_all()
-    ]
-    return {"routes": items, "legacy_playbooks": playbooks}
+    return {"routes": items, "legacy_playbooks": []}
 
 
 @router.delete("/agent/memory/{memory_id}", summary="경로 기억 삭제(운영자)")
 async def delete_memory(memory_id: str, x_admin_key: str = Header(default="", alias="X-Admin-Key")):
     _require_admin(x_admin_key)
-    if memory_id == "legacy-volatile":
-        return {"deleted": await playbook_store.purge_volatile()}
-    ok = await (playbook_store.delete(memory_id) if memory_id.startswith("pb_") else route_memory.delete(memory_id))
+    ok = await route_memory.delete(memory_id)
     if not ok:
         raise HTTPException(status_code=404, detail="없는 기억입니다.")
     return {"deleted": 1}

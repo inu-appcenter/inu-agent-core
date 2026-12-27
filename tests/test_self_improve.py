@@ -9,9 +9,8 @@ from fastapi.testclient import TestClient
 from app.agent import route_memory as rm_module
 from app.agent.episodes import build_episode, episode_store, extract_refs, implicit_signal_kind
 from app.agent.judge import parse_verdict
-from app.agent.playbook import NavigationPlaybook, PlaybookStep, extract_playbook_from_task, playbook_store
 from app.agent.route_memory import (
-    RouteMemory, expiry_for, format_route_hints, route_memory, semester_end, submit_signal,
+    RouteMemory, expiry_for, format_route_hints, is_volatile_path, route_memory, semester_end, submit_signal,
 )
 from app.agent.state import AgentTask
 from app.agent.store import agent_task_store
@@ -65,7 +64,6 @@ def test_notice_search_ref_is_board_and_keywords():
 
 
 def test_post_urls_without_extension_are_volatile():
-    from app.agent.playbook import is_volatile_path
     assert is_volatile_path("www.inu.ac.kr/bbs/inu/2611/429143/artclView")
     assert not is_volatile_path("www.inu.ac.kr/dorm/6520/subview.do")
 
@@ -149,26 +147,6 @@ def test_correction_phrases():
     assert implicit_signal_kind("아니 그게 아니라 복학 말이야") == "correction"
     assert implicit_signal_kind("틀렸어 다시 찾아봐") == "correction"
     assert implicit_signal_kind("복학은 언제 신청해?") is None
-
-
-# ---------------------------------------------------------------- 플레이북 응급 수정
-def test_playbook_skips_notice_post_steps():
-    t = AgentTask(status="completed")
-    t.messages = [{"role": "user", "content": "을지대 학점교류 신청돼?"}, {"role": "assistant", "content": "확인했습니다."}]
-    t.browser_trace = [{"op": "open", "url": "https://www.inu.ac.kr/bbs/inu/247/324990/artclView.do", "ok": True}]
-    assert extract_playbook_from_task(t) is None
-
-
-@pytest.mark.asyncio
-async def test_legacy_volatile_playbooks_hidden_and_purged():
-    bad = NavigationPlaybook(intent_text="을지대 학점교류", domain="www.inu.ac.kr", entry_url="https://www.inu.ac.kr/",
-                             steps=[PlaybookStep(op="open", url_path="www.inu.ac.kr/bbs/inu/247/324990/artclView.do")])
-    good = NavigationPlaybook(intent_text="셔틀 시간표", domain="www.inu.ac.kr", entry_url="https://www.inu.ac.kr/",
-                              steps=[PlaybookStep(op="open", url_path="www.inu.ac.kr/inu/1518/subview.do")])
-    await playbook_store._save_item(bad)
-    await playbook_store._save_item(good)
-    assert [p.intent_text for p in await playbook_store.list_all()] == ["셔틀 시간표"]
-    assert await playbook_store.purge_volatile() == 1
 
 
 # ---------------------------------------------------------------- 경로 기억

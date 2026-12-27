@@ -17,8 +17,8 @@ import time
 from typing import Any, AsyncGenerator, Dict, List, Optional
 from uuid import uuid4
 
-from app.agent.answer_review import stream_review_tokens
 from app.agent.browser.controller import BROWSER_TOOL_NAMES
+from app.agent.campus_search import SEARCH_CAMPUS_WEB, search_campus_web
 from app.agent.confirmation import (
     attach_confirmation_interrupt,
     build_intip_auth_required_events,
@@ -38,59 +38,29 @@ from app.agent.control_tools import (
     self_settings_change_info,
     settings_change_title,
 )
-from app.agent.dates import today_kst
-from app.agent.finalizer import finalize_without_tools_stream, settle_turn_text_plan, stream_review_lines
-from app.agent.guards import (
-    _EVIDENCE_ID_RE,
-    _MenuPathGuard,
-    _SPECIAL_TOKEN_RE,
-    _TokenSanitizer,
-    _UNCHECKED_NO_RE,
-    _brief_for_broad_question,
-    _broad_question_note,
-    _check_menu_line,
-    _fix_said_weekday_arg as _guards_fix_said_weekday_arg,
-    _norm_menu,
-    _parse_leaked_calls,
-    _weekday_premise_note as _guards_weekday_premise_note,
-    _with_today_weekday as _guards_with_today_weekday,
-)
+from app.agent.finalizer import finalize_without_tools_stream, settle_turn_text_plan
 from app.agent.interrupts import (
     apply_confirmation,
     close_pending,
     pause_task,
     resolve_pending_with_message,
 )
-from app.agent.campus_search import (
-    SEARCH_CAMPUS_WEB,
-    campus_search_enabled,
-    prefetch_campus_web,
-    search_campus_web,
-)
-from app.agent.knowledge_search import (
-    SEARCH_KNOWLEDGE,
-    knowledge_search_enabled,
-    prefetch_knowledge,
-    search_knowledge,
-)
+from app.agent.knowledge_search import SEARCH_KNOWLEDGE, search_knowledge
 from app.agent.loop_step import (
     LoopState,
-    evaluate_no_tool_guards,
-    has_tool_call_date_mismatch,
+    evaluate_no_tool_safety,
     prepare_step_inputs,
     run_tool_batch,
     stream_model_step,
 )
 from app.agent.notice_search import SEARCH_NOTICES, search_notices
-from app.agent.output_guard import is_prompt_leak_attempt, sanitize_user_facing_text
-from app.agent.playbook import extract_playbook_from_task, playbook_store
-from app.agent.policy import (
-    has_date_reference,
-    is_factual_campus_query,
-    is_pure_chitchat_or_meta,
-    should_prefetch_knowledge,
-    tool_auth_kind,
+from app.agent.output_guard import (
+    _SPECIAL_TOKEN_RE,
+    _TokenSanitizer,
+    parse_leaked_calls,
+    sanitize_user_facing_text,
 )
+from app.agent.policy import tool_auth_kind
 from app.agent.prompts import build_agent_system_prompt
 from app.agent.state import AgentTask, PendingInterrupt, strip_secrets
 from app.agent.store import agent_task_store
@@ -103,13 +73,9 @@ from app.agent.tool_execution import (
     resolve_action_result,
 )
 from app.agent.tool_selector import (
-    _closest_mutation_tool,
-    _followup_search_args,
     _hidden_legacy_tools,
-    apply_source_tier,
     retrieval_query,
     select_tools_for_turn,
-    source_prompt_note,
 )
 from app.agent.turn_context import (
     KNOWLEDGE_RESULT_CHARS,
@@ -118,27 +84,21 @@ from app.agent.turn_context import (
     _apply_browser_handback,
     _extract_anonymized_academic_context,
     _extract_inuchat_history,
-    _has_prior_turn_evidence,
     _has_user_token,
-    _looked_up_this_turn,
     _needs_missing_device,
     _no_device_result,
-    _opened_page_this_turn,
     _truncate,
     _turn_auth_blocked,
-    _turn_evidence,
+    _turn_has_only_errors,
     _user_turn,
     assign_call_ids,
     build_run_context,
-    combined_prefetched_evidence,
-    should_review_answer,
     task_source,
 )
 from app.core.config import settings
 from app.core.logging import logger
 from app.llm.client import llm_client
 from app.llm.schemas import AgentStreamEvent, ChatRequest
-from app.orchestrator.prompts import classify_out_of_scope, get_out_of_scope_refusal_message
 from app.orchestrator.retriever import tool_retriever
 from app.tools.agent_job_tool import SCHEDULE_AGENT_JOB
 from app.tools.base import BaseTool
@@ -153,20 +113,11 @@ __all__ = [
     "task_source",
     "_apply_browser_handback",
     "_truncate",
-    "_closest_mutation_tool",
-    "_MenuPathGuard",
     "_TokenSanitizer",
-    "_check_menu_line",
-    "_norm_menu",
     "_has_user_token",
     "_hidden_legacy_tools",
     "_extract_anonymized_academic_context",
     "_extract_inuchat_history",
-    "_EVIDENCE_ID_RE",
-    "_UNCHECKED_NO_RE",
-    "_brief_for_broad_question",
-    "_broad_question_note",
-    "_followup_search_args",
     "KNOWLEDGE_RESULT_CHARS",
 ]
 
@@ -176,18 +127,6 @@ RUN_TIME_BUDGET_SECONDS = 150
 MAX_PROMPT_MESSAGES = 60
 MAX_STORED_MESSAGES = 120
 OLD_TOOL_RESULT_CHARS = 800
-
-
-def _weekday_premise_note(task: AgentTask) -> str:
-    return _guards_weekday_premise_note(task, today_fn=today_kst)
-
-
-def _with_today_weekday(schema: Dict[str, Any]) -> Dict[str, Any]:
-    return _guards_with_today_weekday(schema, today_fn=today_kst)
-
-
-def _fix_said_weekday_arg(task: AgentTask, args: Dict[str, Any]) -> Dict[str, Any]:
-    return _guards_fix_said_weekday_arg(task, args, today_fn=today_kst)
 
 
 def _close_dangling_tool_calls(task: AgentTask) -> None:
@@ -246,12 +185,6 @@ class AgentRuntime:
                     return
                 locked_id = task_id
                 task = await agent_task_store.load(task_id)
-
-            out_of_scope = classify_out_of_scope(request.message) if task is None else None
-            if out_of_scope is not None:
-                yield AgentStreamEvent(event_type="TOKEN", content=get_out_of_scope_refusal_message(out_of_scope))
-                yield AgentStreamEvent(event_type="DONE")
-                return
 
             is_new = task is None
             if task is None:
@@ -404,72 +337,7 @@ class AgentRuntime:
 
     async def _run_loop(self, task: AgentTask, rt: RunContext) -> AsyncGenerator[AgentStreamEvent, None]:
         ls = LoopState()
-        latest_user = task.latest_user_message()
-        has_prior_evidence = _has_prior_turn_evidence(task)
-        should_prefetch = should_prefetch_knowledge(latest_user, has_prior_evidence)
-        can_prefetch_knowledge = (
-            not rt.prefetched_knowledge_hit
-            and knowledge_search_enabled()
-            and settings.KNOWLEDGE_PREFETCH_ENABLED
-            and should_prefetch
-        )
-        can_prefetch_campus = (
-            not rt.prefetched_campus_web_hit
-            and campus_search_enabled()
-            and settings.CAMPUS_SEARCH_PREFETCH_ENABLED
-            and should_prefetch
-        )
-        if can_prefetch_knowledge or can_prefetch_campus:
-            async def _noop_prefetch() -> Optional[str]:
-                return None
-
-            hints_text, prefetched_raw, prefetched_campus_raw = await asyncio.gather(
-                load_memory_hints(task, self._retrieval_query(task)),
-                (
-                    prefetch_knowledge(
-                        latest_user,
-                        limit=settings.KNOWLEDGE_PREFETCH_LIMIT,
-                        timeout=settings.KNOWLEDGE_PREFETCH_TIMEOUT,
-                        context={"inuchat_history": _extract_inuchat_history(task), "session_id": task.task_id},
-                    )
-                    if can_prefetch_knowledge
-                    else _noop_prefetch()
-                ),
-                (
-                    prefetch_campus_web(
-                        latest_user,
-                        limit=settings.CAMPUS_SEARCH_PREFETCH_LIMIT,
-                        timeout=settings.CAMPUS_SEARCH_PREFETCH_TIMEOUT,
-                        min_score=settings.CAMPUS_SEARCH_PREFETCH_MIN_SCORE,
-                    )
-                    if can_prefetch_campus
-                    else _noop_prefetch()
-                ),
-            )
-            ls.playbook_hint_text = hints_text
-            if prefetched_raw:
-                rt.prefetched_knowledge = _truncate(prefetched_raw, KNOWLEDGE_RESULT_CHARS)
-                rt.prefetched_knowledge_hit = True
-                rt.used_knowledge = True
-                yield AgentStreamEvent(
-                    event_type="STATUS",
-                    status_id=f"prefetch_{uuid4().hex[:8]}",
-                    status_title="학교 공식 자료 확인 완료",
-                    status_category="INU_AI_KNOWLEDGE",
-                    status_state="completed",
-                )
-            if prefetched_campus_raw:
-                rt.prefetched_campus_web = _truncate(prefetched_campus_raw, KNOWLEDGE_RESULT_CHARS)
-                rt.prefetched_campus_web_hit = True
-                yield AgentStreamEvent(
-                    event_type="STATUS",
-                    status_id=f"prefetch_campus_{uuid4().hex[:8]}",
-                    status_title="교내 사이트 통합검색 완료",
-                    status_category="CAMPUS_SEARCH",
-                    status_state="completed",
-                )
-        else:
-            ls.playbook_hint_text = await load_memory_hints(task, self._retrieval_query(task))
+        ls.route_hint_text = await load_memory_hints(task, self._retrieval_query(task))
 
         while True:
             over_budget = (
@@ -494,37 +362,14 @@ class AgentRuntime:
                 domain_tools=domain_tools,
                 system_prompt=self._system_prompt(task, rt),
                 prompt_messages=self._prompt_messages(task),
-                weekday_premise_fn=_weekday_premise_note,
-                with_today_weekday_fn=_with_today_weekday,
             )
-            evidence = _turn_evidence(task, rt)
-            has_evidence = bool(evidence.strip())
-            followup_hold = not ls.retried_unchecked_no and _user_turn(task) > 1 and not has_evidence
-            has_prefetched = rt.prefetched_knowledge_hit or rt.prefetched_campus_web_hit
-            absence_hold = (
-                not ls.checked_absence
-                and (_looked_up_this_turn(task) or has_prefetched)
-                and not _opened_page_this_turn(task)
-                and not _turn_auth_blocked(task)
-            )
-            guard_hold = declined_pending or is_prompt_leak_attempt(task.latest_user_message())
-            zero_tool_hold = (
-                not ls.retried_zero_tool_fact
-                and not has_evidence
-                and (
-                    (settings.DEFAULT_DENY_UNGROUNDED_ENABLED and not is_pure_chitchat_or_meta(task.latest_user_message()))
-                    or is_factual_campus_query(task.latest_user_message())
-                )
-            )
-            date_hold = not ls.retried_date_mismatch and has_date_reference(task.latest_user_message())
-            hold = followup_hold or absence_hold or guard_hold or zero_tool_hold or date_hold
-            review = should_review_answer(task, rt, declined_pending=declined_pending)
+            hold = declined_pending or _turn_auth_blocked(task) or _turn_has_only_errors(task)
 
             response: Dict[str, Any] = {}
             streamed_content = False
             held: List[str] = []
             async for ev, resp, s_flag, h_buf in stream_model_step(
-                messages, tool_schemas, evidence, hold, review,
+                messages, tool_schemas, hold,
                 stream_chat_with_tools_fn=llm_client.stream_chat_with_tools,
                 chat_with_tools_fn=llm_client.chat_with_tools,
             ):
@@ -539,7 +384,7 @@ class AgentRuntime:
             tool_calls = assign_call_ids(response)
             if not tool_calls and "call:" in content:
                 valid = {t["function"]["name"] for t in tool_schemas if t.get("function")}
-                leaked, prefix = _parse_leaked_calls(content, valid)
+                leaked, prefix = parse_leaked_calls(content, valid)
                 if leaked:
                     logger.warning(f"[AGENT_TASK] recovered {len(leaked)} tool call(s) written as text in task={task.task_id}")
                     tool_calls = assign_call_ids({"tool_calls": leaked})
@@ -551,43 +396,19 @@ class AgentRuntime:
             )
 
             if not tool_calls:
-                should_retry, content, forced_calls, held, streamed_content = evaluate_no_tool_guards(
+                should_retry, content, held, streamed_content = evaluate_no_tool_safety(
                     task, ls, content, held, streamed_content,
-                    followup_hold=followup_hold, absence_hold=absence_hold,
-                    declined_pending=declined_pending, zero_tool_hold=zero_tool_hold, date_hold=date_hold,
-                    assign_call_ids_fn=assign_call_ids,
-                    has_prior_evidence=has_prior_evidence,
+                    declined_pending=declined_pending,
                 )
                 if should_retry:
                     continue
-                if forced_calls:
-                    tool_calls = forced_calls
             else:
                 content = _SPECIAL_TOKEN_RE.sub("", content).strip() if _SPECIAL_TOKEN_RE.search(content) else content
-                if not ls.retried_date_mismatch and has_tool_call_date_mismatch(task, ls, tool_calls):
-                    continue
 
-            if hold and held and not review:
+            if hold and held:
                 out_held = "".join(held) if tool_calls else sanitize_user_facing_text("".join(held))
                 if out_held:
                     yield AgentStreamEvent(event_type="TOKEN", content=out_held)
-            if review and tool_calls and held:
-                yield AgentStreamEvent(event_type="TOKEN", content="".join(held))
-
-            if review and not tool_calls and content.strip():
-                status_id = f"review_{uuid4().hex[:8]}"
-                yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="답변을 학칙 근거와 대조하는 중...",
-                                       status_category="INU_AI_KNOWLEDGE", status_state="running")
-                draft, shown_lines = content, []
-                task.turn_meta["draft_len"] = len(draft)
-                async for line in self._stream_review(task, draft, shown_lines, rt=rt):
-                    yield AgentStreamEvent(event_type="TOKEN", content=line)
-                if shown_lines:
-                    content, streamed_content = "".join(shown_lines).strip(), True
-                else:
-                    content, streamed_content = _EVIDENCE_ID_RE.sub("", _SPECIAL_TOKEN_RE.sub("", draft)).strip(), False
-                yield AgentStreamEvent(event_type="STATUS", status_id=status_id, status_title="답변 검토 완료",
-                                       status_category="INU_AI_KNOWLEDGE", status_state="completed")
 
             if not tool_calls:
                 async for ev in self._finish_turn_text(task, rt, content, streamed_content):
@@ -681,10 +502,11 @@ class AgentRuntime:
             outcome.content = json.dumps({"error": f"'{name}' 도구가 없습니다. 제공된 도구 목록에서 고르세요."}, ensure_ascii=False)
             return
 
-        if tool.name.startswith("api_") and tool_auth_kind(tool.name, tool) == "intip" and not rt.exec_context.get("auth"):
-            for ev in build_intip_auth_required_events(task, rt, tool.name, outcome):
-                yield ev
-            return
+        if tool_auth_kind(tool.name, tool) == "intip" and not rt.exec_context.get("auth"):
+            if not (tool.name == SCHEDULE_AGENT_JOB and rt.exec_context.get("agent_user_id")):
+                for ev in build_intip_auth_required_events(task, rt, tool.name, outcome):
+                    yield ev
+                return
 
         if tool.name == SCHEDULE_AGENT_JOB and call_signature(tool.name, args) not in task.approved_signatures:
             gate_events = self._preflight_mutation_gate(task, rt, tool.name, args, tool, outcome)
@@ -801,7 +623,7 @@ class AgentRuntime:
         approved: bool = False,
     ) -> AsyncGenerator[AgentStreamEvent, None]:
         async for ev in execute_domain_tool(
-            task, rt, tool, _fix_said_weekday_arg(task, args), tool_call_id, outcome, approved=approved
+            task, rt, tool, args, tool_call_id, outcome, approved=approved
         ):
             yield ev
 
@@ -844,17 +666,6 @@ class AgentRuntime:
     # ------------------------------------------------------------------ #
     # 마무리 및 백그라운드 태스크
     # ------------------------------------------------------------------ #
-    async def _stream_review(self, task: AgentTask, draft: str, shown: List[str], rt: Optional[RunContext] = None):
-        async for line in stream_review_lines(
-            task,
-            draft,
-            shown,
-            review_tokens_fn=stream_review_tokens,
-            extra_evidence=combined_prefetched_evidence(rt),
-            rt=rt,
-        ):
-            yield line
-
     async def _finalize_without_tools(self, task: AgentTask, rt: RunContext, note: str) -> AsyncGenerator[AgentStreamEvent, None]:
         async for ev in finalize_without_tools_stream(
             task,
@@ -862,7 +673,6 @@ class AgentRuntime:
             self._prompt_messages(task),
             note,
             stream_chat_fn=llm_client.stream_chat,
-            extra_evidence=combined_prefetched_evidence(rt),
         ):
             yield ev
         async for ev in self._complete(task):
@@ -871,13 +681,6 @@ class AgentRuntime:
     async def _complete(self, task: AgentTask) -> AsyncGenerator[AgentStreamEvent, None]:
         task.status = "completed"
         task.pending = None
-        if not settings.ROUTE_MEMORY_V2:
-            try:
-                pb = extract_playbook_from_task(task) if task_source(task) == "prod" else None
-                if pb is not None:
-                    await playbook_store.record_success(pb)
-            except Exception as e:
-                logger.warning(f"[AGENT_TASK] playbook save failed: {e}")
         self._spawn(record_turn(task.model_copy(deep=True)))
         if len(task.messages) > MAX_STORED_MESSAGES:
             task.messages = self._trim_to_user_boundary(task.messages[-MAX_STORED_MESSAGES:])
@@ -918,19 +721,6 @@ class AgentRuntime:
 
     async def _select_tools(self, task: AgentTask, rt: RunContext) -> List[BaseTool]:
         return await select_tools_for_turn(task, rt, retriever=tool_retriever)
-
-    def _source_prompt_note(self, task: AgentTask) -> str:
-        return source_prompt_note(task)
-
-    def _apply_source_tier(
-        self,
-        task: AgentTask,
-        tool_name: str,
-        text: str,
-        *,
-        has_intip_token: bool = True,
-    ) -> str:
-        return apply_source_tier(task, tool_name, text, has_intip_token=has_intip_token)
 
     @staticmethod
     def _retrieval_query(task: AgentTask) -> str:

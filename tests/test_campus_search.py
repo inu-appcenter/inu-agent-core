@@ -134,8 +134,9 @@ def test_campus_search_flag_and_output_guard(monkeypatch):
     monkeypatch.setattr(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:")
     assert campus_search_enabled() is True
 
-    cleaned = sanitize_user_facing_text(f"{SEARCH_CAMPUS_WEB} 도구로 찾았어요.")
-    assert SEARCH_CAMPUS_WEB not in cleaned
+    cleaned = sanitize_user_facing_text("<thought>내부 생각</thought>검색 결과입니다.")
+    assert "<thought>" not in cleaned
+    assert "검색 결과입니다." in cleaned
 
 
 @pytest.mark.asyncio

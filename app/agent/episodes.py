@@ -21,7 +21,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 import redis.asyncio as aioredis
 
-from app.agent.playbook import _mask_intent, _normalize_url_path, is_volatile_path
+from app.agent.route_memory import _mask_intent, _normalize_url_path, is_volatile_path
 from app.core.anonymizer import sanitize_text
 from app.core.config import settings
 from app.core.file_io import append_line

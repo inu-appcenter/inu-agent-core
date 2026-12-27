@@ -4,8 +4,13 @@
 사용자 단말기 브라우저가 연결되어 있으면 자동으로 단말기에서 열린다.
 
 ## 정형 도구를 먼저 쓴다
-- 열람실 전체 좌석 현황: 도서관 좌석 현황 도구 (로그인 불필요)
-- 내가 쓰는 좌석 조회 / 좌석 연장: 내 좌석 조회, 좌석 연장 도구 (연장은 승인 후 실행)
+- 열람실 전체 좌석 현황: `library_reading_rooms_status` (로그인 불필요)
+- 내가 쓰는 좌석 조회 / 좌석 연장 / 반납 / 특정 좌석 배정: `action_lib_get_my_seat`, `action_lib_renew_seat`, `action_lib_return_seat`, `action_lib_get_room_seats`, `action_lib_reserve_seat` (변경은 승인 후 실행)
+- 스터디룸 목록·예약 가능 시간·정원·동반자 필수 여부·내 예약 내역·취소: `action_lib_get_study_rooms`, `action_lib_get_study_room_timeline`, `action_lib_get_my_study_rooms`, `action_lib_cancel_study_room`
+
+## 스터디룸 예약 (브라우저로 실제 폼을 보고 진행)
+- 스터디룸 예약 신청은 방마다 최소 정원(`minQuota`), 동반 이용자 등록(`useCompanionRegistration`), 이용 구분이 달라 정형 API 도구로 처리하지 않는다.
+- 먼저 `action_lib_get_study_rooms` / `action_lib_get_study_room_timeline`으로 가능 시간·최소/최대 인원·동반자 필수 여부를 확인하고, 실제 신청은 단말기 브라우저(`browser_open("https://lib.inu.ac.kr")`)로 예약 화면을 열어 폼의 필수 항목(인원, 동반자 학번·성명 등)을 사용자에게 확인한 뒤 승인받아 제출한다.
 
 ## 공지사항·운영시간 안내 (로그인 불필요, 서버 브라우저로 읽힌다)
 - 공지는 search_notices(boards: ["도서관"])로 먼저 찾는다. 최근 공지 100개를 훑고 상위 글 본문까지 읽어 온다.

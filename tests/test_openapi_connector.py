@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from app.tools.openapi import OpenApiConnector, OpenApiTool
-from app.orchestrator.pruner import ToolPruner
 
 
 def test_openapi_parsing():
@@ -30,33 +29,6 @@ def test_openapi_parsing():
     params = schema["function"]["parameters"]
     assert "cafeteria" in params["properties"]
     assert "cafeteria" in params["required"]
-
-
-def test_tool_pruner():
-    sample_path = Path(__file__).parent.parent / "app" / "tools" / "schemas" / "inu_portal_sample.json"
-    with open(sample_path, "r", encoding="utf-8") as f:
-        spec = json.load(f)
-
-    connector = OpenApiConnector()
-    tools = connector.parse_spec(spec)
-
-    # 1. Cafeteria Query
-    cafeteria_query = "오늘 학생식당 점심 메뉴 뭐야?"
-    pruned = ToolPruner.prune(cafeteria_query, tools, client="INTIP", max_tools=2)
-    assert len(pruned) >= 1
-    assert pruned[0].category == "CAFETERIA"
-
-    # 2. Bus Query
-    bus_query = "지금 셔틀버스 도착 시간 좀 알려줘"
-    pruned = ToolPruner.prune(bus_query, tools, client="INTIP", max_tools=2)
-    assert len(pruned) >= 1
-    assert pruned[0].category == "BUS"
-
-    # 4. Directory Query
-    directory_query = "컴공 과사 전화번호 알려줘"
-    pruned = ToolPruner.prune(directory_query, tools, client="INTIP", max_tools=2)
-    assert len(pruned) >= 1
-    assert any(t.category in ["DIRECTORY", "SEARCH"] for t in pruned)
 
 
 def test_token_relay_and_execution():

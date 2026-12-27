@@ -6,7 +6,7 @@ API 입구·런타임·앱 API 도구가 모두 이 함수 하나로 같은 토�
 from typing import Any, Mapping, Optional
 
 # 앞에 있는 이름이 먼저 쓰인다. state.SECRET_CONTEXT_KEYS도 이 목록을 쓴다(저장소에 남기지 않을 키).
-TOKEN_KEYS = ("auth", "authorization", "accessToken", "access_token", "token", "jwt")
+TOKEN_KEYS = ("auth", "authorization", "accessToken", "access_token", "authToken", "token", "jwt")
 
 
 def clean_token(raw: Any) -> str:

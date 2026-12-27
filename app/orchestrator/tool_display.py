@@ -79,3 +79,4 @@ def resolve_tool_display_name(category: str, name: str) -> str:
     if "library" in name_lower or "seat" in name_lower:
         return "학산도서관 시스템"
     return name
+    return name

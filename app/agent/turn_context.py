@@ -275,22 +275,29 @@ def _turn_called_tools(task: AgentTask) -> List[str]:
 
 
 _ERROR_ONLY_MARKER_RE = re.compile(
-    r'"status_code"\s*:\s*401|"auth_required"\s*:\s*true|"success"\s*:\s*false|\[시스템 오류 고지\]|\[도구 입력 형식 오류|\[인증 필요|LOGIN_REQUIRED|NO_DEVICE',
+    r'"ok"\s*:\s*false|"executed"\s*:\s*false|"status_code"\s*:\s*[45]\d\d|"auth_required"\s*:\s*true|"success"\s*:\s*false|\[시스템 오류 고지\]|\[도구 입력 형식 오류|\[입력 정보 확인 요청|\[인증 필요|LOGIN_REQUIRED|NO_DEVICE|DEVICE_RUNNER_REQUIRED|INVALID_ARGUMENTS',
     re.IGNORECASE,
 )
 
 
 def _is_error_tool_output(text: str) -> bool:
-    if _ERROR_ONLY_MARKER_RE.search(text):
-        return True
-    if text.startswith("{"):
+    s = (text or "").strip()
+    if not s:
+        return False
+    if s.startswith("{"):
         try:
-            parsed, _end = json.JSONDecoder().raw_decode(text)
-            if isinstance(parsed, dict) and parsed.get("error"):
-                return True
+            parsed, _end = json.JSONDecoder().raw_decode(s)
+            if isinstance(parsed, dict):
+                if parsed.get("ok") is False or parsed.get("executed") is False or parsed.get("success") is False:
+                    return True
+                if parsed.get("error"):
+                    return True
+                sc = parsed.get("status_code")
+                if isinstance(sc, int) and sc >= 400:
+                    return True
         except ValueError:
             pass
-    return False
+    return bool(_ERROR_ONLY_MARKER_RE.search(s))
 
 
 def _turn_has_only_errors(task: AgentTask) -> bool:
@@ -374,13 +381,13 @@ def _did_work_this_turn(task: AgentTask) -> bool:
         if role != "tool" or m.get("name") in CONTROL_TOOL_NAMES:
             continue
         text = str(m.get("content") or "")
+        if _is_error_tool_output(text):
+            continue
         try:
             data = json.loads(text)
         except (TypeError, ValueError):
-            if "[시스템 오류 고지]" in text:
-                continue
             return True
-        if isinstance(data, dict) and (data.get("error") or data.get("skipped") or data.get("success") is False):
+        if isinstance(data, dict) and (data.get("error") or data.get("skipped") or data.get("success") is False or data.get("ok") is False or data.get("executed") is False):
             continue
         return True
     return False

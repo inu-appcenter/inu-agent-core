@@ -11,22 +11,76 @@ playbook.py(브라우저 탐색만, 대화가 끝나면 성공)와 다른 점:
 from __future__ import annotations
 
 import json
+import math
+import re
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 import redis.asyncio as aioredis
 
-from app.agent.episodes import Signal, episode_store
-from app.agent.playbook import PlaybookStep, _cosine_similarity, _mask_intent
+from app.core.anonymizer import sanitize_text
 from app.core.config import settings
 from app.core.file_io import atomic_write_text
 from app.core.logging import logger
 from app.core.redis_client import redis_manager
 from app.llm.embeddings import get_embeddings
+
+_STUDENT_ID_RE = re.compile(r"\b(?:19|20)\d{7}\b")
+_VOLATILE_PATH_RE = re.compile(r"artclView|/bulletins/|boardView|/view\.do\b|/bbs/[^/]+/\d+/\d+", re.I)
+_FAIL_ANSWER_RE = re.compile(
+    r"찾지\s*못했|확인하지\s*못했|로그인이\s*필요|대신\s*처리할\s*수\s*없|오류가\s*발생",
+)
+
+
+def is_volatile_path(url_path: str) -> bool:
+    return bool(_VOLATILE_PATH_RE.search(str(url_path or "")))
+
+
+def _mask_intent(text: str) -> str:
+    cleaned = _STUDENT_ID_RE.sub("[학번]", sanitize_text(str(text or "")))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:120]
+
+
+def _normalize_url_path(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if parsed.port and parsed.port not in (80, 443):
+        host = f"{host}:{parsed.port}"
+    path = parsed.path or "/"
+    frag = parsed.fragment or ""
+    if frag.startswith("menu="):
+        return f"{host}{path}#{frag.split('&', 1)[0]}"
+    return f"{host}{path}"
+
+
+def _cosine_similarity(a: List[float], b: List[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+class PlaybookStep(BaseModel):
+    op: Literal["open", "click", "type", "select", "back"]
+    url_path: str
+    element_kind: Optional[str] = None
+    element_label: Optional[str] = None
+
+
+from app.agent.episodes import Signal, episode_store
 
 ROUTE_REDIS_KEY = "inu_agent:routes"
 DEFAULT_ROUTE_FILE = Path(__file__).resolve().parents[2] / "data" / "routes.json"

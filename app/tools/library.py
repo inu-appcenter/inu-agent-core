@@ -113,19 +113,19 @@ class LibrarySeatTool(BaseTool):
         is_study_intent = "스터디" in query or "스터디" in room_name or target in ["STUDY_ROOMS", "STUDY_ROOM", "RESERVE_STUDY_ROOM"]
 
         # 1. 스터디룸 목록 조회 (STUDY_ROOMS)
+        # Pyxis /pyxis-api/1/api/rooms는 인증 토큰이 필요하므로 정적 목록을 실시간 데이터처럼 반환하지 않는다.
         if target in ["STUDY_ROOMS", "STUDY_ROOM"] or is_study_intent:
             return {
+                "ok": False,
+                "executed": False,
+                "error": "AUTH_REQUIRED_OR_BROWSER",
                 "mode": "STUDY_ROOMS",
-                "component_type": "LIBRARY_STUDY_ROOMS",
-                "rooms": STUDY_ROOM_CATALOG,
-                "data": {
-                    "rooms": STUDY_ROOM_CATALOG,
-                    "notice": "스터디룸 예약은 1회 최대 2시간 가능합니다. (이용 시작 20분 내 입실 필수)",
-                },
                 "link": {"label": "학산도서관 스터디룸", "route": "/services/library?tab=study"},
-                "instruction": (
-                    "학산도서관 스터디룸 목록과 roomId입니다. 예약 가능 시간대를 확인하려면 action_lib_get_study_room_timeline(roomId, hopeDate)을, "
-                    "실제 예약 신청은 사용자 승인 후 action_lib_reserve_study_room을 호출하세요."
+                "message": (
+                    "스터디룸 실시간 목록·예약 가능 시간·정원·동반자 등록 조건은 도서관 로그인이 필요합니다. "
+                    "단말기 계정 연동이 되어 있으면 action_lib_get_study_rooms로 실시간 목록을 조회하거나 "
+                    "browser_open('https://lib.inu.ac.kr')으로 예약 화면을 직접 열어 확인하세요. "
+                    "스터디룸 예약 신청은 방별 최소 정원과 동반자 학번 검증이 필요하므로 정형 예약 API 대신 브라우저 화면에서 진행하세요."
                 ),
             }
 
@@ -181,7 +181,7 @@ class LibrarySeatTool(BaseTool):
                     "link": {"label": "학산도서관 바로가기", "route": "/services/library"},
                     "notice": "학산도서관 실시간 좌석 현황 데이터입니다.",
                     "instruction": (
-                        "실시간 열람실 좌석 현황을 안내하세요. 사용자가 특정 좌석 배정을 원하면 action_lib_get_room_seats(roomId)로 빈 좌석 seatId를 조회한 뒤 사용자 승인을 받아 action_lib_reserve_seat를 호출할 수 있습니다."
+                        "실시간 열람실 좌석 현황입니다. 특정 좌석 배정을 원하면 action_lib_get_room_seats(roomId)로 빈 좌석 seatId를 조회한 뒤 사용자 승인을 받아 action_lib_reserve_seat를 호출할 수 있습니다."
                     ),
                 }
         except Exception as e:
