@@ -178,6 +178,20 @@ class ProactiveScheduler:
 
             self._spawn_bg(_run_community(), name=f"community-bot-{now.strftime('%Y%m%d%H%M')}")
 
+        # 6-2) 커뮤니티 트랙 2: 횃불이 AI 자율 이슈 큐레이션 (08:00~22:00 매 30분 스캔)
+        if settings.COMMUNITY_BOT_ENABLED and 8 <= now.hour < 22 and now.minute in (0, 30):
+            async def _run_ai_curator():
+                try:
+                    from app.community.ai_curator import run_ai_curation_cycle
+
+                    async with sm() as session:
+                        a_res = await run_ai_curation_cycle(session, now_kst=now)
+                        logger.info(f"[AI_CURATOR] cycle {a_res}")
+                except Exception as exc:
+                    logger.warning(f"[AI_CURATOR] tick error ({type(exc).__name__})")
+
+            self._spawn_bg(_run_ai_curator(), name=f"ai-curator-{now.strftime('%Y%m%d%H%M')}")
+
         # 7) 사용자 예약 작업 실행
         await self._run_due_jobs(sm, now)
 

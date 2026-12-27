@@ -21,25 +21,27 @@ class PortalCommunityClient:
         }
 
     async def get_feature_flags(self) -> Dict[str, bool]:
+        default = {"postEnabled": False, "replyEnabled": False, "aiPostEnabled": False}
         if not self._base_url or not self._secret:
-            return {"postEnabled": False, "replyEnabled": False}
+            return default
         url = f"{self._base_url}/internal/community/flags"
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(6.0)) as client:
                 resp = await client.get(url, headers=self._headers())
                 if resp.status_code != 200:
                     logger.warning(f"[COMMUNITY_BOT] get_feature_flags HTTP {resp.status_code}")
-                    return {"postEnabled": False, "replyEnabled": False}
+                    return default
                 data = resp.json().get("data")
                 if not isinstance(data, dict):
-                    return {"postEnabled": False, "replyEnabled": False}
+                    return default
                 return {
                     "postEnabled": bool(data.get("postEnabled", False)),
                     "replyEnabled": bool(data.get("replyEnabled", False)),
+                    "aiPostEnabled": bool(data.get("aiPostEnabled", False)),
                 }
         except Exception as exc:
             logger.warning(f"[COMMUNITY_BOT] get_feature_flags failed ({type(exc).__name__})")
-            return {"postEnabled": False, "replyEnabled": False}
+            return default
 
     async def get_active_bots(self) -> List[Dict[str, Any]]:
         if not self._base_url or not self._secret:
