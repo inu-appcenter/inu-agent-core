@@ -43,6 +43,23 @@ class PortalCommunityClient:
             logger.warning(f"[COMMUNITY_BOT] get_feature_flags failed ({type(exc).__name__})")
             return default
 
+    async def get_runtime_config(self) -> Optional[Dict[str, Any]]:
+        """통합 런타임 설정 조회 (/internal/community/config). 구버전 서버(404) 또는 오류 시 None 반환."""
+        if not self._base_url or not self._secret:
+            return None
+        url = f"{self._base_url}/internal/community/config"
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(6.0)) as client:
+                resp = await client.get(url, headers=self._headers())
+                if resp.status_code != 200:
+                    logger.debug(f"[COMMUNITY_BOT] get_runtime_config HTTP {resp.status_code}")
+                    return None
+                data = resp.json().get("data")
+                return data if isinstance(data, dict) else None
+        except Exception as exc:
+            logger.debug(f"[COMMUNITY_BOT] get_runtime_config failed ({type(exc).__name__})")
+            return None
+
     async def get_active_bots(self) -> List[Dict[str, Any]]:
         if not self._base_url or not self._secret:
             return []
