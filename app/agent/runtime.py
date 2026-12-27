@@ -851,6 +851,7 @@ class AgentRuntime:
             shown,
             review_tokens_fn=stream_review_tokens,
             extra_evidence=combined_prefetched_evidence(rt),
+            rt=rt,
         ):
             yield line
 

@@ -9,11 +9,14 @@
 import logging
 from typing import AsyncIterator, List
 
+from app.agent.context_budget import compact_messages_to_budget
+from app.agent.evidence_budget import REVIEW_EVIDENCE_CHARS, compact_tool_output
+from app.core.config import settings
 from app.llm.client import llm_client
 
 logger = logging.getLogger("inu-agent-core")
 
-EVIDENCE_CHARS = 14000
+EVIDENCE_CHARS = REVIEW_EVIDENCE_CHARS
 MIN_KEEP_RATIO = 0.35  # 검토 결과가 초안보다 지나치게 짧으면(내용을 날렸으면) 버린다
 
 REVIEW_SYSTEM = """당신은 인천대학교 학칙·규정 및 학교 공식 안내 답변 검토자입니다. 학생 질문, 챗봇의 답변 초안, 이번에 도구로 찾은 근거가 주어집니다.
@@ -50,19 +53,27 @@ REVIEW_SYSTEM = """당신은 인천대학교 학칙·규정 및 학교 공식 �
    학생이 말하지 않은 값(수업 횟수당 시간, 학년, 입학년도)을 사실처럼 정해 결론을 단정하지 마세요.
 9. "[K1]", "[K2, K5]" 같은 근거 번호는 답에서 모두 지우세요.
 10. 포털 계정 연동 안내는 본인 기록 확인이 꼭 필요할 때만 마지막에 한 문장으로 남기세요.
+11. `[근거: ... (학생 본인·조회 결과)]` 블록은 학교 공식 시스템에서 방금 조회한 학생 본인의 실제 기록입니다.
+    이 수치(이수학점·평점·학과·입학년도 등)를 절대 삭제하거나 "직접 확인해 주세요"·"확인이 어려워요"로 바꾸지 말고,
+    학칙·규정 근거에 직접 대입해 결론을 쓰세요.
 
 지킬 것: 초안의 결론이 근거와 맞으면 유지하고, 자연스러운 해요체(`~예요/이에요`, `~해요`, `~돼요`, `~해 주세요`, `~할 수 있어요`)와 마크다운 형식을 유지하세요. `~습니다/입니다/합니다` 체는 쓰지 말고(규정 원문 인용만 예외), 요청 문장을 억지로 `~해요`로 끝내지 마세요(예: "확인해요" ❌ → "확인해 주세요" ⭕). 근거에 없는 새 사실은 만들지 마세요."""
 
 
 def build_review_messages(question: str, draft: str, evidence: str, today: str) -> List[dict]:
     if len(evidence) > EVIDENCE_CHARS:
-        evidence = evidence[:EVIDENCE_CHARS] + "\n…(이하 생략)"
+        evidence = compact_tool_output(evidence, EVIDENCE_CHARS)
     user = (
         f"[오늘] {today}\n\n[학생 질문과 대화]\n{question}\n\n"
         f"[이번에 찾은 근거(도구 결과)]\n{evidence}\n\n"
         f"[답변 초안]\n{draft}\n\n위 규칙대로 고친 최종 답변만 출력하세요."
     )
-    return [{"role": "system", "content": REVIEW_SYSTEM}, {"role": "user", "content": user}]
+    messages = [{"role": "system", "content": REVIEW_SYSTEM}, {"role": "user", "content": user}]
+    return compact_messages_to_budget(
+        messages,
+        max_context_tokens=settings.LLM_CONTEXT_WINDOW,
+        reserve_output_tokens=4096,
+    )
 
 
 async def review_regulation_answer(question: str, draft: str, evidence: str, today: str) -> str:
