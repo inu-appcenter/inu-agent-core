@@ -192,9 +192,9 @@ def test_describe_arguments_humanizes_values_and_hides_raw_json():
 
 
 def test_output_guard_strips_tools_and_blocks_prompt_leak():
-    sanitized = sanitize_user_facing_text("먼저 action_manage_reminder 와 search_notices 를 확인합니다.")
-    assert "action_manage_reminder" not in sanitized
-    assert "search_notices" not in sanitized
+    sanitized = sanitize_user_facing_text("<thought>thinking</thought>먼저 <|end|>확인합니다.")
+    assert "<thought>" not in sanitized
+    assert "<|end|>" not in sanitized
 
     plan_items = normalize_plan([{"content": "action_manage_reminder 로 알림 확인", "status": "in_progress"}])
     assert "action_manage_reminder" not in plan_items[0]["content"]

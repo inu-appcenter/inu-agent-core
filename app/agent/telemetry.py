@@ -1,44 +1,33 @@
 """
-에이전트 턴 경험(Episode) 기록, 암묵적 신호 탐지 및 경로 기억/플레이북 힌트 로드
+에이전트 턴 경험(Episode) 기록, 암묵적 신호 탐지 및 경로 기억 힌트 로드
 """
 import difflib
 import time
 from typing import Callable
 
 from app.agent.episodes import build_episode, episode_store, implicit_signal_kind
-from app.agent.playbook import (
+from app.agent.route_memory import (
     _FAIL_ANSWER_RE,
     _mask_intent,
-    extract_playbook_from_task,
-    format_playbook_hints,
-    playbook_store,
+    format_route_hints,
+    route_memory,
+    submit_signal,
 )
-from app.agent.route_memory import format_route_hints, route_memory, submit_signal
 from app.agent.state import AgentTask
 from app.agent.turn_context import task_source
-from app.core.config import settings
 from app.core.logging import logger
 
 
 async def load_memory_hints(task: AgentTask, retrieval_query: str) -> str:
-    """ROUTE_MEMORY_V2 또는 레거시 플레이북에서 턴 시작 힌트를 검색한다."""
-    if settings.ROUTE_MEMORY_V2:
-        if not task.turn_meta.get("injected_routes"):
-            try:
-                routes = await route_memory.search(retrieval_query)
-                if routes:
-                    task.turn_meta["injected_routes"] = [r.route_id for r in routes]
-                    return format_route_hints(routes)
-            except Exception as e:
-                logger.warning(f"[AGENT_TASK] route memory search failed: {e}")
-    elif not task.injected_playbooks:
+    """route_memory에서 확정된 경로 힌트를 검색한다."""
+    if not task.turn_meta.get("injected_routes"):
         try:
-            hits = await playbook_store.search(retrieval_query)
-            if hits:
-                task.injected_playbooks = [pb.playbook_id for pb in hits]
-                return format_playbook_hints(hits)
+            routes = await route_memory.search(retrieval_query)
+            if routes:
+                task.turn_meta["injected_routes"] = [r.route_id for r in routes]
+                return format_route_hints(routes)
         except Exception as e:
-            logger.warning(f"[AGENT_TASK] playbook search failed: {e}")
+            logger.warning(f"[AGENT_TASK] route memory search failed: {e}")
     return ""
 
 
@@ -70,9 +59,8 @@ async def record_turn(task: AgentTask) -> None:
             and not _FAIL_ANSWER_RE.search(last_assistant)
         )
         if usable:
-            pb = extract_playbook_from_task(task)
             rec = await route_memory.observe(
-                task.latest_user_message(), ep.refs, ep.tools, task.task_id, pb.steps if pb else None
+                task.latest_user_message(), ep.refs, ep.tools, task.task_id, None
             )
             if rec is not None:
                 ep.route_id = rec.route_id

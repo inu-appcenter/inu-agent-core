@@ -27,7 +27,8 @@ def test_output_guard_strips_thought_tags_react_json_and_manage_agent_tools():
     assert sanitize_user_facing_text(nested) == "답변입니다."
     truncated = '{"thought": "잘림", "tool_calls": [{"name": "x" 정상 본문 {"k": 1}'
     assert "정상 본문" in sanitize_user_facing_text(truncated)
-    assert "manage_agent_memory" not in sanitize_user_facing_text("manage_agent_memory로 저장했어요.")
+    # plan 항목에서는 내부 도구 식별자를 치환하고, 일반 본문은 임의 변조하지 않는다
+    assert sanitize_user_facing_text("<|tool_call|>답변입니다.") == "답변입니다."
 
 
 def test_false_completion_and_safety_override_memory_detection():

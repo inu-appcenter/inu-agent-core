@@ -3,10 +3,12 @@
 """
 import inspect
 import json
+import re
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from app.agent.browser.controller import BrowserController
+from app.agent.campus_search import SEARCH_CAMPUS_WEB, campus_search_enabled
 from app.agent.control_tools import (
     ASK_USER,
     CONTROL_TOOL_NAMES,
@@ -16,13 +18,11 @@ from app.agent.control_tools import (
     normalize_options,
     normalize_plan,
 )
-from app.agent.guards import _TIMING_RE, _brief_for_broad_question, _broad_question_note
-from app.agent.campus_search import SEARCH_CAMPUS_WEB, campus_search_enabled
+from app.agent.executor import execute_agent_domain_tool
 from app.agent.knowledge_search import SEARCH_KNOWLEDGE, knowledge_search_enabled
 from app.agent.notice_search import SEARCH_NOTICES
-from app.agent.observation import enrich_tool_observation
 from app.agent.state import AgentTask, PendingInterrupt
-from app.agent.tool_selector import _closest_mutation_tool, _hidden_legacy_tools, apply_source_tier
+from app.agent.tool_selector import _hidden_legacy_tools
 from app.agent.turn_context import (
     BROWSER_RESULT_CHARS,
     FULL_LIST_RESULT_CHARS,
@@ -32,11 +32,8 @@ from app.agent.turn_context import (
     NOTICE_RESULT_CHARS,
     CallOutcome,
     RunContext,
-    _LINK_NEEDED_RE,
     _NO_CREDIT_RE,
-    _NO_DEVICE_RULES_NOTE,
     _browser_status,
-    _called_this_turn,
     _consume_intent_credit,
     _domain_for_action,
     _extract_anonymized_academic_context,
@@ -50,16 +47,60 @@ from app.agent.turn_context import (
     find_browser_element,
 )
 from app.core.anonymizer import sanitize_text
-from app.core.config import settings
 from app.core.logging import logger
 from app.core.ssv_parser import normalize_action_callback_data
 from app.llm.schemas import AgentStreamEvent, AskUserPayload, ChatRequest, PlanItemPayload
-from app.orchestrator.action_resume import format_browse_snapshot
 from app.orchestrator.card_synthesizer import CardSynthesizer
-from app.orchestrator.executors.dispatcher import tool_executor
 from app.tools.base import BaseTool
 from app.tools.openapi import FULL_LIST_TOOLS
 from app.tools.registry import tool_registry
+
+
+def format_browse_snapshot(raw_snapshot: Any) -> str:
+    """BROWSER_SNAPSHOT 페이로드를 본문 우선 순서로 정제하고 PII를 마스킹한다."""
+    if isinstance(raw_snapshot, dict) and ("text" in raw_snapshot or "links" in raw_snapshot):
+        parts: List[str] = []
+        url = str(raw_snapshot.get("url") or "").strip()
+        title = str(raw_snapshot.get("title") or "").strip()
+        if url:
+            parts.append(f"URL: {url}")
+        if title:
+            parts.append(f"Title: {title}")
+        body_text = str(raw_snapshot.get("text") or "").strip()
+        if body_text:
+            lines = [ln.strip() for ln in body_text.splitlines() if ln.strip()]
+            parts.append("[페이지 본문]\n" + "\n".join(lines)[:4500])
+        raw_links = raw_snapshot.get("links")
+        if isinstance(raw_links, list) and raw_links:
+            seen_urls = set()
+            link_lines: List[str] = []
+            for lk in raw_links:
+                if not isinstance(lk, dict):
+                    continue
+                lk_url = str(lk.get("url") or "").strip()
+                lk_text = str(lk.get("text") or "").strip()
+                if not lk_url or lk_url in seen_urls:
+                    continue
+                seen_urls.add(lk_url)
+                link_lines.append(f"- {lk_text or '(링크)'}: {lk_url}")
+                if len(link_lines) >= 35:
+                    break
+            if link_lines:
+                parts.append("[주요 링크]\n" + "\n".join(link_lines)[:2000])
+        formatted = "\n\n".join(parts)
+    elif isinstance(raw_snapshot, (dict, list)):
+        formatted = json.dumps(raw_snapshot, ensure_ascii=False)[:6500]
+    else:
+        formatted = str(raw_snapshot)[:6500]
+
+    sanitized = sanitize_text(formatted)
+    sanitized = re.sub(r"\b(?:19|20)\d{7}\b", "[학번 마스킹]", sanitized)
+    sanitized = re.sub(
+        r"([가-힣]{2,4})\s*(?:\([^)]{1,15}\))?\s*님(?=\s*(?:환영|안녕|로그아웃|마이페이지|\||$))",
+        "[사용자]님",
+        sanitized,
+    )
+    return sanitized[:6500]
 
 
 async def _discover_tools(
@@ -199,16 +240,14 @@ async def handle_control_call(
         bound_name and bound_name not in CONTROL_TOOL_NAMES and tool_registry.get_tool(bound_name) is not None
     )
     if not known:
-        match = _closest_mutation_tool(bound_name, str(args.get("title") or ""))
-        if match is None:
-            outcome.content = json.dumps({
-                "error": f"'{bound_name}' 작업 도구가 없습니다.",
-                "note": "이 작업은 대신 처리할 수 없습니다. 사용자에게 도구 이름이나 '도구를 찾지 못했다' 같은 내부 사정은 말하지 말고, "
-                        "지금은 대신 처리할 수 없다고 한 뒤 확인된 공식 경로나 문의처만 안내하세요.",
-            }, ensure_ascii=False)
-            return
-        logger.info(f"[AGENT] request_confirmation tool '{bound_name}' → '{match.name}'")
-        bound_name = match.name
+        outcome.content = json.dumps({
+            "ok": False,
+            "executed": False,
+            "error": "UNKNOWN_TOOL",
+            "tool_name": bound_name,
+            "message": f"'{bound_name}' 작업 도구가 없습니다. 추측으로 다른 도구를 실행하지 않았습니다. 필요한 도구를 discover_tools로 찾거나 브라우저(browser_open)를 사용하세요.",
+        }, ensure_ascii=False)
+        return
     if bound_name not in browser_tool_names and _needs_missing_device(rt, tool_registry.get_tool(bound_name)):
         outcome.content = _no_device_result()
         return
@@ -280,8 +319,6 @@ async def handle_builtin_search(
         logger.info(f"[AGENT] search_notices args={json.dumps(args, ensure_ascii=False)[:300]}")
         try:
             raw = await search_notices_fn(args)
-            if _broad_question_note(task):
-                raw = _brief_for_broad_question(raw)
             outcome.content = _truncate(raw, NOTICE_RESULT_CHARS)
         except Exception as e:
             logger.exception("[AGENT] search_notices failed")
@@ -313,19 +350,9 @@ async def handle_builtin_search(
             raw = await search_knowledge_fn(args, context=inuchat_ctx)
         else:
             raw = await search_knowledge_fn(args)
-        outcome.content = enrich_tool_observation(SEARCH_KNOWLEDGE, args, _truncate(raw, KNOWLEDGE_RESULT_CHARS))
+        outcome.content = _truncate(raw, KNOWLEDGE_RESULT_CHARS)
         if '"results"' in raw and '"count": 0' not in raw:
             rt.used_knowledge = True
-            if settings.REVIEW_SHORT_DRAFT:
-                outcome.content += (
-                    "\n[초안 작성]: 이 답은 서버가 근거와 대조해 다시 씁니다. 결론과 근거에서 찾은 사실"
-                    "(숫자·조건·예외·조문)만 짧은 항목으로 쓰세요. 인사·꾸밈말·안내 문장은 쓰지 마세요."
-                )
-            if _TIMING_RE.search(task.latest_user_message()) and not _called_this_turn(task, SEARCH_NOTICES):
-                outcome.content += (
-                    "\n[이번 학기 일정]: 학생이 기간·시기를 묻습니다. 규정의 일반 시기만 말하지 말고 "
-                    "search_notices로 이번 학기 신청 기간 공지를 찾아 날짜를 함께 쓰세요."
-                )
     except Exception as e:
         logger.exception("[AGENT] search_knowledge failed")
         outcome.content = json.dumps(
@@ -444,17 +471,13 @@ async def execute_domain_tool(
         call_exec_ctx["inuchat_history"] = _extract_inuchat_history(task)
         call_exec_ctx["session_id"] = task.task_id
 
-    async for res in tool_executor.execute_tool(
+    async for event, summary, raw in execute_agent_domain_tool(
         tool=tool,
         tool_args=args,
         request=request,
         exec_context=call_exec_ctx,
-        emitted_cards=set(),
-        emitted_actions=set(),
         academic_context=call_academic_ctx,
     ):
-        event, summary = res[0], res[1]
-        raw = res[4] if len(res) > 4 else None
         if event is not None:
             if event.event_type == "ACTION_REQUIRED" and event.action is not None:
                 event.action.session_id = task.task_id
@@ -484,23 +507,8 @@ async def execute_domain_tool(
             text = json.dumps(raw_last, ensure_ascii=False, default=str)
         except (TypeError, ValueError):
             text = str(raw_last)
-    if text and knowledge_search_enabled() and not rt.used_knowledge and _LINK_NEEDED_RE.search(text):
-        text += "\n[규정 먼저]: " + _NO_DEVICE_RULES_NOTE
     limit = FULL_LIST_RESULT_CHARS if tool.name in FULL_LIST_TOOLS else MAX_TOOL_RESULT_CHARS
-    outcome.content = _truncate(_mask(text), limit) if text else json.dumps({"status": "success", "data": None}, ensure_ascii=False)
-    outcome.content = enrich_tool_observation(tool.name, args, outcome.content)
-    raw_text = ""
-    if isinstance(raw_last, (dict, list)):
-        try:
-            raw_text = json.dumps(raw_last, ensure_ascii=False, default=str)[:3000]
-        except (TypeError, ValueError):
-            raw_text = ""
-    outcome.content += apply_source_tier(
-        task,
-        tool.name,
-        f"{text}\n{raw_text}" if raw_text else text,
-        has_intip_token=bool(rt.exec_context.get("auth")),
-    )
+    outcome.content = _truncate(_mask(text), limit) if text else json.dumps({"ok": True, "data": None}, ensure_ascii=False)
 
 
 _PORTAL_BROWSER_FALLBACK_URLS: Dict[str, str] = {

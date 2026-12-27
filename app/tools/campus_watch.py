@@ -102,6 +102,7 @@ class CampusWatchTool(BaseTool):
 
         # 1. 감시 목록 조회
         if action == "LIST":
+            last_error: Optional[Dict[str, Any]] = None
             for base_url in candidate_urls:
                 if not base_url:
                     continue
@@ -119,13 +120,24 @@ class CampusWatchTool(BaseTool):
                                 "data": {"jobs": jobs},
                                 "summary": f"현재 진행 중인 실시간 빈자리 감시 작업은 총 {len(jobs)}건입니다.",
                             }
+                        last_error = {
+                            "ok": False,
+                            "executed": False,
+                            "status_code": resp.status_code,
+                            "auth_required": resp.status_code == 401,
+                            "error": f"감시 목록 조회 실패 (HTTP {resp.status_code})",
+                        }
                 except Exception as ex:
                     logger.warning(f"Failed to fetch watch jobs from {base_url}: {ex}")
-
-            return {
-                "component_type": "CAMPUS_WATCH_LIST",
-                "data": {"jobs": []},
-                "summary": "현재 등록된 실시간 빈자리 감시 작업이 없습니다.",
+                    last_error = {
+                        "ok": False,
+                        "executed": False,
+                        "error": f"감시 목록 조회 오류: {ex}",
+                    }
+            return last_error or {
+                "ok": False,
+                "executed": False,
+                "error": "감시 작업 서버 URL이 설정되어 있지 않습니다.",
             }
 
         # 2. 감시 취소
@@ -133,8 +145,12 @@ class CampusWatchTool(BaseTool):
             job_id = arguments.get("job_id")
             if not job_id:
                 return {
-                    "summary": "취소할 감시 작업 ID가 지정되지 않았습니다. 감시 목록을 먼저 확인해 주세요.",
+                    "ok": False,
+                    "executed": False,
+                    "error": "INVALID_ARGUMENTS",
+                    "message": "취소할 감시 작업 ID가 지정되지 않았습니다. 감시 목록을 먼저 확인해 주세요.",
                 }
+            last_error = None
             for base_url in candidate_urls:
                 if not base_url:
                     continue
@@ -146,12 +162,27 @@ class CampusWatchTool(BaseTool):
                         )
                         if resp.status_code in [200, 204]:
                             return {
-                                "summary": f"감시 작업(ID: {job_id})이 성공적으로 취소되었습니다.",
+                                "ok": True,
+                                "summary": f"감시 작업(ID: {job_id})이 취소되었습니다.",
                             }
+                        last_error = {
+                            "ok": False,
+                            "executed": False,
+                            "status_code": resp.status_code,
+                            "auth_required": resp.status_code == 401,
+                            "error": f"감시 작업 취소 실패 (HTTP {resp.status_code})",
+                        }
                 except Exception as ex:
                     logger.warning(f"Failed to cancel watch job on {base_url}: {ex}")
-            return {
-                "summary": f"감시 작업(ID: {job_id}) 취소 요청을 전달했습니다.",
+                    last_error = {
+                        "ok": False,
+                        "executed": False,
+                        "error": f"감시 작업 취소 오류: {ex}",
+                    }
+            return last_error or {
+                "ok": False,
+                "executed": False,
+                "error": "감시 작업 서버 URL이 설정되어 있지 않습니다.",
             }
 
         # 3. 빈자리 알림 예약 (WATCH)

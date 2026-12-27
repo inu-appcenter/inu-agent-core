@@ -105,14 +105,16 @@ async def test_library_pyxis_action_rules_and_url_substitution():
     assert res_inst.requires_confirmation is True
     assert res_inst.request.body == {"smufMethodCode": "MOBILE", "seatId": 1234}
 
-    study_tool = ClientActionTool(DEFAULT_ACTION_RULES["LIB_RESERVE_STUDY_ROOM"])
-    assert study_tool.rule.requires_confirmation is True
-    study_inst = await study_tool.execute(
-        {"roomId": 9, "beginTime": "2026-12-08 14:00:00", "endTime": "2026-12-08 16:00:00", "companionCnt": 3},
-        {},
-    )
-    assert study_inst.request.body["roomId"] == 9
-    assert study_inst.request.body["roomUseSectionId"] == 1
+    assert "LIB_RESERVE_STUDY_ROOM" not in DEFAULT_ACTION_RULES
+    study_rooms_tool = ClientActionTool(DEFAULT_ACTION_RULES["LIB_GET_STUDY_ROOMS"])
+    rooms_inst = await study_rooms_tool.execute({}, {})
+    assert rooms_inst.request.url == "https://lib.inu.ac.kr/pyxis-api/1/api/rooms"
+    assert rooms_inst.request.params["branchGroupId"] == 1
+
+    timeline_tool = ClientActionTool(DEFAULT_ACTION_RULES["LIB_GET_STUDY_ROOM_TIMELINE"])
+    timeline_inst = await timeline_tool.execute({"roomId": 9, "hopeDate": "2026-12-08"}, {})
+    assert timeline_inst.request.url == "https://lib.inu.ac.kr/pyxis-api/1/api/rooms/9"
+    assert timeline_inst.request.params["hopeDate"] == "2026-12-08"
 
 
 def test_parse_real_ds_enro020t1_tuition_ssv():

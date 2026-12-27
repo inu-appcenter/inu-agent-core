@@ -1,16 +1,11 @@
 import pytest
 from app.tools.inuchat import InuAiKnowledgeTool
-from app.orchestrator.pruner import ToolPruner
 
 
-def test_inuchat_pruning():
+def test_inuchat_metadata():
     tool = InuAiKnowledgeTool()
     assert tool.name == "inuai_knowledge_search"
     assert tool.category == "INU_AI_KNOWLEDGE"
-
-    pruned = ToolPruner.prune("컴퓨터공학부 졸업 요건 알려줘", [tool], client="INTIP")
-    assert len(pruned) == 1
-    assert pruned[0].name == "inuai_knowledge_search"
 
 
 def test_inuchat_citations_extraction():
