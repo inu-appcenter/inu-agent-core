@@ -8,6 +8,9 @@ LLM 호출 직전에 토큰 예산을 추정해 단계별로 압축합니다.
 from typing import Any, Dict, List, Optional
 import json
 
+from app.agent.control_tools import CONTROL_TOOL_NAMES
+from app.agent.evidence_budget import compact_tool_output, truncate_middle
+
 
 def estimate_tokens(text: str) -> int:
     """한글/비ASCII와 ASCII 비율을 반영한 보수적 토큰 추정."""
@@ -45,15 +48,7 @@ def estimate_messages_tokens(
 
 
 def _truncate_middle(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars:
-        return text
-    if max_chars <= 80:
-        return text[:max_chars]
-    head = int(max_chars * 0.72)
-    tail = max_chars - head - 24
-    if tail <= 0:
-        return text[:max_chars]
-    return f"{text[:head]}\n...(중간 생략)...\n{text[-tail:]}"
+    return truncate_middle(text, max_chars)
 
 
 def compact_messages_to_budget(
@@ -69,38 +64,44 @@ def compact_messages_to_budget(
     if estimate_messages_tokens(work, tools) <= budget:
         return work
 
-    # 1단계: 최근 2개 제외한 오래된 tool 결과를 600자로 축소
-    tool_indices = [i for i, m in enumerate(work) if m.get("role") == "tool" and isinstance(m.get("content"), str)]
-    for idx in tool_indices[:-2]:
-        work[idx]["content"] = _truncate_middle(work[idx]["content"], 600)
+    last_user_idx = 0
+    for i in range(len(work) - 1, 0, -1):
+        if work[i].get("role") == "user":
+            last_user_idx = i
+            break
+
+    tool_indices = [
+        i
+        for i, m in enumerate(work)
+        if m.get("role") == "tool"
+        and isinstance(m.get("content"), str)
+        and str(m.get("name") or "") not in CONTROL_TOOL_NAMES
+    ]
+
+    # 1단계: 현재 턴(last_user_idx 이후)은 보호하고, 이전 턴의 오래된 비제어 tool 결과만 600자로 축소
+    prior_tool_indices = [idx for idx in tool_indices if idx < last_user_idx]
+    for idx in prior_tool_indices:
+        work[idx]["content"] = compact_tool_output(work[idx]["content"], 600)
 
     if estimate_messages_tokens(work, tools) <= budget:
         return work
 
-    # 2단계: 남아 있는 큰 tool 결과들을 예산에 맞게 비례 축소 (최소 500자 유지)
+    # 2단계: 남아 있는 큰 tool 결과들을 예산에 맞게 비례 축소 (최소 500자 유지, JSON 집계 필드 보존)
     cur_tokens = estimate_messages_tokens(work, tools)
     if tool_indices and cur_tokens > budget:
         excess_tokens = cur_tokens - budget
-        # 보수적으로 토큰 1개당 ~1.1자 축소
         shrink_chars = int(excess_tokens * 1.15) + 400
         per_tool_cut = max(200, shrink_chars // len(tool_indices))
         for idx in reversed(tool_indices):
             c = work[idx].get("content") or ""
             if len(c) > 500:
                 target = max(500, len(c) - per_tool_cut)
-                work[idx]["content"] = _truncate_middle(c, target)
+                work[idx]["content"] = compact_tool_output(c, target)
                 if estimate_messages_tokens(work, tools) <= budget:
                     return work
 
     # 3단계: 가장 오래된 대화 턴부터 제거 (messages[0] system과 마지막 user 턴은 보존)
-    last_user_idx = 1
-    for i in range(len(work) - 1, 0, -1):
-        if work[i].get("role") == "user":
-            last_user_idx = i
-            break
-
     while len(work) > 2 and estimate_messages_tokens(work, tools) > budget:
-        # system(0) 다음부터 last_user_idx 직전까지의 첫 번째 user 블록 제거
         if last_user_idx <= 1:
             break
         next_user = last_user_idx
@@ -118,16 +119,18 @@ def compact_messages_to_budget(
     # 4단계: 단일 턴에서도 초과하는 경우(대형 학칙/페이지 결과), 남은 tool 결과와 system 프롬프트 하단을 추가 축소
     for idx in reversed(range(1, len(work))):
         if work[idx].get("role") == "tool" and isinstance(work[idx].get("content"), str):
+            if str(work[idx].get("name") or "") in CONTROL_TOOL_NAMES:
+                continue
             c = work[idx]["content"]
             if len(c) > 350:
-                work[idx]["content"] = _truncate_middle(c, 350)
+                work[idx]["content"] = compact_tool_output(c, 350)
                 if estimate_messages_tokens(work, tools) <= budget:
                     return work
 
     if work and work[0].get("role") == "system" and isinstance(work[0].get("content"), str):
         sys_txt = work[0]["content"]
         if len(sys_txt) > 3000:
-            work[0]["content"] = _truncate_middle(sys_txt, 3000)
+            work[0]["content"] = truncate_middle(sys_txt, 3000)
 
     return work
 

@@ -1,11 +1,12 @@
 """
 에이전트 턴 마무리: 학칙 근거 검토 스트리밍, 가드 적용 채팅 스트리밍, 도구 없는 최종 요약
 """
-from typing import Any, AsyncGenerator, Callable, Dict, List
+from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 
-from app.agent.answer_review import MIN_KEEP_RATIO
+from app.agent.answer_review import EVIDENCE_CHARS, MIN_KEEP_RATIO
 from app.agent.context_budget import compact_messages_to_budget, is_context_overflow_error
 from app.agent.dates import today_kst
+from app.agent.evidence_budget import build_review_evidence_pack
 from app.agent.guards import (
     _EVIDENCE_ID_RE,
     _MenuPathGuard,
@@ -69,10 +70,16 @@ async def stream_review_lines(
     *,
     review_tokens_fn: Callable[..., AsyncGenerator[str, None]],
     extra_evidence: str = "",
+    rt: Optional[Any] = None,
 ) -> AsyncGenerator[str, None]:
     """검토 답을 줄 단위로 흘리고, 흘린 줄은 shown에 담는다."""
-    tool_evidence = _turn_evidence(task, include_prior_turns=2)
-    evidence = "\n".join(p for p in (extra_evidence, tool_evidence) if p)
+    evidence = build_review_evidence_pack(
+        task,
+        rt,
+        extra_evidence=extra_evidence,
+        total_chars=EVIDENCE_CHARS,
+        include_prior_turns=2,
+    )
     evidence_norm = _norm_menu(evidence)
 
     def clean(text: str) -> str:
