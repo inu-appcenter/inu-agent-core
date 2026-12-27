@@ -42,7 +42,7 @@ _INLINE_THOUGHT_RE = re.compile(r":thought\b", re.IGNORECASE)
 
 _VERBATIM_PROMPT_MARKERS = (
     "당신은 인천대학교 학생을 돕는 AI 에이전트",
-    "[일하는 방식]",
+    "[핵심 원칙]",
     "[사이트 가이드 목록]",
 )
 

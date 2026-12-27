@@ -295,18 +295,22 @@ async def handle_builtin_search(
             status_category="CAMPUS_BROWSE", status_state="running",
         )
         logger.info(f"[AGENT] search_campus_web args={json.dumps(args, ensure_ascii=False)[:300]}")
+        campus_failed = False
         try:
             raw = await search_campus_web_fn(args)
             outcome.content = _truncate(raw, KNOWLEDGE_RESULT_CHARS)
         except Exception as e:
+            campus_failed = True
             logger.exception("[AGENT] search_campus_web failed")
             outcome.content = json.dumps(
-                {"error": f"인천대 사이트 통합 검색 실패 ({type(e).__name__}). browser_open으로 직접 여세요."},
+                {"ok": False, "executed": False, "error": f"인천대 사이트 통합 검색 실패 ({type(e).__name__}). browser_open으로 직접 여세요."},
                 ensure_ascii=False,
             )
         yield AgentStreamEvent(
-            event_type="STATUS", status_id=status_id, status_title="인천대 사이트 검색 완료",
-            status_category="CAMPUS_BROWSE", status_state="completed",
+            event_type="STATUS", status_id=status_id,
+            status_title="인천대 사이트 검색 실패" if campus_failed else "인천대 사이트 검색 완료",
+            status_category="CAMPUS_BROWSE",
+            status_state="failed" if campus_failed else "completed",
         )
         return
 
@@ -317,17 +321,21 @@ async def handle_builtin_search(
             status_category="CAMPUS_BROWSE", status_state="running",
         )
         logger.info(f"[AGENT] search_notices args={json.dumps(args, ensure_ascii=False)[:300]}")
+        notice_failed = False
         try:
             raw = await search_notices_fn(args)
             outcome.content = _truncate(raw, NOTICE_RESULT_CHARS)
         except Exception as e:
+            notice_failed = True
             logger.exception("[AGENT] search_notices failed")
             outcome.content = json.dumps(
-                {"error": f"공지 검색 실패 ({type(e).__name__}). browser_open으로 게시판을 직접 여세요."}, ensure_ascii=False
+                {"ok": False, "executed": False, "error": f"공지 검색 실패 ({type(e).__name__}). browser_open으로 게시판을 직접 여세요."}, ensure_ascii=False
             )
         yield AgentStreamEvent(
-            event_type="STATUS", status_id=status_id, status_title="공지 게시판 확인 완료",
-            status_category="CAMPUS_BROWSE", status_state="completed",
+            event_type="STATUS", status_id=status_id,
+            status_title="공지 게시판 확인 실패" if notice_failed else "공지 게시판 확인 완료",
+            status_category="CAMPUS_BROWSE",
+            status_state="failed" if notice_failed else "completed",
         )
         return
 
@@ -344,6 +352,7 @@ async def handle_builtin_search(
         status_category="INU_AI_KNOWLEDGE", status_state="running",
     )
     logger.info(f"[AGENT] search_knowledge args={json.dumps(args, ensure_ascii=False)[:300]}")
+    knowledge_failed = False
     try:
         inuchat_ctx = {"inuchat_history": _extract_inuchat_history(task), "session_id": task.task_id}
         if "context" in inspect.signature(search_knowledge_fn).parameters:
@@ -354,14 +363,17 @@ async def handle_builtin_search(
         if '"results"' in raw and '"count": 0' not in raw:
             rt.used_knowledge = True
     except Exception as e:
+        knowledge_failed = True
         logger.exception("[AGENT] search_knowledge failed")
         outcome.content = json.dumps(
-            {"error": f"학칙·규정 검색 실패 ({type(e).__name__})", "note": "search_notices나 browser_open으로 원문을 확인하세요"},
+            {"ok": False, "executed": False, "error": f"학칙·규정 검색 실패 ({type(e).__name__})", "note": "search_notices나 browser_open으로 원문을 확인하세요"},
             ensure_ascii=False,
         )
     yield AgentStreamEvent(
-        event_type="STATUS", status_id=status_id, status_title="학칙·학사 자료 확인 완료",
-        status_category="INU_AI_KNOWLEDGE", status_state="completed",
+        event_type="STATUS", status_id=status_id,
+        status_title="학칙·학사 자료 확인 실패" if knowledge_failed else "학칙·학사 자료 확인 완료",
+        status_category="INU_AI_KNOWLEDGE",
+        status_state="failed" if knowledge_failed else "completed",
     )
 
 

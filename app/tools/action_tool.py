@@ -4,6 +4,7 @@ Wraps Action Rules into LLM-callable tools that dispatch P2P ClientActionInstruc
 """
 import re
 from typing import Dict, Any, List, Optional
+from urllib.parse import quote
 from uuid import uuid4
 
 from app.tools.base import BaseTool
@@ -196,7 +197,9 @@ class ClientActionTool(BaseTool):
         path_keys = set(re.findall(r"\{(\w+)\}", url))
         for pk in path_keys:
             if pk in arguments and arguments[pk] is not None:
-                url = url.replace(f"{{{pk}}}", str(arguments.pop(pk)))
+                raw_pk = arguments.pop(pk)
+                encoded_pk = str(raw_pk) if isinstance(raw_pk, int) else quote(str(raw_pk), safe="")
+                url = url.replace(f"{{{pk}}}", encoded_pk)
 
         body = self.rule.target.body_template
         body_columns = self._body_columns()

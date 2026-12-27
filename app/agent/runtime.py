@@ -502,10 +502,11 @@ class AgentRuntime:
             outcome.content = json.dumps({"error": f"'{name}' 도구가 없습니다. 제공된 도구 목록에서 고르세요."}, ensure_ascii=False)
             return
 
-        if tool.name.startswith("api_") and tool_auth_kind(tool.name, tool) == "intip" and not rt.exec_context.get("auth"):
-            for ev in build_intip_auth_required_events(task, rt, tool.name, outcome):
-                yield ev
-            return
+        if tool_auth_kind(tool.name, tool) == "intip" and not rt.exec_context.get("auth"):
+            if not (tool.name == SCHEDULE_AGENT_JOB and rt.exec_context.get("agent_user_id")):
+                for ev in build_intip_auth_required_events(task, rt, tool.name, outcome):
+                    yield ev
+                return
 
         if tool.name == SCHEDULE_AGENT_JOB and call_signature(tool.name, args) not in task.approved_signatures:
             gate_events = self._preflight_mutation_gate(task, rt, tool.name, args, tool, outcome)

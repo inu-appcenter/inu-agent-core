@@ -186,9 +186,27 @@ class CampusWatchTool(BaseTool):
             }
 
         # 3. 빈자리 알림 예약 (WATCH)
-        target_name = arguments.get("target_name") or "힐링존"
+        target_name = str(arguments.get("target_name") or "").strip()
+        if not target_name:
+            return {
+                "ok": False,
+                "executed": False,
+                "error": "INVALID_ARGUMENTS",
+                "message": "감시할 열람실 또는 스터디룸 이름(target_name)을 지정해 주세요.",
+            }
         seat_no = arguments.get("seat_no")
-        duration = int(arguments.get("duration_minutes") or 90)
+        raw_duration = arguments.get("duration_minutes")
+        try:
+            duration = int(raw_duration) if raw_duration is not None and str(raw_duration).strip() != "" else 90
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "executed": False,
+                "error": "INVALID_ARGUMENTS",
+                "message": f"감시 시간(duration_minutes)은 정수여야 합니다: {raw_duration}",
+            }
+        if duration <= 0 or duration > 180:
+            duration = max(1, min(180, duration))
         domain = arguments.get("domain")
 
         if not domain:
@@ -207,17 +225,20 @@ class CampusWatchTool(BaseTool):
                 "durationMinutes": duration,
             }
             return {
+                "ok": True,
+                "executed": False,
                 "component_type": "LOCAL_WATCH_ACTION",
                 "data": local_data,
                 "summary": (
                     f"학산도서관 [{target_name}]" + (f" {seat_no}번 좌석" if seat_no else "") +
-                    f" 빈자리 감시 카드가 생성되었습니다. 앱 화면에서 [감시 등록] 버튼을 눌러 기기 알림을 켤 수 있습니다."
+                    " 빈자리 감시 카드가 준비되었습니다. 아직 감시가 시작되지 않았으며, 앱 화면에서 [감시 등록] 버튼을 눌러야 활성화됩니다."
                 ),
             }
 
         # 일반 열람실/힐링존 전체 빈자리 감시는 서버 푸시 연동 시도
         full_target_name = f"{target_name} {seat_no}번 좌석" if seat_no else target_name
         server_job_data = None
+        last_watch_err = None
 
         if clean_token:
             payload = {
@@ -239,7 +260,9 @@ class CampusWatchTool(BaseTool):
                         if resp.status_code in [200, 201]:
                             server_job_data = resp.json().get("data")
                             break
+                        last_watch_err = f"HTTP {resp.status_code}"
                 except Exception as ex:
+                    last_watch_err = str(ex)
                     logger.info(f"Server watch registration attempt failed on {base_url}: {ex}")
 
         if server_job_data:
@@ -250,27 +273,23 @@ class CampusWatchTool(BaseTool):
                 "job": server_job_data,
             }
             return {
+                "ok": True,
                 "component_type": "CAMPUS_WATCH_RESULT",
                 "data": card_data,
                 "summary": (
-                    f"학산도서관 [{full_target_name}] 실시간 빈자리 감시(스나이퍼)를 시작했습니다! 🎯\n"
-                    f"서버에서 최대 {duration}분 동안 모니터링하며, 빈자리가 발생하는 즉시 푸시 알림으로 알려드릴게요.\n"
-                    f"설정된 감시는 앱의 [스마트 감시 관리] 메뉴에서 언제든 확인하고 취소할 수 있습니다."
+                    f"학산도서관 [{full_target_name}] 빈자리 감시를 시작했습니다. "
+                    f"최대 {duration}분 동안 모니터링하며, 빈자리가 나면 푸시 알림으로 안내합니다."
                 ),
             }
 
-        # 서버 푸시 등록이 실패했거나 토큰이 없는 경우 로컬 감시 카드로 안전하게 대체
-        local_data = {
-            "watchType": "SPECIFIC_SEAT_SNIPER",
-            "targetName": full_target_name,
-            "roomId": room_id,
-            "durationMinutes": duration,
-        }
         return {
-            "component_type": "LOCAL_WATCH_ACTION",
-            "data": local_data,
-            "summary": (
-                f"학산도서관 [{full_target_name}] 빈자리 감시 카드가 준비되었습니다. "
-                f"아래 카드의 [감시 등록] 버튼을 눌러 기기 알림을 활성화해 주세요."
+            "ok": False,
+            "executed": False,
+            "auth_required": not bool(clean_token),
+            "error": "WATCH_REGISTRATION_FAILED" if clean_token else "AUTH_REQUIRED",
+            "message": (
+                f"서버 빈자리 감시 등록에 실패했습니다({last_watch_err or '응답 없음'}). 감시는 시작되지 않았습니다."
+                if clean_token
+                else "빈자리 감시 등록에는 로그인이 필요합니다."
             ),
         }
