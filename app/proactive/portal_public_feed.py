@@ -279,6 +279,48 @@ async def get_department_directory(
     return items
 
 
+async def get_recent_council_notice_items(
+    limit: int = 10,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> List[Dict[str, str]]:
+    """총학생회 공지 최신 목록(id, title, content, url, createDate)을 Redis 캐시로 조회한다."""
+    cache_key = "proactive:portal:council_notice_items:v1"
+    cached = await _cache_get(cache_key)
+    if isinstance(cached, list):
+        return cached[:limit]
+
+    data = await _fetch_json(
+        "/api/councilNotices",
+        params={"sort": "date", "page": 1},
+        http_client=http_client,
+    )
+    rows = data.get("contents") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        return []
+
+    items: List[Dict[str, str]] = []
+    for r in rows[:limit]:
+        if not isinstance(r, dict):
+            continue
+        title = str(r.get("title") or "").strip()
+        if not title:
+            continue
+        nid = r.get("id")
+        raw_url = str(r.get("url") or "").strip()
+        items.append(
+            {
+                "id": str(nid) if nid is not None else "",
+                "title": title[:200],
+                "content": str(r.get("content") or title)[:800],
+                "url": raw_url if raw_url.startswith(("https://", "http://")) else "",
+                "createDate": str(r.get("createDate") or r.get("date") or "").strip()[:16],
+            }
+        )
+    if items:
+        await _cache_set(cache_key, items, _TTL_COUNCIL)
+    return items[:limit]
+
+
 async def get_recent_council_notices(
     limit: int = 10,
     http_client: Optional[httpx.AsyncClient] = None,
@@ -346,7 +388,7 @@ async def get_recent_portal_notices(
     """포털 학교 공지 최신 목록(/api/notices)을 Redis 캐시로 조회하고 기준일·days 필터를 적용한다."""
     local = now_kst or datetime.now(KST)
     local = local.astimezone(KST) if local.tzinfo else local.replace(tzinfo=KST)
-    cache_key = f"proactive:portal:notices:raw:{local.date().isoformat()}"
+    cache_key = f"proactive:portal:notices:raw:v2:{local.date().isoformat()}"
     cached = await _cache_get(cache_key)
 
     if isinstance(cached, list):
@@ -380,6 +422,9 @@ async def get_recent_portal_notices(
                     "category": str(row.get("category") or "").strip(),
                     "title": title[:140],
                     "createDate": parsed_dt.date().isoformat(),
+                    "writer": str(row.get("writer") or "").strip()[:60],
+                    "url": str(row.get("url") or "").strip(),
+                    "description": str(row.get("description") or "")[:600],
                 }
             )
         if raw_items:
