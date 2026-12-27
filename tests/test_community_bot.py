@@ -77,6 +77,7 @@ async def test_two_stage_post_cycle_calls_rag_and_logs(monkeypatch):
 
     now = datetime(2026, 12, 27, 13, 20, tzinfo=KST)
     fake_client = AsyncMock()
+    fake_client.get_feature_flags.return_value = {"postEnabled": True, "replyEnabled": True}
     fake_client.get_candidates.return_value = []
     fake_client.get_active_bots.return_value = [
         {
@@ -177,6 +178,7 @@ async def test_force_post_keeps_24h_cooldown_keys(monkeypatch):
         await session.commit()
 
     fake_client = AsyncMock()
+    fake_client.get_feature_flags.return_value = {"postEnabled": True, "replyEnabled": True}
     fake_client.get_candidates.return_value = []
     fake_client.get_active_bots.return_value = [
         {
@@ -366,6 +368,7 @@ def test_reply_delay_is_deterministic_within_bounds():
 @pytest.mark.asyncio
 async def test_post_cycle_dampens_on_organic_traffic():
     fake_client = AsyncMock()
+    fake_client.get_feature_flags.return_value = {"postEnabled": True, "replyEnabled": True}
     fake_client.get_candidates.return_value = [
         {"postId": 1, "authorIsBot": False},
         {"postId": 2, "authorIsBot": False},
@@ -381,6 +384,39 @@ async def test_post_cycle_dampens_on_organic_traffic():
     assert res["status"] == "skipped_organic_traffic"
     assert res["organic_count"] == 3
     fake_client.create_post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cycles_skip_without_llm_when_feature_flag_disabled():
+    fake_client = AsyncMock()
+    fake_client.get_feature_flags.return_value = {"postEnabled": False, "replyEnabled": False}
+    llm_called = False
+
+    async def fail_if_called(*_args, **_kwargs):
+        nonlocal llm_called
+        llm_called = True
+        return "{}"
+
+    post_res = await run_community_post_cycle(
+        None,
+        now_kst=datetime(2026, 12, 28, 12, 15, tzinfo=KST),
+        portal_client=fake_client,
+        llm_fn=fail_if_called,
+        dry_run=False,
+        force=False,
+    )
+    reply_res = await run_community_reply_cycle(
+        None,
+        now_kst=datetime(2026, 12, 28, 12, 15, tzinfo=KST),
+        portal_client=fake_client,
+        llm_fn=fail_if_called,
+        dry_run=False,
+        force=False,
+    )
+    assert post_res["status"] == "skipped_feature_flag_disabled"
+    assert reply_res["status"] == "skipped_feature_flag_disabled"
+    assert llm_called is False
+    fake_client.get_candidates.assert_not_called()
 
 
 def test_schedule_tense_label_distinguishes_ongoing_and_upcoming():
@@ -556,6 +592,7 @@ async def test_non_force_post_cycle_uses_14_day_cooldown(monkeypatch):
         await session.commit()
 
     fake_client = AsyncMock()
+    fake_client.get_feature_flags.return_value = {"postEnabled": True, "replyEnabled": True}
     fake_client.get_candidates.return_value = []
     fake_client.get_active_bots.return_value = [
         {"code": "persona_002", "displayName": "통학", "personaRole": "학생", "tonePrompt": "반말", "dailyPostLimit": 2, "todayPostCount": 0}

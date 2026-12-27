@@ -91,8 +91,8 @@ class Settings(BaseSettings):
     PROACTIVE_NIGHT_LLM_CONCURRENCY: int = 16
 
     # Community Track 1 Bot (safe defaults: disabled & dry-run)
-    COMMUNITY_BOT_ENABLED: bool = False
-    COMMUNITY_BOT_DRY_RUN: bool = True
+    COMMUNITY_BOT_ENABLED: bool = True
+    COMMUNITY_BOT_DRY_RUN: bool = False
     COMMUNITY_BOT_DAILY_POST_LIMIT: int = 20
     COMMUNITY_BOT_DAILY_REPLY_LIMIT: int = 30
 
