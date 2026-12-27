@@ -1,10 +1,11 @@
-"""트랙 2: 횃불이 AI 자율 이슈 큐레이션 파이프라인 (이벤트 감지 -> 4축 채점 -> RAG 보완 -> 참고 자료 부착 발행)."""
+"""트랙 2: 횃불이 AI 자율 이슈 큐레이션 파이프라인 (소수 대상 차단 · 묶음 비교 정리 · RAG 실전 체크리스트)."""
 from __future__ import annotations
 
 import asyncio
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 
 from sqlalchemy import func, select
@@ -29,12 +30,23 @@ from app.proactive.portal_public_feed import (
 )
 
 OFFICIAL_AI_BOT_CODE = "official_torch_ai"
-POST_SCORE_THRESHOLD = 65
-PUSH_SCORE_THRESHOLD = 85
-URGENT_BYPASS_SCORE = 90
+POST_SCORE_THRESHOLD = 75
+PUSH_SCORE_THRESHOLD = 88
+URGENT_BYPASS_SCORE = 92
 DAILY_AI_POST_LIMIT = 4
 MIN_AI_POST_GAP_MINUTES = 120
 MAX_EVAL_PER_CYCLE = 5
+ROUNDUP_MIN_EVENTS = 2
+ROUNDUP_MAX_EVENTS = 4
+
+_NARROW_AUDIENCE_RE = re.compile(
+    r"(학[·\s]*석사|대학원생|석사과정|박사과정|외국인\s*유학생|편입생\s*한정)"
+)
+_SINGLE_DEPT_TAG_RE = re.compile(r"\[[^\]]*학과\]")
+_SMALL_RECRUIT_RE = re.compile(r"(근로|조교|실험실)")
+_AUTO_RAG_KEYWORDS: tuple[str, ...] = (
+    "전과", "복수전공", "기숙사", "생활원", "수강신청", "장학", "계절학기", "졸업", "등록금",
+)
 
 ALLOWED_REFERENCE_HOSTS: tuple[str, ...] = (
     "inu.ac.kr",
@@ -44,11 +56,22 @@ ALLOWED_REFERENCE_HOSTS: tuple[str, ...] = (
     "portal.inuappcenter.kr",
 )
 
+ROUNDUP_THEMES: tuple[Tuple[str, str, tuple[str, ...], str], ...] = (
+    ("장학/근로", "정보게시판", ("장학", "근로", "교육봉사", "재단"), "인천대학교 교외장학금 국가장학금 중복수혜 주의사항"),
+    ("기숙사", "기숙사", ("기숙사", "생활원", "입사", "퇴사"), "인천대학교 생활원 기숙사 입사 제출 서류 결핵검사 규정"),
+    ("학사/일정", "정보게시판", ("수강", "전과", "복수전공", "계절학기", "졸업", "학사", "성적"), "인천대학교 학사일정 전과 복수전공 신청 기본 자격"),
+    ("공모전/대외활동", "정보게시판", ("공모전", "대외활동", "서포터즈", "모집"), "인천대학교 학생 비교과 공모전 참여 안내"),
+)
+
 EVAL_SYSTEM_PROMPT = """너는 인천대학교 커뮤니티의 공식 정보 큐레이션 편집장 '횃불이 AI'다.
-주어진 캠퍼스 이벤트(학교 공지 / 총학생회 공지 / 학사일정)가 전체 학생 커뮤니티에 요약 글로 올릴 가치가 있는지 0~100점으로 채점해라.
+주어진 캠퍼스 이벤트(학교 공지 / 총학생회 공지 / 학사일정)가 전체 학생 커뮤니티에 단독 요약 글로 올릴 가치가 있는지 0~100점으로 엄격히 채점해라.
+
+[중요 원칙]
+- 공지사항 탭을 그대로 베끼는 수준의 일반 안내는 50점 이하로 매겨라.
+- 전교생이 놓치면 바로 손해 보는 마감 임박·일정 변경·핵심 학사 일정만 75점 이상을 줘라.
 
 [채점 기준 — 총점 100점]
-1. target_scope (0~30): 전교생/학부 전체(25~30), 단과대 단위(12~18), 소수 특정 학과·대학원 한정(0~6)
+1. target_scope (0~30): 전교생/학부 전체(25~30), 단과대 단위(12~18), 소수 특정 학과·연계과정 한정(0~6)
 2. urgency (0~30): 당일~D-3 마감 또는 연장/변경/취소/정정(24~30), D-7 이내 신청 시작(15~22), 장기/단순 홍보(0~10)
 3. student_benefit (0~25): 장학금·기숙사·수강신청·성적·등록금·졸업(20~25), 근로·공모전·대외활동(12~18), 단순 행사 안내(5~10)
 4. novelty (0~15): 최근 발행 목록과 겹치지 않는 새 이슈(12~15), 유사 주제 기발행(0~4)
@@ -57,26 +80,47 @@ EVAL_SYSTEM_PROMPT = """너는 인천대학교 커뮤니티의 공식 정보 큐
 - 허용 값: ["자유게시판", "정보게시판", "기숙사", "새내기게시판"]
 
 [rag_query]
-- 학칙·기숙사(1~3긱)·장학·학사 규정 확인이 필요할 때만 구체적 질문을 적고, 원문만으로 충분하면 ""로 비워라.
+- 학칙·기숙사(1~3긱)·장학·학사 규정 확인이 필요하면 구체적 질문을 적고, 원문만으로 충분하면 ""로 비워라.
 
 반드시 순수 JSON 한 개만 출력해라:
 {"target_scope":0,"urgency":0,"student_benefit":0,"novelty":0,"total":0,"category":"정보게시판","reason":"짧은 채점 근거","rag_query":""}"""
 
 COMPOSE_SYSTEM_PROMPT = """너는 인천대학교 공식 정보 요약 계정 '횃불이 AI'다.
-주어진 캠퍼스 원문과 [확인된 공식 팩트]만을 바탕으로 학생이 10초 안에 핵심을 파악할 수 있는 깔끔한 요약 글을 작성해라.
+주어진 캠퍼스 원문과 [확인된 공식 팩트]만을 바탕으로 학생이 10초 안에 핵심과 준비 체크포인트를 파악할 수 있는 글을 작성해라.
 
 [인천대 고정 사실]
 - 기숙사(생활원)는 제1·2·3기숙사(1긱~3긱)만 존재한다. 4긱 이상 절대 금지.
 - 입력 원문과 RAG 결과에 없는 금액·커트라인·날짜·선발 인원·예외 조건을 절대 지어내지 마라.
 
 [형식 규칙]
-1. 제목: 말머리([모집], [마감 D-N], [일정 변경], [일정], [안내] 중 1개) + 핵심 공지명 (최대 40자).
-2. 본문(120~420자):
+1. 제목: 말머리([마감 D-N], [일정 변경], [일정], [모집], [안내] 중 1개) + 핵심 공지명 (최대 42자).
+2. 본문(140~450자):
    - 첫 문장: 한 줄 핵심 요약 (일정 변경이면 기존→변경을 두괄식 명시).
-   - 빈 줄 후 `· 항목: 내용` 형식으로 확인된 핵심 정보 2~4줄(대상/기간/제출서류/참고 등). 확인되지 않은 항목은 생략.
+   - 빈 줄 후 `· 항목: 내용` 형식으로 확인된 핵심 정보 2~4줄(대상/기간/방법 등).
+   - [확인된 공식 팩트]가 있으면 공지 원문에 없는 규정·주의사항을 `· 규정 체크: ...` 1~2줄로 추가해라.
    - 마지막 줄: "세부 기준과 서류는 아래 참고 자료에서 확인해 보세요."
 3. 말투: 담백한 해요체(~예요, ~해요, ~보세요). "학우 여러분", "~하시기 바랍니다", "놓치지 마세요!", 느낌표 남발, 이모지, 마크다운(**), URL 직접 작성 금지.
-4. URL은 코드가 자동으로 부착하므로 본문에 http://, https://, /home/notice 경로를 직접 쓰지 마라.
+
+반드시 순수 JSON 한 개만 출력해라:
+{"category":"정보게시판","title":"...","content":"..."}"""
+
+ROUNDUP_SYSTEM_PROMPT = """너는 인천대학교 공식 정보 요약 계정 '횃불이 AI'다.
+같은 주제의 공지 여러 건을 한눈에 비교할 수 있는 묶음 정리 글을 작성해라.
+
+[인천대 고정 사실]
+- 기숙사(생활원)는 제1·2·3기숙사(1긱~3긱)만 존재한다. 4긱 이상 절대 금지.
+- 입력 원문과 [확인된 공식 팩트]에 없는 금액·날짜·커트라인·지원 조건을 절대 지어내지 마라.
+
+[형식 규칙]
+1. 제목: 말머리([장학 모음], [학사 모음], [기숙사 모음], [모집 모음] 중 테마에 맞는 1개) + 핵심 요약 + 건수 (예: "[장학 모음] 지금 확인해 볼 교외장학·교육봉사 3건 비교").
+2. 본문(180~620자):
+   - 첫 문장: 묶어 정리한 이유 1줄.
+   - 각 공지를 번호로 구분해 작성:
+     1) 공지 핵심명
+        · 핵심: 대상·성격·확인된 마감일 1줄 요약
+   - 빈 줄 후 [확인된 공식 팩트]가 있으면 `· 공통 체크: ...` 1~2줄로 추가해라.
+   - 마지막 줄: "세부 자격과 제출 서류는 아래 참고 자료에서 각 공지를 바로 열어 확인해 보세요."
+3. 말투: 담백한 해요체(~예요, ~해요, ~보세요). "학우 여러분", "~하시기 바랍니다", 느낌표 남발, 이모지, 마크다운(**), URL 직접 작성 금지.
 
 반드시 순수 JSON 한 개만 출력해라:
 {"category":"정보게시판","title":"...","content":"..."}"""
@@ -94,6 +138,52 @@ class CuratableEvent:
     date_str: str
     internal_path: Optional[str] = None
     external_url: Optional[str] = None
+
+
+def _is_narrow_audience(event: CuratableEvent) -> bool:
+    combined = f"{event.title} {event.writer}"
+    if _NARROW_AUDIENCE_RE.search(combined):
+        return True
+    if _SINGLE_DEPT_TAG_RE.search(event.title) and _SMALL_RECRUIT_RE.search(event.title):
+        return True
+    return False
+
+
+def _classify_roundup_theme(event: CuratableEvent) -> Optional[Tuple[str, str, str]]:
+    text = f"{event.category_hint} {event.title}".lower()
+    for theme_name, board_cat, keywords, default_rag in ROUNDUP_THEMES:
+        if any(k in text for k in keywords):
+            return theme_name, board_cat, default_rag
+    return None
+
+
+def find_roundup_cluster(
+    events: Sequence[CuratableEvent],
+) -> Optional[Tuple[str, str, str, List[CuratableEvent]]]:
+    """소수 대상이 아닌 미평가 이벤트 중 같은 테마가 2건 이상 모인 가장 큰 묶음을 반환한다."""
+    buckets: Dict[str, Tuple[str, str, List[CuratableEvent]]] = {}
+    for ev in events:
+        if _is_narrow_audience(ev):
+            continue
+        if ev.source_type not in ("notice", "council"):
+            continue
+        classified = _classify_roundup_theme(ev)
+        if not classified:
+            continue
+        theme_name, board_cat, default_rag = classified
+        if theme_name not in buckets:
+            buckets[theme_name] = (board_cat, default_rag, [])
+        buckets[theme_name][2].append(ev)
+
+    eligible = [
+        (theme, cat, rag, items[:ROUNDUP_MAX_EVENTS])
+        for theme, (cat, rag, items) in buckets.items()
+        if len(items) >= ROUNDUP_MIN_EVENTS
+    ]
+    if not eligible:
+        return None
+    eligible.sort(key=lambda x: len(x[3]), reverse=True)
+    return eligible[0]
 
 
 def _is_allowed_external_url(raw_url: Optional[str]) -> bool:
@@ -120,6 +210,21 @@ def build_reference_block(event: CuratableEvent) -> str:
     return "[참고 자료]\n" + "\n".join(lines)
 
 
+def build_multi_reference_block(events: Sequence[CuratableEvent]) -> str:
+    """묶음 비교 정리 글에 포함된 모든 공지의 INTIP 내부 링크를 부착한다."""
+    lines: List[str] = []
+    for ev in events:
+        short_title = re.sub(r"^\[[^\]]+\]\s*", "", ev.title).strip()[:28] or ev.title[:28]
+        short_title = short_title.replace(":", " ")
+        if ev.internal_path and ev.internal_path.startswith("/"):
+            lines.append(f"- {short_title}: {ev.internal_path}")
+        elif _is_allowed_external_url(ev.external_url):
+            lines.append(f"- {short_title}: {ev.external_url}")
+    if not lines:
+        return ""
+    return "[참고 자료]\n" + "\n".join(lines)
+
+
 def _decision_from_score(total: int) -> str:
     if total >= PUSH_SCORE_THRESHOLD:
         return "POST_AND_PUSH_READY"
@@ -136,8 +241,14 @@ def _clamp_int(val: Any, low: int, high: int) -> int:
     return max(low, min(high, n))
 
 
+def _auto_rag_query_for_event(event: CuratableEvent) -> str:
+    if any(k in event.title for k in _AUTO_RAG_KEYWORDS):
+        return f"인천대학교 {event.title} 신청 자격 규정 준비사항"
+    return ""
+
+
 async def collect_curatable_events(now_kst: datetime) -> List[CuratableEvent]:
-    """신규 학교 공지 · 총학생회 공지 · 마감 임박 학사일정을 병렬 수집한다."""
+    """신규 학교 공지(7일) · 총학생회 공지 · 마감 임박 학사일정(5일)을 병렬 수집한다."""
     local = now_kst.astimezone(KST) if now_kst.tzinfo else now_kst.replace(tzinfo=KST)
 
     async def _safe(coro: Any, default: Any) -> Any:
@@ -148,9 +259,9 @@ async def collect_curatable_events(now_kst: datetime) -> List[CuratableEvent]:
             return default
 
     notices, council_items, schedules = await asyncio.gather(
-        _safe(get_recent_portal_notices(limit=12, days=5, now_kst=local), []),
+        _safe(get_recent_portal_notices(limit=15, days=7, now_kst=local), []),
         _safe(get_recent_council_notice_items(limit=6), []),
-        _safe(get_upcoming_campus_schedules(local, days_ahead=3), []),
+        _safe(get_upcoming_campus_schedules(local, days_ahead=5), []),
     )
 
     events: List[CuratableEvent] = []
@@ -398,6 +509,48 @@ async def compose_ai_post(
     return {"category": category, "title": title, "content": full_content}
 
 
+async def compose_roundup_post(
+    theme_name: str,
+    board_category: str,
+    events: Sequence[CuratableEvent],
+    verified_fact: Optional[str] = None,
+    llm_fn: ChatLLMFn = default_chat_llm,
+) -> Optional[Dict[str, str]]:
+    fact_block = verified_fact.strip() if verified_fact and verified_fact.strip() else "별도 RAG 조회 없음 (원문 범위 안에서만 작성)"
+    items_text = "\n\n".join(
+        f"[{i}] {ev.title} ({ev.writer}, {ev.date_str})\n- 발췌: {ev.body[:400]}"
+        for i, ev in enumerate(events, 1)
+    )
+    user_prompt = (
+        f"[테마]\n- {theme_name} (권장 카테고리: {board_category}, 총 {len(events)}건)\n\n"
+        f"[묶음 공지 목록]\n{items_text}\n\n"
+        f"[확인된 공식 팩트]\n- {fact_block}\n"
+    )
+    try:
+        raw = await llm_fn(ROUNDUP_SYSTEM_PROMPT, user_prompt, 0.3)
+    except Exception as exc:
+        logger.warning(f"[AI_CURATOR] roundup llm failed ({type(exc).__name__})")
+        return None
+
+    parsed = _parse_json_obj(raw)
+    if not parsed:
+        return None
+
+    category = str(parsed.get("category") or board_category).strip()
+    if category not in ALLOWED_CATEGORIES:
+        category = board_category
+    title = str(parsed.get("title") or "").strip()[:60]
+    body = str(parsed.get("content") or "").strip()
+    if not title or len(body) < 60:
+        return None
+    if _PROFANITY_RE.search(f"{title}\n{body}") or _NONEXISTENT_FACILITY_RE.search(f"{title}\n{body}"):
+        return None
+
+    ref_block = build_multi_reference_block(events)
+    full_content = f"{body}\n\n{ref_block}" if ref_block else body
+    return {"category": category, "title": title, "content": full_content}
+
+
 async def run_ai_curation_cycle(
     session: Optional[AsyncSession],
     now_kst: Optional[datetime] = None,
@@ -430,11 +583,105 @@ async def run_ai_curation_cycle(
     if not candidates:
         return {"status": "skipped_no_new_events"}
 
-    recent_titles = await _load_recent_ai_titles(session, local)
     last_post_dt = await _last_ai_post_time(session)
+
+    # 1) 묶음 비교 정리(ROUNDUP) 우선 시도
+    cluster = find_roundup_cluster(candidates)
+    if cluster is not None:
+        theme_name, board_cat, default_rag, group_events = cluster
+        if not force and last_post_dt is not None:
+            elapsed_min = (local - last_post_dt).total_seconds() / 60.0
+            if elapsed_min < MIN_AI_POST_GAP_MINUTES:
+                return {"status": "skipped_min_gap", "elapsed_minutes": round(elapsed_min, 1), "theme": theme_name}
+
+        verified_fact = await rag_fn(default_rag) if (rag_fn is not None and default_rag) else None
+        composed_roundup = await compose_roundup_post(
+            theme_name,
+            board_cat,
+            group_events,
+            verified_fact=verified_fact,
+            llm_fn=llm_fn,
+        )
+        if composed_roundup is not None:
+            created_post_id: Optional[int] = None
+            if not is_dry:
+                created_post_id = await client.create_post(
+                    persona_code=OFFICIAL_AI_BOT_CODE,
+                    category=composed_roundup["category"],
+                    title=composed_roundup["title"],
+                    content=composed_roundup["content"],
+                    anonymous=False,
+                )
+                if created_post_id is None:
+                    return {"status": "publish_failed", "mode": "ROUNDUP", "theme": theme_name}
+
+            primary = group_events[0]
+            await _safe_log(
+                session,
+                CommunityBotLog(
+                    action_type="ai_post",
+                    persona_code=OFFICIAL_AI_BOT_CODE,
+                    seed_type="ROUNDUP",
+                    seed_key=primary.seed_key,
+                    created_post_id=created_post_id,
+                    title=composed_roundup["title"][:255],
+                    content=composed_roundup["content"],
+                    dry_run=is_dry,
+                    created_at=local,
+                ),
+            )
+            for extra in group_events[1:]:
+                await _safe_log(
+                    session,
+                    CommunityBotLog(
+                        action_type="ai_eval",
+                        persona_code=OFFICIAL_AI_BOT_CODE,
+                        seed_type="ROUNDUP_INCLUDED",
+                        seed_key=extra.seed_key,
+                        created_post_id=created_post_id,
+                        title=extra.title[:255],
+                        content=f"included_in={primary.seed_key}",
+                        dry_run=is_dry,
+                        created_at=local,
+                    ),
+                )
+            logger.info(
+                f"[AI_CURATOR] roundup published theme={theme_name} count={len(group_events)} "
+                f"postId={created_post_id} rag={bool(verified_fact)}"
+            )
+            return {
+                "status": "ok",
+                "dry_run": is_dry,
+                "decision": "ROUNDUP",
+                "theme": theme_name,
+                "included_keys": [e.seed_key for e in group_events],
+                "post_id": created_post_id,
+                "category": composed_roundup["category"],
+                "title": composed_roundup["title"],
+            }
+
+    # 2) 단독 속보 평가 (소수 대상은 사전 차단)
+    recent_titles = await _load_recent_ai_titles(session, local)
     evaluated_summary: List[Dict[str, Any]] = []
 
     for event in candidates[:MAX_EVAL_PER_CYCLE]:
+        if _is_narrow_audience(event):
+            evaluated_summary.append({"seed_key": event.seed_key, "score": 0, "decision": "SKIP_NARROW", "reason": "소수 대상 단독 발행 제외"})
+            await _safe_log(
+                session,
+                CommunityBotLog(
+                    action_type="ai_eval",
+                    persona_code=OFFICIAL_AI_BOT_CODE,
+                    seed_type="SKIP_NARROW",
+                    seed_key=event.seed_key,
+                    title=event.title[:255],
+                    content="소수/단일학과 대상 단독 발행 제외",
+                    dry_run=is_dry,
+                    created_at=local,
+                ),
+            )
+            continue
+
         evaluation = await evaluate_event_value(event, recent_titles, local, llm_fn=llm_fn)
         if evaluation is None:
             continue
@@ -468,15 +715,14 @@ async def run_ai_curation_cycle(
                     "evaluated": evaluated_summary,
                 }
 
-        verified_fact: Optional[str] = None
-        if rag_fn is not None and evaluation.get("rag_query"):
-            verified_fact = await rag_fn(evaluation["rag_query"])
+        rag_query = evaluation.get("rag_query") or _auto_rag_query_for_event(event)
+        verified_fact = await rag_fn(rag_query) if (rag_fn is not None and rag_query) else None
 
         composed = await compose_ai_post(event, evaluation, verified_fact=verified_fact, llm_fn=llm_fn)
         if composed is None:
             continue
 
-        created_post_id: Optional[int] = None
+        created_post_id = None
         if not is_dry:
             created_post_id = await client.create_post(
                 persona_code=OFFICIAL_AI_BOT_CODE,
@@ -504,7 +750,7 @@ async def run_ai_curation_cycle(
         )
         logger.info(
             f"[AI_CURATOR] published dry_run={is_dry} force={force} decision={decision} "
-            f"score={total} postId={created_post_id} key={event.seed_key}"
+            f"score={total} postId={created_post_id} key={event.seed_key} rag={bool(verified_fact)}"
         )
         return {
             "status": "ok",
