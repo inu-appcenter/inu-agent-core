@@ -993,3 +993,24 @@ def test_runtime_retries_once_on_unfulfilled_action_promise(monkeypatch):
     events2 = start("또 찾아줘", ctx=DEVICE_CTX)
     assert task_status(events2) == "completed"
     assert len(llm2.calls) == 2
+
+    # 조건부 제안("원하시면 ... 바로 찾아볼게요")은 재시도하지 않는다
+    llm3 = use_llm(monkeypatch, [
+        answer_step("원하시면 다른 시간대도 바로 찾아볼게요."),
+    ])
+    events3 = start("빈 시간 알려줘", ctx=DEVICE_CTX)
+    assert task_status(events3) == "completed"
+    assert len(llm3.calls) == 1
+
+
+def test_mutation_reason_keeps_spa_select_form_protected():
+    state = {
+        "url": "https://lib.inu.ac.kr/library-services/smuf/rooms/9/2026-12-29",
+        "backend": "client",
+        "elements": [
+            {"ref": "e1", "kind": "select", "name": "시작시간", "options": [{"text": "09:00", "value": "09:00"}]},
+            {"ref": "e2", "kind": "button", "name": "스터디룸 예약", "context": "205호"},
+        ],
+    }
+    reason = mutation_reason(state, "browser_click", {"ref": "e2"})
+    assert reason == "'205호' 항목의 '스터디룸 예약' 버튼을 누릅니다"

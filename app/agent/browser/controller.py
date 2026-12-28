@@ -292,9 +292,18 @@ def mutation_reason(state: Dict[str, Any], name: str, args: Dict[str, Any]) -> O
     if el.get("role") in ("tab", "menuitem") and not el.get("submit"):
         if not re.search(r"확정|제출|완료|취소|삭제", label):
             return None
+    def _is_explicit_get_field(e: Dict[str, Any]) -> bool:
+        if "formMethod" in e and e.get("formMethod"):
+            return str(e["formMethod"]).upper() == "GET"
+        idx = e.get("form")
+        forms = state.get("forms") or []
+        if isinstance(idx, int) and 0 <= idx < len(forms):
+            return str(forms[idx].get("method") or "GET").upper() == "GET"
+        return False
+
     has_form_inputs = any(
         e.get("kind") in ("input", "textarea", "select")
-        and _form_method(state, e) != "GET"
+        and not _is_explicit_get_field(e)
         for e in (state.get("elements") or [])
         if not e.get("nav")
     )
