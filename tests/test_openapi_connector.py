@@ -19,7 +19,7 @@ def test_openapi_parsing():
     tool_names = [t.name for t in tools]
     assert "api_getCafeteriaMenu" in tool_names
     assert "api_getBusArrivals" in tool_names
-    assert "api_getTodayTimeTable" in tool_names
+    assert "api_getTodayTimeTable" not in tool_names
     assert "api_getNotices" in tool_names
 
     # Check Cafeteria schema
@@ -52,16 +52,15 @@ def test_token_relay_and_execution():
         with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
             mock_get.return_value = mock_response
 
-            # Execute with Bearer token in context
+            # Execute without relaying INTIP user token
             context = {"authorization": "Bearer sample_student_jwt_token_123"}
             result = await tool.execute(arguments={}, context=context)
 
             assert mock_get.called
-            # Verify Token Relay in request headers
             _, kwargs = mock_get.call_args
             headers = kwargs.get("headers", {})
-            assert headers.get("Auth") == "sample_student_jwt_token_123"
-            assert headers.get("Authorization") == "Bearer sample_student_jwt_token_123"
+            assert "Auth" not in headers
+            assert "Authorization" not in headers
 
             # Verify response extraction
             assert isinstance(result, list)
@@ -174,9 +173,28 @@ def test_openapi_tool_auth_relay_with_access_token():
 
             call_kwargs = mock_get.call_args.kwargs
             headers = call_kwargs.get("headers", {})
-            assert headers.get("Auth") == "mock-jwt-token-123"
-            assert headers.get("Authorization") == "Bearer mock-jwt-token-123"
+            assert "Auth" not in headers
+            assert "Authorization" not in headers
 
     asyncio.run(_test())
+
+
+def test_openapi_allows_verified_public_paths_despite_root_security():
+    spec = {
+        "openapi": "3.0.1",
+        "security": [{"Auth": []}],
+        "paths": {
+            "/api/cafeterias": {"get": {"operationId": "getCafeteria", "summary": "학식"}},
+            "/api/schedules/my-department": {"get": {"operationId": "getMyDeptSchedule", "summary": "내 학과 일정"}},
+            "/api/members/me": {"get": {"operationId": "getMe", "summary": "내 정보"}},
+            "/internal/community/bots": {"get": {"operationId": "getBots", "summary": "봇"}},
+        },
+    }
+    tools = OpenApiConnector().parse_spec(spec)
+    names = [t.name for t in tools]
+    assert "api_getCafeteria" in names
+    assert "api_getMyDeptSchedule" not in names
+    assert "api_getMe" not in names
+    assert "api_getBots" not in names
 
 

@@ -21,7 +21,7 @@ from app.agent.browser.controller import BROWSER_TOOL_NAMES
 from app.agent.campus_search import SEARCH_CAMPUS_WEB, search_campus_web
 from app.agent.confirmation import (
     attach_confirmation_interrupt,
-    build_intip_auth_required_events,
+    build_agent_auth_required_events,
     build_job_confirmation,
     preflight_mutation_gate,
 )
@@ -60,7 +60,7 @@ from app.agent.output_guard import (
     parse_leaked_calls,
     sanitize_user_facing_text,
 )
-from app.agent.policy import tool_auth_kind
+from app.agent.policy import has_required_auth, tool_auth_kind
 from app.agent.prompts import build_agent_system_prompt
 from app.agent.state import AgentTask, PendingInterrupt, strip_secrets
 from app.agent.store import agent_task_store
@@ -511,11 +511,10 @@ class AgentRuntime:
             outcome.content = json.dumps({"error": f"'{name}' 도구가 없습니다. 제공된 도구 목록에서 고르세요."}, ensure_ascii=False)
             return
 
-        if tool_auth_kind(tool.name, tool) == "intip" and not rt.exec_context.get("auth"):
-            if not (tool.name == SCHEDULE_AGENT_JOB and rt.exec_context.get("agent_user_id")):
-                for ev in build_intip_auth_required_events(task, rt, tool.name, outcome):
-                    yield ev
-                return
+        if tool_auth_kind(tool.name, tool) == "agent" and not has_required_auth(tool.name, tool, rt.exec_context):
+            for ev in build_agent_auth_required_events(task, rt, tool.name, outcome):
+                yield ev
+            return
 
         if tool.name == SCHEDULE_AGENT_JOB and call_signature(tool.name, args) not in task.approved_signatures:
             gate_events = self._preflight_mutation_gate(task, rt, tool.name, args, tool, outcome)
@@ -529,7 +528,6 @@ class AgentRuntime:
                 tc["id"],
                 tool,
                 args,
-                has_intip_token=bool(rt.exec_context.get("auth")),
             )
             return
 
@@ -574,8 +572,6 @@ class AgentRuntime:
         tool_call_id: str,
         tool: BaseTool,
         args: Dict[str, Any],
-        *,
-        has_intip_token: bool = True,
     ) -> None:
         build_job_confirmation(
             task,
@@ -583,7 +579,6 @@ class AgentRuntime:
             tool_call_id,
             tool,
             args,
-            has_intip_token=has_intip_token,
         )
 
     def _request_confirmation(

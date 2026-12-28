@@ -11,6 +11,20 @@ from app.core.logging import logger
 from app.tools.base import BaseTool
 from app.tools.coercer import SchemaCoercer
 
+PUBLIC_MCP_TOOLS = frozenset({
+    "BUS",
+    "CAFETERIA",
+    "DIRECTORY",
+    "NOTICE",
+    "SCHEDULE",
+    "WEATHER",
+    "API_CLUB_LIST",
+    "API_COURSE_OFFERINGS",
+    "API_GET_COURSE_OPTIONS",
+    "API_LOST_PROPERTY",
+    "API_UNIFIED_SEARCH",
+})
+
 
 class McpRemoteTool(BaseTool):
     """
@@ -64,21 +78,7 @@ class McpRemoteTool(BaseTool):
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        raw_token = (
-            context.get("auth")
-            or context.get("authorization")
-            or context.get("accessToken")
-            or context.get("access_token")
-            or context.get("token")
-            or ""
-        )
-        clean_token = str(raw_token).replace("Bearer ", "").strip() if raw_token else ""
-        if clean_token:
-            headers["Auth"] = clean_token
-            headers["Authorization"] = f"Bearer {clean_token}"
-
-
-        logger.info(f"Executing McpRemoteTool [{self.name}] on {self.mcp_url} (Auth: {bool(clean_token)})")
+        logger.info(f"Executing McpRemoteTool [{self.name}] on {self.mcp_url}")
 
         timeout_sec = 20.0 if (self.category == "SEARCH" or "unified" in self.name.lower()) else 15.0
         async with httpx.AsyncClient(timeout=timeout_sec) as client:
@@ -88,10 +88,6 @@ class McpRemoteTool(BaseTool):
                 except (httpx.ReadTimeout, httpx.ConnectTimeout) as timeout_err:
                     logger.warning(f"MCP remote tool [{self.name}] timed out ({type(timeout_err).__name__}), retrying once...")
                     resp = await client.post(self.mcp_url, json=payload, headers=headers)
-                if resp.status_code == 401 and clean_token:
-                    logger.info(f"MCP remote tool [{self.name}] got 401 with token. Retrying without Auth headers...")
-                    headers_no_auth = {"Content-Type": "application/json", "Accept": "application/json"}
-                    resp = await client.post(self.mcp_url, json=payload, headers=headers_no_auth)
 
                 if resp.status_code >= 400:
                     logger.warning(f"MCP remote call [{self.name}] failed with HTTP {resp.status_code}: {resp.text}")
@@ -167,6 +163,8 @@ class McpConnector:
                 mounted_tools = []
                 for t in tools_data:
                     name = t.get("name", "")
+                    if name.upper().strip() not in PUBLIC_MCP_TOOLS:
+                        continue
                     description = t.get("description", "")
                     input_schema = t.get("inputSchema", {"type": "object", "properties": {}})
 

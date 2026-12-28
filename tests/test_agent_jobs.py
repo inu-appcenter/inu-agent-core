@@ -250,7 +250,7 @@ def test_job_confirmation_card():
     assert payload["bound_tool"] == "schedule_agent_job" and payload["direct"]
     assert payload["bound_args"]["recipe"]["steps"][0]["tool"] == "search_notices"
     labels = [d["label"] for d in payload["confirmation"]["details"]]
-    assert labels == ["일정", "확인할 것", "알림 조건", "지금 결과"]
+    assert labels == ["일정", "실행 위치", "확인할 것", "알림 조건", "지금 결과"]
 
 
 def test_job_confirmation_needs_lookup_first():
@@ -266,27 +266,49 @@ def test_job_confirmation_needs_lookup_first():
 
 
 # --------------------------------------------------------------------------- 작업 탭 API
-def test_jobs_api_lists_only_agent_recipes(monkeypatch):
-    from app.api.v1 import jobs as jobs_api
+def test_jobs_api_lists_native_agent_jobs(monkeypatch):
+    import asyncio
+    from app.core.config import settings
+    from app.core.jwt_auth import issue_agent_jwt
+    from app.db.base import close_db, get_sessionmaker, init_db
+    from app.db.models import AgentJob, AgentUser
     from app.main import app
 
-    calls = []
+    monkeypatch.setattr(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+    monkeypatch.setattr(settings, "AGENT_JWT_SECRET", "jobs-api-test-secret-key-at-least-32-chars")
+    asyncio.run(close_db())
+    asyncio.run(init_db())
 
-    async def fake_call(method, path, token, **kw):
-        calls.append((method, path, token))
-        return [
-            {"id": 1, "title": "학식", "targetTool": "CAFETERIA", "toolParamsJson": "{}", "enabled": True},
-            {"id": 2, "title": "장학", "targetTool": "AGENT_RECIPE", "enabled": True, "lastStatus": "SENT",
-             "toolParamsJson": json.dumps(notice_recipe(), ensure_ascii=False), "targetTime": "08:00"},
-        ]
+    async def _seed():
+        sm = get_sessionmaker()
+        async with sm() as session:
+            user = AgentUser(identity_hash="hash-jobs-api-test", status="ACTIVE")
+            session.add(user)
+            await session.flush()
+            session.add(AgentJob(
+                user_id=user.id,
+                title="장학",
+                goal="장학 공지 중 새 글이 있으면 알려줘",
+                recipe_json=notice_recipe(),
+                target_time="08:00",
+                repeat_type="EVERYDAY",
+                enabled=True,
+                last_status="SENT",
+            ))
+            await session.commit()
+            return user.id
 
-    monkeypatch.setattr(jobs_api, "_call", fake_call)
-    res = TestClient(app).get("/api/v1/agent/jobs", headers={"Authorization": "Bearer tok"})
-    assert res.status_code == 200
-    jobs = res.json()["jobs"]
-    assert [j["id"] for j in jobs] == [2]
-    assert jobs[0]["goal"] == "장학 공지 중 새 글이 있으면 알려줘" and jobs[0]["lastStatus"] == "SENT"
-    assert calls[0][2] == "tok"
+    try:
+        uid = asyncio.run(_seed())
+        token, _ = issue_agent_jwt(uid)
+        res = TestClient(app).get("/api/v1/agent/jobs", headers={"X-Agent-Auth": f"Bearer {token}"})
+        assert res.status_code == 200
+        jobs = res.json()["jobs"]
+        assert len(jobs) == 1
+        assert jobs[0]["goal"] == "장학 공지 중 새 글이 있으면 알려줘"
+        assert jobs[0]["lastStatus"] == "SENT"
+    finally:
+        asyncio.run(close_db())
 
 
 def test_jobs_api_requires_token():
@@ -390,8 +412,9 @@ async def test_named_safe_tools_exist(monkeypatch):
     monkeypatch.setattr(reg, "sync_inu_portal_tools", no_network)
     await reg.initialize_all_tools()
     handled_by_executor = {"search_notices", "search_knowledge"}
+    # 원격 MCP 공개 도구는 네트워크 동기화 시 등록되므로 로컬 검증에서 제외한다
     missing = [n for n in JOB_SAFE_NAMED_TOOLS - handled_by_executor
-               if reg.get_tool(n) is None or reg.get_tool(n).name != n]
+               if not n.startswith("api_") and (reg.get_tool(n) is None or reg.get_tool(n).name != n)]
     assert missing == []
 
 
@@ -529,48 +552,58 @@ def _confirm_calls(calls, args=None):
     return out
 
 
-REDIRECTED = [
-    ([("search_notices", {"keywords": ["장학"], "boards": ["장학금"]})], {}, "action_notice_keyword"),
-    ([("search_notices", {"keywords": ["수강신청"]})], {}, "action_notice_keyword"),
-    ([("library_reading_rooms_status", {})], {"condition": "nonempty"}, "campus_seat_sniper_and_watch"),
-    ([("api_getMenu", {})], {"condition": "always"}, "action_manage_reminder"),
-    ([("api_getWeather", {})], {"condition": "always"}, "action_manage_reminder"),
-    ([("api_getScheduleByMonth", {})], {"condition": "always"}, "action_daily_brief"),
-]
-KEPT = [
-    ([("campus_web_fetch", {"url": "https://www.inu.ac.kr/x"})], {"condition": "llm_check", "conditionQuestion": "바뀌었나?"}),
-    ([("search_notices", {"keywords": ["장학"]})], {"condition": "llm_check", "conditionQuestion": "나한테 해당되나?"}),
-    ([("search_notices", {"keywords": ["입사"], "boards": ["생활원"]})], {}),                 # 키워드 알림이 안 다루는 게시판
-    ([("api_getAllPost_3", {})], {}),                                                         # 총학생회 공지
-    ([("api_getMenu", {})], {"condition": "llm_check", "conditionQuestion": "돈까스 있나?"}),  # 조건 붙은 학식
-    ([("search_notices", {"keywords": ["장학"]}), ("api_getScheduleByMonth", {})], {}),        # 여러 정보 조합
+DIRECT_JOB_CASES = [
+    ([("search_notices", {"keywords": ["장학"], "boards": ["장학금"]})], {}, "EVERYDAY"),
+    ([("search_notices", {"keywords": ["수강신청"]})], {}, "EVERYDAY"),
+    ([("library_reading_rooms_status", {})], {"condition": "nonempty"}, "INTERVAL"),
+    ([("api_getMenu", {})], {"condition": "always"}, "EVERYDAY"),
+    ([("api_getWeather", {})], {"condition": "always"}, "EVERYDAY"),
+    ([("api_getScheduleByMonth", {})], {"condition": "always"}, "EVERYDAY"),
+    ([("campus_web_fetch", {"url": "https://www.inu.ac.kr/x"})], {"condition": "llm_check", "conditionQuestion": "바뀌었나?"}, "EVERYDAY"),
+    ([("search_notices", {"keywords": ["장학"]})], {"condition": "llm_check", "conditionQuestion": "나한테 해당되나?"}, "EVERYDAY"),
+    ([("api_getAllPost_3", {})], {}, "EVERYDAY"),
+    ([("search_notices", {"keywords": ["장학"]}), ("api_getScheduleByMonth", {})], {}, "EVERYDAY"),
 ]
 
 
-@pytest.mark.parametrize("calls,args,tool", REDIRECTED)
-def test_recipe_shape_redirects_to_existing_alert(app_api_tools, calls, args, tool):
-    out = _confirm_calls(calls, args)
-    assert out.pending is None
-    assert tool in json.loads(out.content)["error"]
-
-
-@pytest.mark.parametrize("calls,args", KEPT)
-def test_recipe_shape_keeps_scheduled_job(app_api_tools, calls, args):
+@pytest.mark.parametrize("calls,args,expected_repeat", DIRECT_JOB_CASES)
+def test_recipe_shape_creates_native_scheduled_job(app_api_tools, calls, args, expected_repeat):
     out = _confirm_calls(calls, args)
     assert out.pending is not None and out.pending.kind == "confirmation"
+    bound = out.pending.payload["bound_args"]
+    if expected_repeat == "INTERVAL":
+        assert bound["repeatType"] == "INTERVAL"
+        assert bound["intervalMinutes"] == 1
+        assert bound["oneShot"] is True
+        assert bound["recipe"]["steps"][0]["args"].get("only_available") is True
+
+
+def test_device_job_confirmation_without_prior_lookup():
+    from app.agent.runtime import AgentRuntime, CallOutcome
+    from app.agent.state import AgentTask
+    from app.tools.agent_job_tool import ScheduleAgentJobTool
+
+    task = AgentTask(task_id="t_dev", client="WEB")
+    task.messages = [{"role": "user", "content": "성적 나오면 알려줘"}]
+    out = CallOutcome()
+    AgentRuntime()._request_job_confirmation(
+        task, out, "c_dev", ScheduleAgentJobTool(),
+        {"goal": "성적 공개 알림", "executionSide": "DEVICE", "deviceActionId": "PORTAL_GET_PROVISIONAL_GRADES"},
+    )
+    assert out.pending is not None and out.pending.kind == "confirmation"
+    assert out.pending.payload["bound_args"]["recipe"]["execution_side"] == "DEVICE"
 
 
 @pytest.mark.asyncio
-async def test_schedule_intent_offers_job_and_alert_tools(monkeypatch):
+async def test_schedule_intent_offers_native_job_tools(monkeypatch):
     from app.agent.runtime import AgentRuntime, build_run_context
     from app.agent.state import AgentTask
     from app.orchestrator.retriever import tool_retriever
-    from app.tools.agent_job_tool import ALERT_TOOL_NOTES, ScheduleAgentJobTool
+    from app.tools.agent_job_tool import ScheduleAgentJobTool
     from app.tools.registry import tool_registry
 
     monkeypatch.setitem(tool_registry._tools, "schedule_agent_job", ScheduleAgentJobTool())
-    for n in ALERT_TOOL_NOTES:
-        monkeypatch.setitem(tool_registry._tools, n, _RouteTool(n, "/x"))
+    monkeypatch.setitem(tool_registry._tools, "manage_agent_jobs", _RouteTool("manage_agent_jobs", "/x"))
 
     async def no_retrieve(*a, **k):
         return []
@@ -581,4 +614,20 @@ async def test_schedule_intent_offers_job_and_alert_tools(monkeypatch):
     task = AgentTask(task_id="t_o", client="WEB")
     task.messages = [{"role": "user", "content": msg}]
     names = {t.name for t in await AgentRuntime()._select_tools(task, build_run_context("WEB", {}, msg))}
-    assert {"schedule_agent_job", *ALERT_TOOL_NOTES} <= names
+    assert {"schedule_agent_job", "manage_agent_jobs"} <= names
+
+
+@pytest.mark.asyncio
+async def test_seat_watch_min_gap_seconds_allows_one_minute_runs(store):
+    async def ex(name, args, route=None):
+        return json.dumps({"rooms": [{"id": 107, "name": "힐링존", "title": "힐링존 (잔여 2/40석)", "url": "https://lib.inu.ac.kr"}]}, ensure_ascii=False)
+
+    seat_recipe = {
+        "goal": "힐링존 빈자리 알림",
+        "steps": [{"tool": "library_reading_rooms_status", "args": {"room_name": "힐링존", "only_available": True}}],
+        "condition": {"type": "nonempty", "key": "id"},
+    }
+    r1 = await run_job(JobRunRequest(reminderId=99, recipe=seat_recipe, min_gap_seconds=40), executor=ex, store=store)
+    assert r1.notify is True and r1.status == "ok"
+    r2 = await run_job(JobRunRequest(reminderId=99, recipe=seat_recipe, min_gap_seconds=40), executor=ex, store=store)
+    assert r2.status == "skipped"

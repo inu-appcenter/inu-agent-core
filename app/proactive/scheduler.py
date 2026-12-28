@@ -298,14 +298,15 @@ class ProactiveScheduler:
                         if weekday_idx not in days:
                             continue
                     if job.repeat_type == "INTERVAL":
-                        interval_min = max(15, int(job.interval_minutes or 60))
+                        interval_min = max(1, int(job.interval_minutes or 60))
+                        gap_tolerance_sec = max(30, interval_min * 60 - 20)
                         if job.last_run_at is not None:
                             last_utc = (
                                 job.last_run_at.astimezone(timezone.utc)
                                 if job.last_run_at.tzinfo
                                 else job.last_run_at.replace(tzinfo=timezone.utc)
                             )
-                            if (now_utc - last_utc) < timedelta(minutes=interval_min):
+                            if (now_utc - last_utc).total_seconds() < gap_tolerance_sec:
                                 continue
                     elif job.last_run_at is not None:
                         last_local = (

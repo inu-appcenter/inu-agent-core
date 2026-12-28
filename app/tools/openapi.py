@@ -7,21 +7,75 @@ import re
 from urllib.parse import quote
 import httpx
 
-from app.core.auth_token import extract_token
 from app.core.config import settings
 from app.core.logging import logger
 from app.tools.base import BaseTool
 
-# 학생 본인 기록이라 목록 전체가 필요한 앱 API(출처 단계 표의 빠른 출처).
-# 일반 API처럼 6개(엔진 요약에서는 15개)로 자르면 과목·성적이 빠진 채 답하게 된다.
-FULL_LIST_TOOLS = frozenset({
-    "api_getTimeTables",
-    "api_getTimeTableDetail",
-    "api_getAllGradeRecord",
-    "api_getGradeRecord",
-    "app_semester_timetable",
-})
+# 하위 호환을 위해 symbol은 유지하되, 개인화 INTIP API(/api/timetables, /api/grades 등)는 더 이상 마운트하지 않는다.
+FULL_LIST_TOOLS: frozenset[str] = frozenset()
 FULL_LIST_MAX_ITEMS = 120
+
+_PUBLIC_CAMPUS_EXACT_PATHS = frozenset({
+    "/api/cafeterias",
+    "/api/weathers",
+    "/api/semesters",
+    "/api/departments",
+    "/api/syllabus",
+    "/api/search/unified",
+    "/api/notices",
+    "/api/councilNotices",
+    "/api/schedules",
+    "/api/buses",
+    "/api/directory",
+    "/api/lost",
+    "/api/clubs",
+    "/api/course-offerings",
+    "/api/campus-map/places",
+    "/api/petitions",
+    "/api/books",
+    "/api/items",
+})
+
+_PUBLIC_CAMPUS_PREFIX_PATHS = (
+    "/api/notices/",
+    "/api/councilNotices/",
+    "/api/schedules/",
+    "/api/buses/",
+    "/api/directory/",
+    "/api/lost/",
+    "/api/clubs/",
+    "/api/course-offerings/",
+    "/api/syllabus/",
+    "/api/campus-map/places/",
+    "/api/petitions/",
+    "/api/books/",
+    "/api/items/",
+    "/api/reservations/quantity/",
+)
+
+_BLOCKED_PATH_SUBSTRINGS = (
+    "/admin/",
+    "/internal/",
+    "/images/",
+    "/actuator/",
+    "/error",
+    "/agent/",
+    "/mcp",
+)
+
+
+def is_public_campus_openapi_path(path: str) -> bool:
+    """inu-portal-server에서 비로그인(permitAll)으로 허용된 공개 캠퍼스 GET 엔드포인트인지 판별한다."""
+    normalized = (path or "").strip()
+    if not normalized or normalized == "/api/search":
+        return False
+    if normalized == "/api/schedules/my-department":
+        return False
+    if any(b in normalized for b in _BLOCKED_PATH_SUBSTRINGS):
+        return False
+    if normalized in _PUBLIC_CAMPUS_EXACT_PATHS:
+        return True
+    return any(normalized.startswith(prefix) for prefix in _PUBLIC_CAMPUS_PREFIX_PATHS)
 
 
 def compact_record(value: Any) -> Any:
@@ -114,21 +168,16 @@ class OpenApiTool(BaseTool):
 
         full_url = f"{base_url}{url_path}"
 
-        # 2. Token Relay: propagate incoming Auth & Authorization headers
+        # 2. 공개 캠퍼스 API 전용 호출 (INTIP 사용자 토큰을 전달하지 않는다)
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "inu-agent-core/0.1.0",
         }
-        clean_token = extract_token(context)
-        if clean_token:
-            headers["Auth"] = clean_token
-            headers["Authorization"] = f"Bearer {clean_token}"
-
         if settings.INU_INTERNAL_S2S_SECRET:
             headers["X-Internal-Secret"] = settings.INU_INTERNAL_S2S_SECRET
 
-        logger.info(f"Executing OpenApiTool [{self.name}]: {self.method} {full_url} (Auth: {bool(clean_token)})")
+        logger.info(f"Executing OpenApiTool [{self.name}]: {self.method} {full_url}")
 
         timeout_sec = 20.0 if (self.category == "SEARCH" or "unified" in self.name.lower()) else 15.0
         async with httpx.AsyncClient(timeout=timeout_sec) as client:
@@ -148,14 +197,6 @@ class OpenApiTool(BaseTool):
                         response = await _send(headers)
                     else:
                         raise
-
-                # Fallback: if 401 with token, retry once without auth headers
-                if response.status_code == 401 and clean_token:
-                    logger.info(f"OpenApiTool [{self.name}] got 401 with token. Retrying without Auth headers...")
-                    headers_no_auth = dict(headers)
-                    headers_no_auth.pop("Auth", None)
-                    headers_no_auth.pop("Authorization", None)
-                    response = await _send(headers_no_auth)
 
                 # Fallback: if /api/course-offerings returns 400 on deptName, retry once via keyword
                 if (
@@ -277,10 +318,10 @@ class OpenApiConnector:
                 tags = op.get("tags", [])
                 category = self._infer_category(path, tags)
 
-                # Skip internal, deprecated, or non-functional legacy APIs
-                # Note: /api/search is a legacy broken endpoint (500 Internal Server Error).
-                # All search operations are officially served by /api/search/unified (unifiedSearch).
-                if any(x in path for x in ["/admin/", "/actuator/", "/error", "/agent/"]) or path == "/api/search":
+                # Only expose verified public (permitAll) campus data GET endpoints.
+                # SwaggerConfig attaches a global root SecurityRequirement, so do not reject
+                # verified public paths based on root_security inheritance.
+                if not is_public_campus_openapi_path(path):
                     continue
 
                 # Canonical naming and clean descriptions for high-traffic student life domains
@@ -313,12 +354,6 @@ class OpenApiConnector:
                     elif path == "/api/course-offerings":
                         tool_name = "api_getCourseOfferings"
                         clean_summary = "학기별/학과별 개설 강의 목록 및 수업 정보 조회"
-                    elif path == "/api/grades/all":
-                        tool_name = "api_getAllGradeRecord"
-                        clean_summary = "학생 본인의 전체 학기 취득 성적 및 평점 조회"
-                    elif path == "/api/grades":
-                        tool_name = "api_getGradeRecord"
-                        clean_summary = "특정 학기 성적 상세 조회"
                     else:
                         tool_name = self._sanitize_tool_name(op_id, path)
                 else:
@@ -329,7 +364,6 @@ class OpenApiConnector:
                     continue
 
                 params_schema = self._build_params_schema(op.get("parameters", []), path=path)
-                requires_auth = self._check_auth_required(op, root_security=root_security)
 
                 tool = OpenApiTool(
                     name=tool_name,
@@ -338,7 +372,7 @@ class OpenApiConnector:
                     path=path,
                     parameters_schema=params_schema,
                     category=category,
-                    requires_auth=requires_auth,
+                    requires_auth=False,
                 )
                 tool.detail_desc = detail_desc
                 tools.append(tool)

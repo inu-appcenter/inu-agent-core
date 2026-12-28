@@ -1,29 +1,22 @@
 """
 설정 창 '작업' 탭용 API: 내 예약 작업 목록·생성·켜기·끄기·삭제·지금 실행.
 
-- X-Agent-Auth(자체 JWT)가 유효하고 DB가 활성화된 경우: inu-agent-core 자체 agent_jobs 테이블을 직접 사용(INTIP 비의존).
-- X-Agent-Auth 없이 INTIP 토큰만 들어온 구버전 호출: 기존 inu-portal-server /api/agent/reminders 프록시 폴백(하위 호환).
+자체 inu-agent-core DB(agent_jobs 테이블)와 X-Agent-Auth(자체 JWT)만 사용한다.
 """
 from __future__ import annotations
 
-import json
 import re
+from datetime import timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional
 
-import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from datetime import timedelta, timezone
-
-from app.agent.jobs.recipe import TARGET_TOOL, validate_recipe
+from app.agent.jobs.recipe import is_fast_seat_watch_recipe, validate_recipe
 from app.agent.jobs.runner import JobRunRequest, run_job
 from app.core.anonymizer import sanitize_text
-from app.core.auth_token import first_token
-from app.core.config import settings
-from app.core.http_client import http_client_manager
 from app.core.jwt_auth import verify_agent_jwt
 from app.core.logging import logger
 from app.db.base import get_db_session, is_db_enabled
@@ -47,7 +40,7 @@ class CreateJobRequest(BaseModel):
     targetTime: str = Field(default="08:00")
     repeatType: Literal["EVERYDAY", "WEEKDAYS", "WEEKLY", "INTERVAL", "ONCE"] = "EVERYDAY"
     executionSide: Literal["SERVER", "DEVICE"] = "SERVER"
-    intervalMinutes: Optional[int] = Field(default=None, ge=15, le=1440)
+    intervalMinutes: Optional[int] = Field(default=None, ge=1, le=1440)
     weekdays: List[int] = Field(default_factory=list)
     oneShot: bool = False
     ttlDays: Optional[int] = Field(default=None, ge=1, le=30)
@@ -81,56 +74,6 @@ class DeviceWatchReportRequest(BaseModel):
     model_config = {"extra": "ignore", "str_strip_whitespace": True}
 
 
-def _headers(token: str) -> Dict[str, str]:
-    if not token:
-        raise HTTPException(status_code=401, detail="로그인이 필요합니다.")
-    return {
-        "Accept": "application/json",
-        "User-Agent": "inu-agent-core/0.1.0",
-        "Auth": token,
-        "Authorization": f"Bearer {token}",
-    }
-
-
-async def _call(method: str, path: str, token: str, **kw) -> Any:
-    url = f"{settings.INU_PORTAL_SERVER_URL.rstrip('/')}/api/agent/reminders{path}"
-    try:
-        client = http_client_manager.get_client()
-        res = await client.request(method, url, headers=_headers(token), timeout=10.0, **kw)
-    except httpx.HTTPError as e:
-        raise HTTPException(status_code=502, detail=f"인팁 서버 연결 실패 ({type(e).__name__})")
-    if res.status_code >= 400:
-        raise HTTPException(
-            status_code=res.status_code if res.status_code in (401, 403, 404) else 502,
-            detail="인팁 서버 요청 실패",
-        )
-    try:
-        body = res.json()
-    except Exception:
-        return None
-    return body.get("data", body) if isinstance(body, dict) else body
-
-
-def to_job(row: Dict[str, Any]) -> Dict[str, Any]:
-    try:
-        recipe = json.loads(row.get("toolParamsJson") or "{}")
-    except Exception:
-        recipe = {}
-    return {
-        "id": row.get("id"),
-        "title": row.get("title") or "",
-        "goal": recipe.get("goal") or row.get("title") or "",
-        "targetTime": row.get("targetTime"),
-        "repeatType": row.get("repeatType"),
-        "repeatTypeDesc": row.get("repeatTypeDesc"),
-        "schedulesJson": row.get("schedulesJson"),
-        "enabled": bool(row.get("enabled")),
-        "lastStatus": row.get("lastStatus"),
-        "lastRunAt": row.get("lastRunAt"),
-        "condition": (recipe.get("condition") or {}).get("type"),
-    }
-
-
 async def execute_and_record_job(
     session: AsyncSession,
     job: AgentJob,
@@ -141,6 +84,7 @@ async def execute_and_record_job(
 ) -> Dict[str, Any]:
     """자체 agent_jobs 1건을 실행하고 결과 상태·선톡 메시지·푸시를 반영한다."""
     now = utcnow()
+    min_gap = max(30, int(job.interval_minutes or 60) * 60 - 20) if job.repeat_type == "INTERVAL" else None
     result = await runner_fn(
         JobRunRequest(
             reminderId=job.id,
@@ -148,6 +92,7 @@ async def execute_and_record_job(
             recipe=job.recipe_json,
             runAt=now.isoformat(),
             manual=manual,
+            min_gap_seconds=min_gap,
         )
     )
     job.last_run_at = now
@@ -164,7 +109,12 @@ async def execute_and_record_job(
             await session.execute(select(AgentProfile).where(AgentProfile.user_id == job.user_id))
         ).scalar_one_or_none()
         event_key = f"job:{job.id}:{now.astimezone(KST).strftime('%Y-%m-%d-%H%M')}"
-        if not manual and profile is not None:
+        is_explicit_seat_watch = False
+        try:
+            is_explicit_seat_watch = is_fast_seat_watch_recipe(validate_recipe(job.recipe_json))
+        except Exception:
+            is_explicit_seat_watch = False
+        if not manual and not is_explicit_seat_watch and profile is not None:
             decision = await evaluate_nudge(
                 session=session,
                 profile=profile,
@@ -240,21 +190,17 @@ def _resolve_self_user(x_agent_auth: str, authorization: str = "") -> Optional[s
 async def list_jobs(
     x_agent_auth: str = Header(default="", alias="X-Agent-Auth"),
     authorization: str = Header(default="", alias="Authorization"),
-    auth: str = Header(default="", alias="Auth"),
 ):
     agent_user_id = _resolve_self_user(x_agent_auth, authorization)
-    if agent_user_id:
-        async for session in get_db_session():
-            rows = (
-                await session.execute(
-                    select(AgentJob).where(AgentJob.user_id == agent_user_id).order_by(AgentJob.id.desc())
-                )
-            ).scalars().all()
-            return {"jobs": [j.to_public_dict() for j in rows]}
-
-    rows = await _call("GET", "", first_token(auth, authorization)) or []
-    jobs: List[Dict[str, Any]] = [to_job(r) for r in rows if isinstance(r, dict) and r.get("targetTool") == TARGET_TOOL]
-    return {"jobs": jobs}
+    if not agent_user_id:
+        raise HTTPException(status_code=401, detail="에이전트 로그인이 필요합니다.")
+    async for session in get_db_session():
+        rows = (
+            await session.execute(
+                select(AgentJob).where(AgentJob.user_id == agent_user_id).order_by(AgentJob.id.desc())
+            )
+        ).scalars().all()
+        return {"jobs": [j.to_public_dict() for j in rows]}
 
 
 @router.post("/agent/jobs", summary="예약 작업 생성 (자체 DB)")
@@ -301,14 +247,16 @@ async def create_job(
             )
 
     interval_minutes = None
+    fast_seat = is_fast_seat_watch_recipe(validated)
     if body.repeatType == "INTERVAL":
-        raw_iv = int(body.intervalMinutes or 60)
-        min_iv = MIN_DEVICE_INTERVAL_MINUTES if validated.execution_side == "DEVICE" else 15
+        raw_iv = int(body.intervalMinutes or (1 if fast_seat else 60))
+        min_iv = 1 if fast_seat else (MIN_DEVICE_INTERVAL_MINUTES if validated.execution_side == "DEVICE" else 15)
         interval_minutes = max(min_iv, min(1440, raw_iv))
 
     expires_at = None
     if validated.execution_side == "DEVICE" or body.repeatType == "INTERVAL" or body.ttlDays is not None:
-        ttl_days = int(body.ttlDays) if body.ttlDays is not None else 14
+        default_ttl = 1 if fast_seat else 14
+        ttl_days = int(body.ttlDays) if body.ttlDays is not None else default_ttl
         expires_at = utcnow() + timedelta(days=ttl_days)
 
     job = AgentJob(
@@ -475,25 +423,22 @@ async def toggle_job(
     enabled: bool,
     x_agent_auth: str = Header(default="", alias="X-Agent-Auth"),
     authorization: str = Header(default="", alias="Authorization"),
-    auth: str = Header(default="", alias="Auth"),
 ):
     agent_user_id = _resolve_self_user(x_agent_auth, authorization)
-    if agent_user_id:
-        async for session in get_db_session():
-            job = (
-                await session.execute(
-                    select(AgentJob).where(AgentJob.id == job_id, AgentJob.user_id == agent_user_id)
-                )
-            ).scalar_one_or_none()
-            if job is None:
-                raise HTTPException(status_code=404, detail="예약 작업을 찾을 수 없습니다.")
-            job.enabled = enabled
-            await session.commit()
-            await session.refresh(job)
-            return {"job": job.to_public_dict()}
-
-    row = await _call("PATCH", f"/{job_id}/toggle", first_token(auth, authorization), params={"enabled": enabled})
-    return {"job": to_job(row) if isinstance(row, dict) else None}
+    if not agent_user_id:
+        raise HTTPException(status_code=401, detail="에이전트 로그인이 필요합니다.")
+    async for session in get_db_session():
+        job = (
+            await session.execute(
+                select(AgentJob).where(AgentJob.id == job_id, AgentJob.user_id == agent_user_id)
+            )
+        ).scalar_one_or_none()
+        if job is None:
+            raise HTTPException(status_code=404, detail="예약 작업을 찾을 수 없습니다.")
+        job.enabled = enabled
+        await session.commit()
+        await session.refresh(job)
+        return {"job": job.to_public_dict()}
 
 
 @router.delete("/agent/jobs/{job_id}", summary="예약 작업 삭제")
@@ -501,24 +446,21 @@ async def delete_job(
     job_id: int,
     x_agent_auth: str = Header(default="", alias="X-Agent-Auth"),
     authorization: str = Header(default="", alias="Authorization"),
-    auth: str = Header(default="", alias="Auth"),
 ):
     agent_user_id = _resolve_self_user(x_agent_auth, authorization)
-    if agent_user_id:
-        async for session in get_db_session():
-            job = (
-                await session.execute(
-                    select(AgentJob).where(AgentJob.id == job_id, AgentJob.user_id == agent_user_id)
-                )
-            ).scalar_one_or_none()
-            if job is None:
-                raise HTTPException(status_code=404, detail="예약 작업을 찾을 수 없습니다.")
-            await session.delete(job)
-            await session.commit()
-            return {"ok": True}
-
-    await _call("DELETE", f"/{job_id}", first_token(auth, authorization))
-    return {"ok": True}
+    if not agent_user_id:
+        raise HTTPException(status_code=401, detail="에이전트 로그인이 필요합니다.")
+    async for session in get_db_session():
+        job = (
+            await session.execute(
+                select(AgentJob).where(AgentJob.id == job_id, AgentJob.user_id == agent_user_id)
+            )
+        ).scalar_one_or_none()
+        if job is None:
+            raise HTTPException(status_code=404, detail="예약 작업을 찾을 수 없습니다.")
+        await session.delete(job)
+        await session.commit()
+        return {"ok": True}
 
 
 @router.post("/agent/jobs/{job_id}/run", summary="예약 작업 지금 실행해 보기")
@@ -526,22 +468,19 @@ async def run_job_now(
     job_id: int,
     x_agent_auth: str = Header(default="", alias="X-Agent-Auth"),
     authorization: str = Header(default="", alias="Authorization"),
-    auth: str = Header(default="", alias="Auth"),
 ):
     agent_user_id = _resolve_self_user(x_agent_auth, authorization)
-    if agent_user_id:
-        async for session in get_db_session():
-            job = (
-                await session.execute(
-                    select(AgentJob).where(AgentJob.id == job_id, AgentJob.user_id == agent_user_id)
-                )
-            ).scalar_one_or_none()
-            if job is None:
-                raise HTTPException(status_code=404, detail="예약 작업을 찾을 수 없습니다.")
-            if job.execution_side == "DEVICE":
-                raise HTTPException(status_code=400, detail="기기 감시 작업은 앱에서 자동으로 실행됩니다.")
-            outcome = await execute_and_record_job(session, job, manual=True)
-            return {"ok": True, **outcome, "note": "실행을 마쳤어요."}
-
-    await _call("POST", f"/{job_id}/test", first_token(auth, authorization))
-    return {"ok": True, "note": "실행을 시작했어요. 조건이 맞으면 잠시 뒤 알림이 와요."}
+    if not agent_user_id:
+        raise HTTPException(status_code=401, detail="에이전트 로그인이 필요합니다.")
+    async for session in get_db_session():
+        job = (
+            await session.execute(
+                select(AgentJob).where(AgentJob.id == job_id, AgentJob.user_id == agent_user_id)
+            )
+        ).scalar_one_or_none()
+        if job is None:
+            raise HTTPException(status_code=404, detail="예약 작업을 찾을 수 없습니다.")
+        if job.execution_side == "DEVICE":
+            raise HTTPException(status_code=400, detail="기기 감시 작업은 앱에서 자동으로 실행됩니다.")
+        outcome = await execute_and_record_job(session, job, manual=True)
+        return {"ok": True, **outcome, "note": "실행을 마쳤어요."}

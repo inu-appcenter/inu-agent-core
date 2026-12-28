@@ -1,8 +1,7 @@
-"""Regression tests for QA fixes across ssv_parser, card_synthesizer, and notification_tools."""
+"""Regression tests for QA fixes across ssv_parser and card_synthesizer."""
 import pytest
 from app.core.ssv_parser import normalize_action_callback_data, parse_scholarship_records, parse_tuition_records
 from app.orchestrator.card_synthesizer import CardSynthesizer
-from app.tools.notification_tools import ManageReminderTool
 
 
 def test_parse_scholarship_empty_success():
@@ -79,14 +78,6 @@ def test_directory_card_fallback_name():
     )
     assert card is not None
     assert card.items[0].title == "장학지원팀"
-
-
-@pytest.mark.asyncio
-async def test_manage_reminder_without_token_returns_hint():
-    tool = ManageReminderTool()
-    res = await tool.execute({"action": "CREATE", "targetTime": "11:30", "targetTool": "CAFETERIA"}, context={})
-    assert res["status_code"] == 401
-    assert "hint" in res
 
 
 @pytest.mark.asyncio

@@ -50,6 +50,7 @@ class JobRunRequest(BaseModel):
     recipe: Any
     runAt: Optional[str] = None
     manual: bool = False  # 학생이 "지금 실행해 보기"를 눌렀을 때: 1시간 간격 제한을 두지 않는다
+    min_gap_seconds: Optional[int] = None
 
 
 class JobRunResult(BaseModel):
@@ -107,7 +108,7 @@ def _error_of(raw: str) -> str:
     return ""
 
 
-_LIST_KEYS = ("results", "items", "notices", "data", "list", "posts", "content")
+_LIST_KEYS = ("results", "items", "notices", "rooms", "data", "list", "posts", "content")
 
 
 def extract_items(data: Any, depth: int = 0) -> Optional[List[Dict[str, Any]]]:
@@ -332,11 +333,12 @@ async def run_job(
         await _log(store, rid, result, started)
         return result
 
+    gap_sec = MIN_RUN_GAP_SECONDS if req.min_gap_seconds is None else max(30, int(req.min_gap_seconds))
     if enforce_gap and (
         not await store.claim_run(f"{rid}:manual", MANUAL_RUN_GAP_SECONDS) if req.manual
-        else not await store.claim_run(rid, MIN_RUN_GAP_SECONDS)
+        else not await store.claim_run(rid, gap_sec)
     ):
-        result = JobRunResult(status="skipped", detail="1시간 안에 이미 실행함")
+        result = JobRunResult(status="skipped", detail="실행 주기 내 이미 실행함")
         await _log(store, rid, result, started)
         return result
 

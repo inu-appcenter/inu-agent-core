@@ -12,9 +12,9 @@ import weakref
 from app.agent.control_tools import ASK_USER, CONTROL_TOOL_NAMES
 from app.agent.knowledge_search import knowledge_search_enabled
 from app.agent.state import AgentTask
-from app.agent.turn_context import RunContext, _has_user_token
+from app.agent.turn_context import RunContext
 from app.core.logging import logger
-from app.tools.agent_job_tool import ALERT_TOOL_NOTES, SCHEDULE_AGENT_JOB, SCHEDULE_INTENT_RE
+from app.tools.agent_job_tool import SCHEDULE_AGENT_JOB, SCHEDULE_INTENT_RE
 from app.tools.base import BaseTool
 from app.tools.registry import tool_registry
 
@@ -128,12 +128,8 @@ async def select_tools_for_turn(task: AgentTask, rt: RunContext, *, retriever: A
     # 3. 상시 사용 가능 도구 및 예약 알림 의도 시 보조 도구
     for name in ALWAYS_AVAILABLE_TOOLS:
         add(tool_registry.get_tool(name))
-    standalone_only = not _has_user_token(rt) and bool(rt.exec_context.get("agent_user_id"))
     if SCHEDULE_INTENT_RE.search(task.latest_user_message() or ""):
-        if standalone_only:
-            add(_exact_tool(SCHEDULE_AGENT_JOB))
-        else:
-            for name in (SCHEDULE_AGENT_JOB, *ALERT_TOOL_NOTES):
-                add(_exact_tool(name))
+        add(_exact_tool(SCHEDULE_AGENT_JOB))
+        add(_exact_tool("manage_agent_jobs"))
 
     return selected[:MAX_DOMAIN_TOOLS]

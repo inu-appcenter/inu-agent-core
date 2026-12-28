@@ -145,20 +145,8 @@ def _action_of(arguments: Optional[Dict[str, Any]], default: str) -> str:
     return str((arguments or {}).get("action") or default).upper()
 
 
-# 서버가 학생의 인팁 토큰으로 바로 실행하는 인팁 설정 변경 도구.
-# 조회(LIST·GET)는 바로 하고, 만들기·바꾸기·지우기는 승인 카드를 거친다.
-# 값: (이 인자로 부르면 변경인가, 승인 카드 제목)
-SETTINGS_CHANGE_TOOLS: Dict[str, Tuple[Callable[[Dict[str, Any]], bool], str]] = {
-    "action_manage_reminder": (lambda a: _action_of(a, "LIST") != "LIST", "인팁 맞춤 알림 변경"),
-    "api_action_manage_reminder": (lambda a: _action_of(a, "LIST") != "LIST", "인팁 맞춤 알림 변경"),
-    "action_daily_brief": (lambda a: _action_of(a, "GET") != "GET", "데일리 브리프 설정 변경"),
-    "api_action_daily_brief": (lambda a: any(k in a for k in ("enabled", "scope", "time")), "데일리 브리프 설정 변경"),
-    "action_notice_keyword": (lambda a: _action_of(a, "LIST") != "LIST", "공지 키워드 알림 변경"),
-    "api_action_notice_keyword": (lambda a: True, "공지 키워드 알림 등록"),
-    "api_action_chat_push": (lambda a: True, "채팅 푸시 알림 설정 변경"),
-    "campus_seat_sniper_and_watch": (lambda a: _action_of(a, "LIST") != "LIST", "도서관 빈자리 감시 변경"),
-    "api_action_campus_watch": (lambda a: _action_of(a, "LIST") != "LIST", "도서관 빈자리 감시 변경"),
-}
+# 레거시 인팁 설정 변경 도구 맵(하위 호환 심볼 유지, 비활성화됨)
+SETTINGS_CHANGE_TOOLS: Dict[str, Tuple[Callable[[Dict[str, Any]], bool], str]] = {}
 SETTINGS_CHANGE_SUMMARY = "인팁 계정의 알림 설정이 바뀌어요."
 SELF_SETTINGS_CHANGE_SUMMARY = "에이전트 개인 설정이 바뀌어요."
 
@@ -284,6 +272,11 @@ ARGUMENT_LABELS = {
     "loopId": "마감 항목 ID",
     "jobId": "예약 작업 ID",
     "status": "상태",
+    "intervalMinutes": "확인 주기(분)",
+    "executionSide": "실행 위치",
+    "deviceActionId": "기기 감시 작업",
+    "oneShot": "1회 알림 후 종료",
+    "ttlDays": "자동 만료(일)",
 }
 # 승인 카드에 보여줄 사람이 읽는 값 매핑
 VALUE_LABELS = {
@@ -300,7 +293,11 @@ VALUE_LABELS = {
     "confirm_all": "항상 확인",
     "ONCE": "1회",
     "WEEKDAYS": "평일",
+    "WEEKLY": "매주",
+    "INTERVAL": "주기 실행",
     "EVERYDAY": "매일",
+    "DEVICE": "기기(앱)",
+    "SERVER": "서버",
     "CAFETERIA": "학식",
     "BUS": "버스",
     "WEATHER": "날씨",
