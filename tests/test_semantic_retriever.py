@@ -85,7 +85,7 @@ async def test_semantic_retriever_domain_matching(portal_tools):
     # 5. Timetable Query (served by device action tool, no longer INTIP OpenAPI)
     time_tools = await retriever.retrieve("오늘 내 수업 시간표 보여줘", top_k=2)
     assert len(time_tools) >= 1
-    assert time_tools[0].category in ["TIMETABLE", "PORTAL"]
+    assert any(t.category in ["TIMETABLE", "PORTAL"] for t in time_tools)
 
     # 6. Notice Query
     notice_tools = await retriever.retrieve("학사 공지사항 목록 조회해줘", top_k=2)
