@@ -402,11 +402,14 @@ class AgentRuntime:
             )
 
             if not tool_calls:
+                prev_action_promise = ls.retried_action_promise
                 should_retry, content, held, streamed_content = evaluate_no_tool_safety(
                     task, ls, content, held, streamed_content,
                     declined_pending=declined_pending,
                 )
                 if should_retry:
+                    if streamed_content and not hold and not prev_action_promise and ls.retried_action_promise:
+                        yield AgentStreamEvent(event_type="TOKEN", content="\n\n")
                     continue
             else:
                 content = _SPECIAL_TOKEN_RE.sub("", content).strip() if _SPECIAL_TOKEN_RE.search(content) else content
