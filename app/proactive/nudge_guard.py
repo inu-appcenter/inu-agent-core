@@ -67,7 +67,11 @@ async def evaluate_nudge(
     if is_briefing and not profile.briefing_enabled:
         return NudgeDecision(False, "briefing_disabled")
 
-    if not is_briefing and is_within_quiet_hours(now_kst, profile.quiet_start, profile.quiet_end):
+    if (
+        not is_briefing
+        and getattr(profile, "quiet_hours_enabled", True)
+        and is_within_quiet_hours(now_kst, profile.quiet_start, profile.quiet_end)
+    ):
         return NudgeDecision(False, "quiet_hours")
 
     muted = {_normalize_topic(t) for t in (profile.muted_topics or []) if _normalize_topic(t)}

@@ -251,3 +251,43 @@ def test_internal_proactive_api_requires_secret(monkeypatch):
             json={},
             headers={"X-Internal-Secret": "wrong"},
         ).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_quiet_hours_enabled_toggle_allows_nudge_and_preserves_times(monkeypatch):
+    monkeypatch.setattr(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+    await init_db()
+    try:
+        sm = get_sessionmaker()
+        assert sm is not None
+        quiet_now = datetime(2026, 12, 24, 23, 30, tzinfo=KST)
+        async with sm() as session:
+            user = AgentUser(status="ACTIVE")
+            session.add(user)
+            await session.flush()
+
+            prof = AgentProfile(
+                user_id=user.id,
+                proactive_opt_in=True,
+                briefing_enabled=True,
+                quiet_hours_enabled=True,
+                quiet_start="22:00",
+                quiet_end="07:30",
+                max_daily_proactive=3,
+            )
+            session.add(prof)
+            await session.commit()
+
+            blocked = await evaluate_nudge(session, prof, "notice:q1", ["학사"], quiet_now, is_briefing=False)
+            assert blocked.allowed is False
+            assert blocked.reason == "quiet_hours"
+
+            prof.quiet_hours_enabled = False
+            await session.commit()
+            allowed = await evaluate_nudge(session, prof, "notice:q2", ["학사"], quiet_now, is_briefing=False)
+            assert allowed.allowed is True
+            assert prof.quiet_start == "22:00"
+            assert prof.quiet_end == "07:30"
+            assert prof.to_public_dict()["quietHoursEnabled"] is False
+    finally:
+        await close_db()
