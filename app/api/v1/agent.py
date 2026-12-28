@@ -76,7 +76,9 @@ async def agent_stream(
     if x_agent_source:
         body.client_context["source"] = x_agent_source.lower()
 
-    # 에이전트 자체 JWT가 있으면 프로필·기억 요약을 주입하고 대화를 영속화(없어도 기존 INTIP 토큰 흐름 유지)
+    # 클라이언트 입력의 위조 가능한 인증 필드를 먼저 제거한 뒤, 검증된 JWT 결과만 주입한다.
+    body.client_context.pop("agentUserId", None)
+    body.client_context.pop("xAgentAuth", None)
     agent_user_id = verify_agent_jwt(x_agent_auth) or verify_agent_jwt(authorization)
     if agent_user_id:
         body.client_context["agentUserId"] = agent_user_id
@@ -108,6 +110,8 @@ async def agent_resume(
 ):
     client = resolve_client_header(x_appcenter_client, body.client)
     ctx, _ = merge_auth_context(body.client_context, auth, authorization)
+    ctx.pop("agentUserId", None)
+    ctx.pop("xAgentAuth", None)
     agent_user_id = verify_agent_jwt(x_agent_auth) or verify_agent_jwt(authorization)
     if agent_user_id:
         ctx["agentUserId"] = agent_user_id

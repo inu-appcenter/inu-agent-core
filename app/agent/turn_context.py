@@ -318,7 +318,6 @@ def _turn_has_only_errors(task: AgentTask) -> bool:
 
 _MUTATION_SIDE_EFFECT_TOOLS = frozenset({
     "schedule_agent_job",
-    "campus_seat_sniper_and_watch",
     "manage_agent_jobs",
     "manage_agent_memories",
 })

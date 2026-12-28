@@ -13,19 +13,10 @@ def _resolve_ui_component_card(data: dict) -> Optional[GenerativeCard]:
     if not isinstance(ui_comp, dict):
         return None
     ui_type = ui_comp.get("type")
-    if ui_type == "AUTH_REQUIRED":
-        raw_link = ui_comp.get("link")
-        link_obj = raw_link if isinstance(raw_link, dict) else {}
-        return ComponentCard(
-            type="AUTH_REQUIRED",
-            title=ui_comp.get("title") or "로그인이 필요한 서비스예요",
-            data=ui_comp.get("data") or {},
-            link=CardLink(label=link_obj.get("label", "로그인하기"), route=link_obj.get("route", "/login")),
-        )
-    if ui_type == "PORTAL_AUTH_REQUIRED":
-        return academic.build_portal_auth_card()
     if ui_type == "LMS_AUTH_REQUIRED":
         return academic.build_lms_auth_card()
+    if ui_type == "AUTH_REQUIRED":
+        return academic.build_portal_auth_card()
     return None
 
 
@@ -33,31 +24,10 @@ def _resolve_401_card(domain: str, data: dict, is_app: bool) -> Optional[Compone
     if not (
         data.get("status_code") == 401
         or "401" in str(data.get("error", ""))
-        or (data.get("auth_required") and data.get("auth_kind") == "intip")
+        or data.get("auth_required")
     ):
         return None
-    is_intip = (
-        domain == "INTIP"
-        or data.get("auth_kind") == "intip"
-        or "INTIP" in str(data.get("error", ""))
-        or "인팁" in str(data.get("error", ""))
-    )
-    if is_intip:
-        return ComponentCard(
-            type="AUTH_REQUIRED",
-            title="인팁 계정 로그인이 필요해요",
-            data={
-                "message": "알림·예약·빈자리 감시 기능을 사용하려면 설정 › 연동에서 인팁 계정에 로그인해 주세요.",
-                "authKind": "intip",
-            },
-            link=CardLink(label="인팁 로그인하기", route="/settings" if not is_app else "/login"),
-        )
-    return ComponentCard(
-        type="AUTH_REQUIRED",
-        title="로그인이 필요한 서비스예요",
-        data={"message": "해당 학사/강의 정보를 조회하려면 로그인이 필요합니다."},
-        link=CardLink(label="로그인하기", route="/login"),
-    )
+    return academic.build_lms_auth_card() if domain == "LMS" else academic.build_portal_auth_card()
 
 
 class CardSynthesizer:

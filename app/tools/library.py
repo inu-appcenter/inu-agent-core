@@ -87,6 +87,10 @@ class LibrarySeatTool(BaseTool):
                             "type": "string",
                             "description": "종료 시간 (HH:mm)",
                         },
+                        "only_available": {
+                            "type": "boolean",
+                            "description": "빈자리가 1석 이상 있는 열람실만 반환할지 여부 (빈자리 감시용)",
+                        },
                     },
                     "required": [],
                 },
@@ -155,10 +159,14 @@ class LibrarySeatTool(BaseTool):
                     total = seats.get("total", 0)
                     occupied = seats.get("occupied", 0)
                     available = seats.get("available", 0)
+                    if bool(arguments.get("only_available")) and available <= 0:
+                        continue
 
                     rooms.append({
                         "id": item.get("id"),
                         "name": r_name,
+                        "title": f"{r_name} (잔여 {available}/{total}석)",
+                        "url": "https://lib.inu.ac.kr",
                         "branch": (item.get("branch") or {}).get("name", "학산도서관"),
                         "isChargeable": item.get("isChargeable", True),
                         "total_seats": total,

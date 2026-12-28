@@ -17,7 +17,7 @@ INTERNAL_TOOL_RE = re.compile(
     r"|browser_(?:open|click|type|select|read|back|inspect_image)"
     r"|update_plan|request_confirmation|ask_user|discover_tools"
     r"|search_notices|search_knowledge|search_campus_web|lookup_campus_sites|read_site_guide"
-    r"|schedule_agent_job|campus_seat_sniper_and_watch|inuai_knowledge_search"
+    r"|schedule_agent_job|inuai_knowledge_search"
     r")(?![A-Za-z0-9_])"
 )
 

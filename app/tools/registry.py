@@ -14,13 +14,6 @@ from app.rules.registry import action_rule_registry
 
 from app.tools.inuchat import InuAiKnowledgeTool
 from app.tools.library import LibrarySeatTool
-from app.tools.campus_watch import CampusWatchTool
-from app.tools.notification_tools import (
-    ManageReminderTool,
-    DailyBriefTool,
-    NoticeKeywordTool,
-    MySettingsTool,
-)
 from app.tools.mcp_connector import McpConnector, McpRemoteTool
 from app.tools.campus_site_directory import CampusSiteDirectoryTool
 from app.agent.skills import ReadSiteGuideTool
@@ -95,11 +88,11 @@ class ToolRegistry:
                 if preferred in self._tools:
                     return self._tools[preferred]
         elif "reminder" in clean_name:
-            for preferred in ["action_manage_reminder", "manage_reminder"]:
+            for preferred in ["schedule_agent_job", "manage_agent_jobs"]:
                 if preferred in self._tools:
                     return self._tools[preferred]
         elif "setting" in clean_name:
-            for preferred in ["action_my_settings", "my_settings", "action_daily_brief"]:
+            for preferred in ["manage_agent_profile", "manage_agent_jobs"]:
                 if preferred in self._tools:
                     return self._tools[preferred]
         elif "council" in clean_name:
@@ -125,12 +118,9 @@ class ToolRegistry:
                 if "course" in t_name.lower():
                     return t
         elif "timetable" in clean_name:
-            for preferred in ["api_timetable", "api_getTimeTables", "api_getTodayTimeTable", "getTodayTimeTable", "timetable"]:
+            for preferred in ["action_portal_get_student_timetable", "PORTAL_GET_STUDENT_TIMETABLE"]:
                 if preferred in self._tools:
                     return self._tools[preferred]
-            for t_name, t in self._tools.items():
-                if "timetable" in t_name.lower():
-                    return t
 
         # 3. Fallback to category match only if no name matched
         for t_name, t in self._tools.items():
@@ -207,18 +197,12 @@ class ToolRegistry:
         return mcp_count + openapi_count
 
     async def initialize_all_tools(self) -> None:
-        """Initialize internal OpenAPI tools, INUChat RAG knowledge tool, Library real-time tool, Campus Watch tool, and external Client Action tools."""
+        """Initialize public OpenAPI/MCP tools, knowledge/library tools, agent self-control tools, and external Client Action tools."""
         # 1. Register InuChat Knowledge Tool
         self.register(InuAiKnowledgeTool())
         # 2. Register Library Real-time Public Seat Tool
         self.register(LibrarySeatTool())
-        # 3. Register Campus Watch / Seat Sniper Tool
-        self.register(CampusWatchTool())
-        # 4. Register Notification & Settings Tools
-        self.register(ManageReminderTool())
-        self.register(DailyBriefTool())
-        self.register(NoticeKeywordTool())
-        self.register(MySettingsTool())
+        # 3. Register Native Agent Self-Control & Job Tools
         from app.tools.agent_self_tools import (
             ManageAgentJobsTool,
             ManageAgentMemoryTool,
@@ -231,28 +215,15 @@ class ToolRegistry:
         self.register(ManageAgentJobsTool())
         from app.tools.agent_job_tool import ScheduleAgentJobTool
         self.register(ScheduleAgentJobTool())
-        # 4-1. Register INU Site Directory & Agentic Browse Tools
+        # 4. Register INU Site Directory & Agentic Browse Tools
         self.register(CampusSiteDirectoryTool())
         self.register(CampusWebFetchTool())
         self.register(CampusClientBrowseTool())
         self.register(ReadSiteGuideTool())
         # 5. Register Client Action Tools
         self.register_client_action_rules()
-        # 6. Register OpenAPI Tools
+        # 6. Register Public OpenAPI / MCP Tools
         await self.sync_inu_portal_tools()
-        # 7. 앱 API를 묶은 도구(OpenAPI 도구가 있어야 만든다)
-        self.register_app_composite_tools()
-
-    def register_app_composite_tools(self) -> int:
-        """앱 시간표 목록·상세 API가 있으면 둘을 한 번에 부르는 app_semester_timetable을 등록한다."""
-        from app.tools.app_timetable import AppSemesterTimetableTool
-
-        list_tool = self._tools.get("api_getTimeTables")
-        detail_tool = self._tools.get("api_getTimeTableDetail")
-        if list_tool is None or detail_tool is None:
-            return 0
-        self.register(AppSemesterTimetableTool(list_tool, detail_tool))
-        return 1
 
 
 tool_registry = ToolRegistry()

@@ -56,6 +56,17 @@ JOB_SAFE_NAMED_TOOLS = frozenset({
     "read_site_guide",           # 사이트 안내
     "campus_web_fetch",          # 학교 페이지 읽기(서버에서 가져옴)
     "library_reading_rooms_status",
+    "api_cafeteria",
+    "api_bus",
+    "api_weather",
+    "api_schedule",
+    "api_notice",
+    "api_directory",
+    "api_course_offerings",
+    "api_get_course_options",
+    "api_club_list",
+    "api_lost_property",
+    "api_unified_search",
 })
 # 인팁 앱 API 도구(OpenApiTool): 이름은 명세에서 자동으로 지어져 바뀔 수 있으므로 메서드+경로로 허용한다
 JOB_SAFE_ROUTES = frozenset({
@@ -267,12 +278,37 @@ def _is_error(content: str) -> bool:
     return head.startswith('{"error"') or '"error":' in head[:40]
 
 
+def is_fast_seat_watch_recipe(recipe: Recipe) -> bool:
+    """도서관 열람실 빈자리 감시처럼 1분 주기로 실행해야 하는 서버 레시피인지 판별한다."""
+    return (
+        recipe.execution_side == "SERVER"
+        and recipe.condition.type != "always"
+        and any(s.tool == "library_reading_rooms_status" for s in recipe.steps)
+    )
+
+
 def build_recipe(goal: str, steps: List[RecipeStep], condition: str = "new_items",
                  condition_question: str = "") -> Recipe:
+    allowed_conds = ("always", "new_items", "nonempty", "llm_check", "count_increase")
+    cond_type: Literal["always", "new_items", "nonempty", "llm_check", "count_increase"] = (
+        condition if condition in allowed_conds else "new_items"
+    )
     key = "url"
-    cond = RecipeCondition(type=condition if condition in ("always", "new_items", "nonempty", "llm_check") else "new_items",
-                           key=key, question=condition_question[:200])
-    return validate_recipe(Recipe(goal=goal, steps=steps, condition=cond).model_dump())
+    normalized_steps: List[RecipeStep] = []
+    has_seat_watch = False
+    for s in steps:
+        if s.tool == "library_reading_rooms_status" and cond_type != "always":
+            has_seat_watch = True
+            new_args = dict(s.args or {})
+            new_args["only_available"] = True
+            normalized_steps.append(RecipeStep(tool=s.tool, args=new_args, route=s.route))
+        else:
+            normalized_steps.append(s)
+    if has_seat_watch and cond_type in ("new_items", "nonempty"):
+        cond_type = "nonempty"
+        key = "id"
+    cond = RecipeCondition(type=cond_type, key=key, question=condition_question[:200])
+    return validate_recipe(Recipe(goal=goal, steps=normalized_steps, condition=cond).model_dump())
 
 
 def describe_condition(c: RecipeCondition) -> str:
@@ -281,6 +317,7 @@ def describe_condition(c: RecipeCondition) -> str:
         "new_items": "처음 보는 글이 있을 때만",
         "nonempty": "결과가 있을 때만",
         "llm_check": f"조건이 맞을 때만: {c.question}" if c.question else "조건이 맞을 때만",
+        "count_increase": "항목 수가 늘어났을 때만",
     }[c.type]
 
 
@@ -292,7 +329,33 @@ def describe_steps(recipe: Recipe) -> str:
         "api_getBusArrivals": "버스 도착 정보",
         "api_getWeather": "날씨",
         "api_getScheduleByMonth": "학사일정",
+        "api_cafeteria": "학식",
+        "api_bus": "버스 도착 정보",
+        "api_weather": "날씨",
+        "api_schedule": "학사일정",
+        "api_notice": "공지",
+        "api_directory": "교내 연락처",
+        "api_course_offerings": "개설 강의",
+        "api_get_course_options": "개설 강의 옵션",
+        "api_club_list": "동아리 목록",
+        "api_lost_property": "분실물",
+        "api_unified_search": "통합 검색",
         "library_reading_rooms_status": "도서관 열람실",
+        "PORTAL_GET_PROVISIONAL_GRADES": "포털 확정전 성적 조회",
+        "PORTAL_GET_SEMESTER_GRADES": "포털 학기 성적 조회",
+        "PORTAL_GET_GRADE_REPORT": "포털 성적표 조회",
+        "PORTAL_GET_COURSE_EVAL_STATUS": "포털 강의평가 현황",
+        "PORTAL_GET_GRADUATION_PROGRESS": "포털 졸업진도 조회",
+        "PORTAL_GET_SCHOLARSHIP": "포털 장학 조회",
+        "PORTAL_GET_TUITION": "포털 등록금 조회",
+        "PORTAL_GET_STUDENT_TIMETABLE": "포털 시간표 조회",
+        "PORTAL_GET_ATTENDANCE_APPEALS": "포털 출결 이의신청",
+        "PORTAL_GET_DORM_APPLICATION": "기숙사 신청 현황",
+        "PORTAL_GET_DORMITORY_STUDENT_INFO": "기숙사 사생 정보",
+        "LMS_GET_UPCOMING_ASSIGNMENTS": "이러닝 마감 과제 조회",
+        "LMS_GET_COURSES": "이러닝 수강 강좌 조회",
+        "LIB_GET_MY_SEAT": "도서관 내 좌석 조회",
+        "LIB_GET_MY_STUDY_ROOMS": "도서관 내 스터디룸 조회",
     }
     parts = []
     for s in recipe.steps:

@@ -14,23 +14,13 @@ from app.agent.state import AgentTask
 from app.tools.action_tool import ClientActionTool
 from app.tools.base import BaseTool
 
-INTIP_AUTH_TOOLS = {
-    "action_manage_reminder",
-    "action_daily_brief",
-    "action_notice_keyword",
-    "action_my_settings",
+AGENT_AUTH_TOOLS = {
     "schedule_agent_job",
-    "campus_seat_sniper_and_watch",
-    "api_action_manage_reminder",
-    "api_action_daily_brief",
-    "api_action_notice_keyword",
-    "api_action_my_settings",
-    "api_getReportList",
-    "api_action_chat_push",
-    "api_action_campus_watch",
+    "manage_agent_profile",
+    "manage_agent_memory",
+    "manage_agent_open_loops",
+    "manage_agent_jobs",
 }
-
-AGENT_OR_INTIP_AUTH_TOOLS = {"schedule_agent_job"}
 
 _FALSE_COMPLETION_RE = re.compile(
     r"(?:등록|예약|설정|추가|변경|저장|신청|반납|연장|취소|삭제|기억|메모|수정)\s*(?:했|해\s*드렸|해\s*두었|해\s*뒀|완료|되었|됐)(?!(?:는지|라면|다면|을지|할지))"
@@ -62,9 +52,9 @@ def is_safety_override_memory(text: str) -> bool:
 
 
 def tool_auth_kind(tool_name: str, tool: Optional[BaseTool] = None) -> Optional[str]:
-    """도구가 실행 전 반드시 요구하는 인증 종류('intip' | 'device' | None)."""
-    if tool_name in INTIP_AUTH_TOOLS or bool(getattr(tool, "requires_intip_auth", False)):
-        return "intip"
+    """도구가 실행 전 반드시 요구하는 인증 종류('agent' | 'device' | None)."""
+    if tool_name in AGENT_AUTH_TOOLS:
+        return "agent"
     if isinstance(tool, ClientActionTool):
         return "device"
     return None
@@ -75,29 +65,29 @@ def has_required_auth(
     tool: Optional[BaseTool],
     exec_context: Dict[str, Any],
 ) -> bool:
-    """도구 실행에 필요한 인증(인팁 토큰 또는 자체 에이전트 세션)이 충족됐는지 반환."""
-    if tool_auth_kind(tool_name, tool) != "intip":
+    """도구 실행에 필요한 자체 에이전트 인증이 충족됐는지 반환."""
+    if tool_auth_kind(tool_name, tool) != "agent":
         return True
-    if tool_name in AGENT_OR_INTIP_AUTH_TOOLS:
-        return bool(exec_context.get("auth") or exec_context.get("agent_user_id"))
-    return bool(exec_context.get("auth"))
+    if exec_context.get("agent_user_id"):
+        return True
+    raw_jwt = str(exec_context.get("x_agent_auth") or "").strip()
+    if not raw_jwt:
+        return False
+    from app.core.jwt_auth import verify_agent_jwt
+    return bool(verify_agent_jwt(raw_jwt))
 
 
-def missing_intip_auth_result(is_app: bool) -> Dict[str, Any]:
-    """인팁 계정 토큰이 없을 때 승인 카드를 띄우지 않고 돌려줄 구조화 결과."""
-    if is_app:
-        hint = "인팁 앱에서 로그인한 뒤 다시 요청해 주세요. (포털 연동과는 별개의 인팁 계정 로그인이 필요합니다.)"
-    else:
-        hint = "화면 왼쪽 [설정 › 연동 › 인팁 계정]에서 '인팁 로그인'을 완료한 뒤 다시 요청해 주세요. (포털 연동과는 별개입니다.)"
+def missing_agent_auth_result(is_app: bool = False) -> Dict[str, Any]:
+    """자체 에이전트 세션이 없을 때 승인 카드를 띄우지 않고 돌려줄 구조화 결과."""
     return {
         "ok": False,
         "executed": False,
         "error": "AUTH_REQUIRED",
-        "message": "인팁 계정 로그인이 필요합니다. (Status: 401)",
-        "hint": hint,
+        "message": "포털 계정 로그인이 필요합니다. (Status: 401)",
+        "hint": "포털 계정으로 로그인한 뒤 다시 요청해 주세요.",
         "status_code": 401,
         "auth_required": True,
-        "auth_kind": "intip",
+        "auth_kind": "agent",
     }
 
 

@@ -132,12 +132,11 @@ class ManageAgentProfileTool(BaseTool):
         self.name = "manage_agent_profile"
         self.description = (
             "챗불이 에이전트 자체의 설정을 조회하거나 변경합니다. "
-            "에이전트 브리핑 켜기/끄기(briefingEnabled), 브리핑 시각(briefingTime), "
+            "아침 브리핑(데일리 브리프) 켜기/끄기(briefingEnabled), 브리핑 시각(briefingTime), "
             "선톡 수신 동의(proactiveOptIn), 방해금지 사용 여부(quietHoursEnabled)·시간(quietStart/quietEnd), "
             "하루 최대 선톡 수(maxDailyProactive), 자율 실행 모드(autonomyLevel: confirm_all/auto_safe), "
             "관심 분야 태그(interestTags/addInterestTags/removeInterestTags), "
-            "뮤트 토픽(mutedTopics/addMutedTopics/removeMutedTopics), 학과·입학년도를 다룹니다. "
-            "INTIP 앱의 포털 데일리 브리프(action_daily_brief)와는 별개입니다."
+            "뮤트 토픽(mutedTopics/addMutedTopics/removeMutedTopics), 학과·입학년도를 다룹니다."
         )
         self.category = "AGENT_SELF"
         self.parameters_schema = {
