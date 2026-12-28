@@ -24,12 +24,29 @@ _DEDUP_COSINE_THRESHOLD = 0.92
 _ALLOWED_TYPES = {"FACT", "OPEN_INTENT", "PREFERENCE"}
 _ALLOWED_CATEGORIES = {"academic", "scholarship", "job", "dorm", "club", "general"}
 _CREDENTIAL_RE = re.compile(r"(비밀번호|password|패스워드|주민등록|계좌번호|카드번호)", re.I)
+_NOTICE_SUMMARY_RE = re.compile(
+    r"(교수님마다|개별\s*확인이\s*필요|신청\s*기간과\s*방법|홈페이지\s*공지|확인할\s*수\s*있|안내입니다|안내예요|문의해\s*주세요|모집\s*안내|일정과\s*신청\s*방법|참고하|공지사항에서)",
+    re.I,
+)
+_PERSONAL_MARKER_RE = re.compile(
+    r"(관심|지원|신청\s*예정|희망|준비|고려|전공|학과|학부|학년|학번|거주|기숙사|선호|졸업\s*예정|복수전공|부전공|취업)",
+    re.I,
+)
+_TEMPORAL_FACT_RE = re.compile(
+    r"(202\d-\d학기|202\d학년도|\b\d{1,2}/\d{1,2}\b|\d{1,2}월\s*\d{1,2}일)"
+)
+_DEFAULT_TEMPORAL_TTL_DAYS = 45
 
 _GREETING_ONLY_RE = re.compile(r"^(안녕|안녕하세요|감사|감사합니다|고마워|네|응|오키|ok|좋아|알겠어|확인)[\s.!~?]*$", re.I)
 
 _SYSTEM_PROMPT = (
-    "인천대 학생의 대화에서 나중에 맞춤 공지·알림·답변에 활용할 가치가 있는 장기 정보만 최대 2개 추출하세요.\n"
-    "단순 일회성 질문(오늘 학식, 단순 날씨 등)이나 학번·비밀번호·전화번호 같은 민감정보는 절대 추출하지 마세요.\n"
+    "인천대 학생의 대화에서 나중에 맞춤 공지·알림·답변에 활용할 가치가 있는 **학생 본인에 관한 정보**만 최대 2개 추출하세요.\n"
+    "- FACT: 학생 본인의 지속적 속성(학과, 학년, 입학년도, 복수전공, 졸업 예정, 기숙사 거주 등)만 허용합니다.\n"
+    "  에이전트 답변에 나온 공지 본문 요약, 학교 규정, 교수별 신청 기간·방법, 일반 안내는 절대 추출하지 마세요.\n"
+    "- PREFERENCE: 학생 본인의 관심 분야나 알림 선호.\n"
+    "- OPEN_INTENT: 학생이 지원·신청·참여 의사를 보인 특정 공지/프로그램 관심사(예: '2027-1학기 RISE 교과목 신청에 관심 있음'). 반드시 ttlDays(예: 45)를 설정하세요.\n"
+    "- 단순 일회성 질문(오늘 학식, 단순 날씨 등)이나 학번·비밀번호·전화번호 같은 민감정보는 절대 추출하지 마세요.\n"
+    "- 학생 본인에 관한 새 정보가 없으면 반드시 {\"memories\":[]}를 반환하세요.\n"
     '반드시 JSON만 반환하세요: {"memories":[{"factText":"간결한 한국어 한 문장(100자 이내)","memoryType":"FACT|OPEN_INTENT|PREFERENCE","category":"academic|scholarship|job|dorm|club|general","ttlDays":null}]}'
 )
 
@@ -88,8 +105,8 @@ async def extract_memories_from_turn(
         return {"created": 0, "updated": 0, "skipped": 1}
 
     safe_user = sanitize_text(user_message)[:800]
-    safe_reply = sanitize_text(assistant_reply)[:600]
-    prompt = f"학생 질문: {safe_user}\n에이전트 답변 요약: {safe_reply}"
+    safe_reply = sanitize_text(assistant_reply)[:240]
+    prompt = f"학생 질문: {safe_user}\n대화 맥락 참고(이 안의 공지·규정·일반 안내는 추출 금지): {safe_reply}"
 
     try:
         async with batch_llm_slot():
@@ -112,6 +129,8 @@ async def extract_memories_from_turn(
         fact = sanitize_text(str(raw.get("factText") or "")).strip()[:200]
         if len(fact) < 6 or _CREDENTIAL_RE.search(fact):
             continue
+        if _NOTICE_SUMMARY_RE.search(fact) and not _PERSONAL_MARKER_RE.search(fact):
+            continue
         mtype = str(raw.get("memoryType") or "FACT").upper().strip()
         if mtype not in _ALLOWED_TYPES:
             mtype = "FACT"
@@ -123,7 +142,9 @@ async def extract_memories_from_turn(
         if isinstance(ttl, (int, float)) and 1 <= int(ttl) <= 365:
             expires_at = utcnow() + timedelta(days=int(ttl))
         elif mtype == "OPEN_INTENT":
-            expires_at = utcnow() + timedelta(days=45)
+            expires_at = utcnow() + timedelta(days=_DEFAULT_TEMPORAL_TTL_DAYS)
+        elif _TEMPORAL_FACT_RE.search(fact):
+            expires_at = utcnow() + timedelta(days=_DEFAULT_TEMPORAL_TTL_DAYS)
         clean_items.append({"factText": fact, "memoryType": mtype, "category": cat, "expiresAt": expires_at})
 
     if not clean_items:
