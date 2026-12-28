@@ -136,20 +136,16 @@ def build_timetable_card(data: Optional[Any] = None, is_app: bool = True) -> Opt
         items.append(
             ListItem(
                 title="등록된 수업이 없습니다",
-                subtitle="인팁 [시간표] 탭에서 이번 학기 시간표를 추가해보세요." if is_app else "포털에 등록된 이번 학기 수강신청 내역이 없습니다.",
+                subtitle="포털에 등록된 이번 학기 수강신청 내역이 없습니다.",
                 tag="안내",
-                link="/timetable" if is_app else None,
+                link=None,
             )
         )
 
     return ListCard(
         title="🗓️ 나의 수업 시간표",
         items=items[:5],
-        footer_text=(
-            "시간표 탭에서 전체 시간표를 확인하거나 수정할 수 있습니다."
-            if is_app
-            else "수강신청 내역은 학교 포털 종합정보시스템(ERP)에서 확인할 수 있습니다."
-        ),
+        footer_text="수강신청 내역은 학교 포털 종합정보시스템(ERP)에서 확인할 수 있습니다.",
     )
 
 
