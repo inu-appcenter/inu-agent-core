@@ -363,6 +363,7 @@ class CrawlerWorker:
                     campus_map_refresh_needed = True
 
                 if (not existed_before) or index_result.changed:
+                    from app.crawler.k2web_registry import is_grad_or_ipsi_url, resolve_k2web_department
                     from app.proactive.crawler_bridge import is_proactive_candidate, is_result_notice_title
                     from app.proactive.notice_extractor import RawNotice
 
@@ -379,13 +380,24 @@ class CrawlerWorker:
                         merged_body = (extracted.body_text or "")[:4000]
                         if att_parts:
                             merged_body = (merged_body + "\n\n" + "\n\n".join(att_parts))[:7000]
+                        url_kind = is_grad_or_ipsi_url(item.canonical_url)
+                        inferred_dept = (
+                            site.site_name if site.category in ("dept", "department") else None
+                        ) or resolve_k2web_department(item.canonical_url)
+                        if site.category == "grad" or url_kind == "grad":
+                            notice_source = "grad"
+                        elif site.site_id == "family_ipsi" or url_kind == "ipsi":
+                            notice_source = "family_ipsi"
+                        else:
+                            notice_source = site.category or site.site_id
+                        notice_dept = None if notice_source in ("grad", "family_ipsi") else inferred_dept
                         new_notice_candidates.append(
                             RawNotice(
                                 title=extracted.title[:300],
                                 url=item.canonical_url[:600],
                                 body=merged_body,
-                                source=site.category or site.site_id,
-                                department=site.site_name if site.category == "department" else None,
+                                source=notice_source,
+                                department=notice_dept,
                                 content_hash=(extracted.content_hash or "")[:64],
                                 is_result_notice=is_result_notice_title(extracted.title),
                             )

@@ -31,9 +31,11 @@ from app.proactive.composer import (
     classify_delivery_tier,
     compose_morning_briefing,
     compose_notice_alert,
+    deduplicate_by_title,
     evaluate_delivery_match,
     personalize_notice_alert,
 )
+from app.proactive.crawler_bridge import _PAGINATION_TITLE_RE
 from app.proactive.notice_extractor import (
     LLMExtractFn,
     RawNotice,
@@ -45,6 +47,7 @@ from app.proactive.nudge_guard import BRIEFING_EVENT_PREFIX, KST, evaluate_nudge
 from app.proactive.open_loops import list_upcoming_open_loops, upsert_open_loop_from_notice
 from app.proactive.portal_public_feed import (
     get_recent_council_notices,
+    get_recent_portal_raw_notices,
     get_songdo_weather,
     get_today_cafeteria,
     get_upcoming_campus_schedules,
@@ -350,6 +353,16 @@ async def _load_watch_highlights(session: AsyncSession, user_id: str, now_kst: d
     return highlights
 
 
+def _is_usable_briefing_notice(notice: NoticeStructuredCache) -> bool:
+    """그누보드 목록 페이지 오수집 등 브리핑에 부적합한 캐시 행을 걸러낸다."""
+    low_url = (notice.url or "").strip().lower()
+    if "/bbs/board.php" in low_url and "wr_id=" not in low_url:
+        return False
+    if _PAGINATION_TITLE_RE.search(notice.title or ""):
+        return False
+    return True
+
+
 async def precompute_morning_briefings(
     session: AsyncSession,
     now_kst: Optional[datetime] = None,
@@ -396,8 +409,13 @@ async def precompute_morning_briefings(
     skipped: Dict[str, int] = {}
     for p in profiles:
         try:
-            matched_notices = [n for n in recent_notices if classify_delivery_tier(n, p, now) in ("immediate", "briefing")]
+            matched_notices = deduplicate_by_title([
+                n
+                for n in recent_notices
+                if _is_usable_briefing_notice(n) and classify_delivery_tier(n, p, now) in ("immediate", "briefing")
+            ])
             user_memories, open_loops = await _load_user_memories_and_loops(session, p.user_id, now)
+            open_loops = deduplicate_by_title(open_loops)
             snapshot = None
             if getattr(p, "campus_snapshot_opt_in", False):
                 snapshot = (
@@ -537,8 +555,11 @@ async def run_briefings_for_time(
     schedules_by_user: Optional[Dict[str, List[Dict[str, str]]]] = None,
     weather: Optional[str] = None,
     adapters: Optional[Dict[str, ChannelAdapter]] = None,
+    *,
+    cafeteria: Optional[str] = None,
+    llm_fn: Optional[BriefingLLMFn] = None,
 ) -> Dict[str, Any]:
-    """기존 동기 호출 및 테스트 하위 호환용 즉시 브리핑 실행기."""
+    """사전 생성 미적중/신규 가입 유저 보완 및 테스트용 브리핑 실행기 (synthesize_morning_briefing 단일 경로)."""
     now = _as_kst(now_kst)
     hhmm = now.strftime("%H:%M")
     event_key = f"{BRIEFING_EVENT_PREFIX}{now.strftime('%Y-%m-%d')}"
@@ -552,6 +573,17 @@ async def run_briefings_for_time(
             )
         )
     ).scalars().all()
+    if not profiles:
+        return {"time": hhmm, "targeted": 0, "sent": 0, "skipped": {}}
+
+    has_portal = bool((settings.INU_PORTAL_SERVER_URL or "").strip())
+    shared_weather = weather if weather is not None else (await get_songdo_weather() if has_portal else None)
+    shared_cafeteria = cafeteria if cafeteria is not None else (await get_today_cafeteria(now) if has_portal else None)
+    shared_schedules = (
+        await get_upcoming_campus_schedules(now, days_ahead=3)
+        if (schedules_by_user is None and has_portal)
+        else []
+    )
 
     since = now.astimezone(timezone.utc) - timedelta(days=2)
     recent_notices = list(
@@ -560,7 +592,7 @@ async def run_briefings_for_time(
                 select(NoticeStructuredCache)
                 .where(NoticeStructuredCache.extracted_at >= since)
                 .order_by(NoticeStructuredCache.extracted_at.desc())
-                .limit(30)
+                .limit(40)
             )
         ).scalars().all()
     )
@@ -570,38 +602,37 @@ async def run_briefings_for_time(
     skipped: Dict[str, int] = {}
     for p in profiles:
         try:
-            matched_notices = [n for n in recent_notices if classify_delivery_tier(n, p, now) in ("immediate", "briefing")]
-            user_schedules = (schedules_by_user or {}).get(p.user_id, [])
+            matched_notices = deduplicate_by_title([
+                n
+                for n in recent_notices
+                if _is_usable_briefing_notice(n) and classify_delivery_tier(n, p, now) in ("immediate", "briefing")
+            ])
+            user_schedules = (
+                schedules_by_user.get(p.user_id, [])
+                if schedules_by_user is not None
+                else shared_schedules
+            )
             user_memories, open_loops = await _load_user_memories_and_loops(session, p.user_id, now)
+            open_loops = deduplicate_by_title(open_loops)
+            snapshot = None
+            if getattr(p, "campus_snapshot_opt_in", False):
+                snapshot = (
+                    await session.execute(select(AgentCampusSnapshot).where(AgentCampusSnapshot.user_id == p.user_id))
+                ).scalar_one_or_none()
             watch_highlights = await _load_watch_highlights(session, p.user_id, now)
-            composed = compose_morning_briefing(
+            composed = await synthesize_morning_briefing(
                 p,
                 matched_notices,
                 user_schedules,
-                weather,
+                shared_weather,
                 now,
+                cafeteria=shared_cafeteria,
                 memories=user_memories,
                 open_loops=open_loops,
+                snapshot=snapshot,
+                watch_highlights=watch_highlights,
+                llm_fn=llm_fn,
             )
-            if composed is None and watch_highlights:
-                composed = ComposedProactive(
-                    title=f"{now.month}/{now.day} 아침 브리핑",
-                    body="\n".join(watch_highlights[:3]),
-                    cards=[],
-                    actions=[
-                        {"type": "PROMPT", "label": "오늘 일정 정리", "prompt": "오늘 챙겨야 할 학사 일정과 마감 정리해줘"},
-                    ],
-                    topic_tags=["BRIEFING"],
-                )
-            elif composed is not None and watch_highlights:
-                extra = "\n".join(watch_highlights[:2])
-                composed = ComposedProactive(
-                    title=composed.title,
-                    body=f"{composed.body}\n\n{extra}"[:1200],
-                    cards=composed.cards,
-                    actions=composed.actions,
-                    topic_tags=composed.topic_tags,
-                )
             if composed is None:
                 skipped["empty_briefing"] = skipped.get("empty_briefing", 0) + 1
                 continue
@@ -618,6 +649,44 @@ async def run_briefings_for_time(
             skipped["error"] = skipped.get("error", 0) + 1
 
     return {"time": hhmm, "targeted": len(profiles), "sent": sent, "skipped": skipped}
+
+
+async def poll_portal_notices(
+    session: AsyncSession,
+    now_kst: Optional[datetime] = None,
+    embedder=None,
+    limit: int = 15,
+    days: int = 4,
+) -> Dict[str, Any]:
+    """본교 대표 공지(/api/notices)를 폴링해 source='inu_main'으로 선톡 엔진에 투입한다."""
+    used_embedder = embedder
+    if used_embedder is None and (settings.CRAWLER_EMBEDDING_BASE_URL or settings.LLM_BASE_URL):
+        try:
+            from app.crawler.embedder import default_embedder
+
+            used_embedder = default_embedder()
+        except Exception as exc:
+            logger.debug(f"[PROACTIVE] portal embedder init skipped ({type(exc).__name__})")
+            used_embedder = None
+
+    notices = await get_recent_portal_raw_notices(limit=limit, days=days, now_kst=now_kst)
+    processed = 0
+    sent = 0
+    for raw in notices:
+        try:
+            res = await ingest_and_dispatch_notice(
+                session,
+                raw,
+                now_kst=now_kst,
+                llm_fn=default_llm_extract,
+                embedder=used_embedder,
+            )
+            processed += 1
+            sent += int(res.get("sent", 0))
+        except Exception as exc:
+            await session.rollback()
+            logger.warning(f"[PROACTIVE] portal notice failed ({type(exc).__name__})")
+    return {"processed": processed, "sent": sent}
 
 
 async def poll_council_notices(

@@ -8,10 +8,12 @@ from typing import Optional
 from app.core.config import settings
 from app.core.logging import logger
 from app.db.base import get_sessionmaker, is_db_enabled
+from app.proactive.briefing_synthesizer import default_briefing_llm
 from app.proactive.nudge_guard import KST
 from app.proactive.service import (
     dispatch_scheduled_messages,
     poll_council_notices,
+    poll_portal_notices,
     precompute_morning_briefings,
     run_briefings_for_time,
 )
@@ -140,18 +142,25 @@ class ProactiveScheduler:
         if pre_hour <= now.hour < 8 and not await self._is_precompute_done(now.strftime("%Y-%m-%d")):
             self._spawn_bg(self._run_precompute_bg(sm, now), name=f"precompute-{now.strftime('%Y%m%d')}")
 
-        # 3) 사전 생성 미적중/신규 가입 유저 보완 즉시 브리핑
+        # 3) 사전 생성 미적중/신규 가입 유저 보완 즉시 브리핑 (날씨·학식·스냅샷 + LLM 합성 단일 경로)
         try:
             async with sm() as session:
-                res = await run_briefings_for_time(session, now_kst=now)
+                res = await run_briefings_for_time(session, now_kst=now, llm_fn=default_briefing_llm)
                 if res.get("sent", 0) > 0:
                     logger.info(f"[PROACTIVE_SCHED] briefings {res}")
         except Exception as exc:
             logger.warning(f"[PROACTIVE_SCHED] briefing error ({type(exc).__name__})")
 
-        # 4) 매 정시: 총학생회 최신 공지 폴링 (백그라운드 태스크)
+        # 4) 매 정시: 본교 대표 공지 + 총학생회 최신 공지 폴링 (백그라운드 태스크)
         if now.minute == 5:
             async def _poll():
+                try:
+                    async with sm() as session:
+                        p_res = await poll_portal_notices(session, now_kst=now)
+                        if p_res.get("processed", 0) > 0:
+                            logger.info(f"[PROACTIVE_SCHED] portal notices {p_res}")
+                except Exception as exc:
+                    logger.warning(f"[PROACTIVE_SCHED] portal poll error ({type(exc).__name__})")
                 try:
                     async with sm() as session:
                         c_res = await poll_council_notices(session, now_kst=now)
@@ -160,7 +169,7 @@ class ProactiveScheduler:
                 except Exception as exc:
                     logger.warning(f"[PROACTIVE_SCHED] council poll error ({type(exc).__name__})")
 
-            self._spawn_bg(_poll(), name=f"council-poll-{now.strftime('%Y%m%d%H')}")
+            self._spawn_bg(_poll(), name=f"notice-poll-{now.strftime('%Y%m%d%H')}")
 
         # 5) Stage 2: D+1~D+7 활용법 드립 (14:00 KST) & 일요일 03:00 기억 통합
         if now.hour == 14 and now.minute == 0:

@@ -14,6 +14,7 @@ import httpx
 
 from app.core.config import settings
 from app.core.logging import logger
+from app.crawler.extractor import clean_notice_title
 from app.proactive.notice_extractor import RawNotice
 from app.proactive.nudge_guard import KST
 
@@ -433,3 +434,37 @@ async def get_recent_portal_notices(
     cutoff_iso = (local.date() - timedelta(days=days)).isoformat()
     filtered = [item for item in raw_items if str(item.get("createDate") or "") >= cutoff_iso]
     return filtered[:limit]
+
+
+async def get_recent_portal_raw_notices(
+    limit: int = 15,
+    days: int = 4,
+    now_kst: Optional[datetime] = None,
+    http_client: Optional[httpx.AsyncClient] = None,
+) -> List[RawNotice]:
+    """본교 대표 공지(/api/notices)를 선톡 엔진 투입용 RawNotice(source='inu_main') 리스트로 변환한다."""
+    items = await get_recent_portal_notices(limit=limit, days=days, now_kst=now_kst, http_client=http_client)
+    out: List[RawNotice] = []
+    for item in items:
+        title = clean_notice_title(str(item.get("title") or ""))[:300]
+        if not title:
+            continue
+        raw_url = str(item.get("url") or "").strip()
+        nid = str(item.get("id") or "").strip()
+        public_url = raw_url if raw_url.startswith(("https://", "http://")) else (
+            f"https://www.inu.ac.kr/bbs/inu/notice/{nid}" if nid else "https://www.inu.ac.kr/inu/index.do"
+        )
+        raw_cat = str(item.get("category") or "").strip()
+        desc = str(item.get("description") or "").strip()
+        body = f"[{raw_cat}] {desc}".strip() if (raw_cat and desc) else (desc or title)
+        out.append(
+            RawNotice(
+                title=title,
+                url=public_url[:600],
+                body=body[:4000],
+                source="inu_main",
+                department=None,
+                category=raw_cat or None,
+            )
+        )
+    return out

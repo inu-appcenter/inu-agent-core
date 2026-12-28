@@ -3,14 +3,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Tuple
+import re
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence, Tuple, TypeVar
 
 from pydantic import BaseModel, Field
 
 from app.core.anonymizer import sanitize_text
 from app.core.logging import logger
+from app.crawler.extractor import clean_notice_title
+from app.crawler.k2web_registry import is_grad_or_ipsi_url
 from app.db.models import AgentOpenLoop, AgentProfile, NoticeStructuredCache
 from app.proactive.open_loops import format_dday
+
+_T = TypeVar("_T")
+_LEADING_TAGS_RE = re.compile(r"^(?:\[[^\]]{1,20}\]\s*)+")
+_SINGLE_LEADING_TAG_RE = re.compile(r"^\[([^\]]{1,20})\]\s*")
+_GRAD_INTEREST_TAGS = frozenset({"대학원", "진학", "석사", "박사"})
+_IPSI_INTEREST_TAGS = frozenset({"입학", "입시", "편입"})
 
 KST = timezone(timedelta(hours=9))
 KnowledgeFn = Callable[[str], Awaitable[Optional[str]]]
@@ -41,6 +50,38 @@ class ComposedProactive(BaseModel):
     cards: List[Dict[str, Any]] = Field(default_factory=list)
     actions: List[Dict[str, Any]] = Field(default_factory=list)
     topic_tags: List[str] = Field(default_factory=list)
+
+
+def dedup_title_key(title: str) -> str:
+    """선행 말머리([학사], [안내] 등)와 공백을 제거한 중복 비교용 제목 키를 반환한다."""
+    cleaned = clean_notice_title(title or "")
+    stripped = _LEADING_TAGS_RE.sub("", cleaned).strip()
+    return re.sub(r"\s+", "", stripped or cleaned).lower()
+
+
+def deduplicate_by_title(items: Sequence[_T]) -> List[_T]:
+    """정규화된 제목 키 기준으로 순서를 유지하며 중복 항목을 제거한다."""
+    seen: set[str] = set()
+    out: List[_T] = []
+    for item in items:
+        key = dedup_title_key(getattr(item, "title", "") or "")
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        out.append(item)
+    return out
+
+
+def _format_notice_bullet(cat_ko: str, raw_title: str) -> str:
+    """공지 제목의 선행 말머리와 카테고리 태그 중복([학사] [학사], [학사] [안내])을 방지해 포맷한다."""
+    cleaned = clean_notice_title(sanitize_text(raw_title))
+    m = _SINGLE_LEADING_TAG_RE.match(cleaned)
+    if m:
+        body = cleaned[m.end():].strip()
+        if body:
+            return f"· [{cat_ko}] {body}"
+    return f"· [{cat_ko}] {cleaned}"
 
 
 def estimate_grade(admission_year: Optional[int], current_year: int) -> Optional[int]:
@@ -111,6 +152,17 @@ def evaluate_delivery_match(
     dept_targeted = bool(target_depts)
     cat_ko = _CATEGORY_KO.get(notice.category, "일반")
     interests = {t.strip().lower() for t in (profile.interest_tags or []) if t.strip()}
+
+    # 대학원·입시 공지는 명시적 관심 태그 또는 대화 장기 기억이 있을 때만 학부생에게 노출한다.
+    notice_source = str(getattr(notice, "source", "") or "")
+    url_kind = is_grad_or_ipsi_url(getattr(notice, "url", "") or "")
+    is_grad_notice = (notice_source == "grad") or (url_kind == "grad")
+    is_ipsi_notice = (notice_source == "family_ipsi") or (url_kind == "ipsi")
+    if is_grad_notice and not clean_memory_hint and not (_GRAD_INTEREST_TAGS & interests):
+        return DeliveryMatchDecision("ignore")
+    if is_ipsi_notice and not clean_memory_hint and not (_IPSI_INTEREST_TAGS & interests):
+        return DeliveryMatchDecision("ignore")
+
     interest_hit = (cat_ko.lower() in interests) or (notice.category.lower() in interests)
     near_deadline = False
     dday: Optional[str] = None
@@ -278,8 +330,8 @@ def compose_morning_briefing(
     open_loops: Optional[List[AgentOpenLoop]] = None,
 ) -> Optional[ComposedProactive]:
     """오늘 일정·날씨·맞춤 공지·마감 임박 항목이 모두 비어 있으면 None을 반환해 불필요한 알림을 막는다."""
-    top_notices = notices[:3]
-    top_loops = (open_loops or [])[:3]
+    top_notices = deduplicate_by_title(notices)[:3]
+    top_loops = deduplicate_by_title(open_loops or [])[:3]
     if not top_notices and not top_loops and not schedules and not (weather and weather.strip()):
         return None
 
@@ -298,16 +350,15 @@ def compose_morning_briefing(
         for lp in top_loops:
             dday = format_dday(lp.deadline_at, local)
             prefix = f"[{dday}] " if dday else ""
-            loop_lines.append(f"· {prefix}{sanitize_text(lp.title)}")
+            loop_lines.append(f"· {prefix}{clean_notice_title(sanitize_text(lp.title))}")
         if loop_lines:
             sections.append("놓치지 말아야 할 마감\n" + "\n".join(loop_lines))
     if top_notices:
-        notice_lines = [f"· [{_CATEGORY_KO.get(n.category, '일반')}] {sanitize_text(n.title)}" for n in top_notices]
+        notice_lines = [
+            _format_notice_bullet(_CATEGORY_KO.get(n.category, "일반"), n.title)
+            for n in top_notices
+        ]
         sections.append("챙겨볼 공지\n" + "\n".join(notice_lines))
-    if memories:
-        mem_hint = sanitize_text(str(memories[0]).strip())[:80]
-        if mem_hint:
-            sections.append(f"참고 메모: {mem_hint}")
 
     cards: List[Dict[str, Any]] = []
     if top_notices:
@@ -316,8 +367,8 @@ def compose_morning_briefing(
             "title": "오늘 챙겨볼 공지",
             "items": [
                 {
-                    "title": n.title,
-                    "subtitle": n.summary or "",
+                    "title": clean_notice_title(n.title),
+                    "subtitle": clean_notice_title(n.summary or ""),
                     "tag": _CATEGORY_KO.get(n.category, "일반"),
                     "link": n.url or None,
                 }
@@ -329,10 +380,11 @@ def compose_morning_briefing(
         {"type": "PROMPT", "label": "오늘 일정 자세히 보기", "prompt": "오늘 내 시간표랑 학식 알려줘"},
     ]
     if top_loops:
+        clean_lp_title = clean_notice_title(top_loops[0].title)
         actions.append({
             "type": "PROMPT",
             "label": "마감 체크리스트 확인",
-            "prompt": f"'{top_loops[0].title}' 준비물과 신청 절차 알려줘",
+            "prompt": f"'{clean_lp_title}' 준비물과 신청 절차 알려줘",
         })
 
     return ComposedProactive(
