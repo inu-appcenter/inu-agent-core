@@ -11,7 +11,21 @@ async def test_library_seat_tool_schema():
     assert tool.category == "LIBRARY"
     schema = tool.get_schema()
     assert schema["type"] == "function"
-    assert "room_name" in schema["function"]["parameters"]["properties"]
+    props = schema["function"]["parameters"]["properties"]
+    assert "room_name" in props
+    assert "room_id" in props
+    assert "only_available" in props
+    for removed in ("target", "seat_no", "date", "begin_time", "end_time"):
+        assert removed not in props
+
+
+@pytest.mark.asyncio
+async def test_library_study_rooms_guard_points_to_direct_url():
+    tool = LibrarySeatTool()
+    res = await tool.execute({"target": "STUDY_ROOMS"}, {"query": "스터디룸 예약"})
+    assert res["ok"] is False
+    assert res["link"]["route"] == "https://lib.inu.ac.kr/library-services/smuf/rooms"
+    assert "https://lib.inu.ac.kr/library-services/smuf/rooms" in res["message"]
 
 
 @pytest.mark.asyncio
