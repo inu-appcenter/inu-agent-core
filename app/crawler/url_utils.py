@@ -6,6 +6,11 @@ import re
 from typing import Iterable, Optional, Sequence
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
+from app.crawler.k2web_registry import (
+    extract_k2web_slug,
+    is_k2web_slug_owned_by_host,
+    resolve_canonical_k2web_host,
+)
 from app.db.crawl_models import CrawlSite
 
 _STRIP_QUERY_KEYS = frozenset({
@@ -16,6 +21,7 @@ _STRIP_QUERY_KEYS = frozenset({
     "from",
 })
 _STRIP_QUERY_PREFIXES = ("utm_", "srch")
+_GNUBOARD_LIST_QUERY_KEYS = frozenset({"sst", "sod", "sop", "sfl", "stx"})
 _JSESSIONID_RE = re.compile(r";jsessionid=[^/?#]*", re.IGNORECASE)
 _DOUBLE_DO_RE = re.compile(r"\.\.do\b", re.IGNORECASE)
 _MULTI_SLASH_RE = re.compile(r"/{2,}")
@@ -92,12 +98,30 @@ def canonicalize_url(raw_url: str, base_url: Optional[str] = None) -> Optional[s
     if len(path) > 1 and path.endswith("/"):
         path = path.rstrip("/")
 
+    # K2Web 공유 WAS 교차 호스트 복제 방지: site_key의 표준 소유 호스트로 재작성
+    if hostname == "inu.ac.kr" or hostname.endswith(".inu.ac.kr"):
+        slug = extract_k2web_slug(path)
+        if slug:
+            owner_host = resolve_canonical_k2web_host(slug)
+            if owner_host and owner_host != hostname:
+                hostname = owner_host
+                netloc = owner_host
+                scheme = "https"
+
+    raw_params = parse_qsl(parsed.query, keep_blank_values=False)
+    is_gnuboard = path.lower().endswith("/bbs/board.php")
+    has_wr_id = is_gnuboard and any(k.lower() == "wr_id" and v.strip() for k, v in raw_params)
+
     kept_params = []
-    for key, value in parse_qsl(parsed.query, keep_blank_values=False):
+    for key, value in raw_params:
         kl = key.lower()
         if kl == "jsessionid" or kl in _STRIP_QUERY_KEYS:
             continue
         if any(kl.startswith(prefix) for prefix in _STRIP_QUERY_PREFIXES):
+            continue
+        if is_gnuboard and kl in _GNUBOARD_LIST_QUERY_KEYS:
+            continue
+        if has_wr_id and kl == "page":
             continue
         kept_params.append((key, value))
     kept_params.sort(key=lambda kv: (kv[0], kv[1]))
@@ -158,12 +182,19 @@ def match_site(url: str, sites: Sequence[CrawlSite], *, enabled_only: bool = Tru
 
     best: Optional[CrawlSite] = None
     best_len = -1
+    k2_slug = extract_k2web_slug(path)
+    k2_owner_host = resolve_canonical_k2web_host(k2_slug) if k2_slug else None
     for site in sites:
         if enabled_only and not site.enabled:
             continue
         site_host = (site.host or "").strip().lower().rstrip(".")
         if site_host != host:
             continue
+        if k2_slug:
+            if site_host != "www.inu.ac.kr" and not is_k2web_slug_owned_by_host(k2_slug, site_host):
+                continue
+            if site_host == "www.inu.ac.kr" and k2_owner_host and k2_owner_host != "www.inu.ac.kr":
+                continue
         prefix = (site.path_prefix or "").strip().rstrip("/")
         if prefix:
             matched = path == prefix or path.startswith(prefix + "/")

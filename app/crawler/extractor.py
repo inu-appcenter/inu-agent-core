@@ -9,6 +9,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
+from app.crawler.k2web_registry import is_k2web_slug_owned_by_host
 from app.crawler.url_utils import canonicalize_url
 
 try:
@@ -27,6 +28,8 @@ _JS_REDIRECT_RE = re.compile(
 )
 _LOGIN_TEXT_RE = re.compile(r"(?:통합로그인|포털\s*로그인|로그인이\s*필요|single\s*sign[- ]?on)", re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"[ \t]+")
+_ALL_WS_RE = re.compile(r"\s+")
+_DUP_LEADING_TAG_RE = re.compile(r"^(\[[^\]]{1,20}\])\s+\1(?=\s|$)")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _BOILERPLATE_LINE_RE = re.compile(
     r"^(?:본문\s*바로가기|주메뉴\s*바로가기|바로가기\s*메뉴|즐겨찾는\s*메뉴|전체메뉴|사이트맵|TOP)$",
@@ -228,6 +231,19 @@ def strip_k2web_boilerplate(text: str) -> str:
     return _MULTI_NEWLINE_RE.sub("\n\n", "\n".join(lines)).strip()
 
 
+def clean_notice_title(title: str) -> str:
+    """제목 내부의 개행·탭·중복 공백을 한 줄로 압축하고 연속 중복 대괄호 말머리를 정리한다."""
+    if not title:
+        return ""
+    cleaned = _ALL_WS_RE.sub(" ", str(title)).strip()
+    while True:
+        updated = _DUP_LEADING_TAG_RE.sub(r"\1", cleaned)
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
 def _normalize_text(text: str) -> str:
     return strip_k2web_boilerplate(text)
 
@@ -261,11 +277,15 @@ def discover_k2web_rss_urls(html: str, base_url: str) -> List[str]:
         if site_key.lower() == "inu":
             # www.inu.ac.kr/bbs/inu/* 는 AppCenter-AI-Server 코어 RAG 담당이라 제외
             continue
+        if (host == "inu.ac.kr" or host.endswith(".inu.ac.kr")) and not is_k2web_slug_owned_by_host(site_key, host):
+            # K2Web 공유 WAS의 외래 게시판 링크는 교차 호스트 RSS로 등록하지 않는다
+            continue
         key = (site_key, board_id)
         if key in seen:
             continue
         seen.add(key)
-        urls.append(f"{scheme}://{host}/bbs/{site_key}/{board_id}/rssList.do?row=100")
+        raw_rss = f"{scheme}://{host}/bbs/{site_key}/{board_id}/rssList.do?row=100"
+        urls.append(canonicalize_url(raw_rss) or raw_rss)
         if len(urls) >= MAX_RSS_BOARDS:
             break
     return urls
@@ -280,9 +300,9 @@ def extract_page(html: str, url: str) -> ExtractedPage:
     except Exception:
         pass
 
-    raw_title = _WHITESPACE_RE.sub(" ", "".join(parser.title_parts)).strip()[:300]
-    article_title = _WHITESPACE_RE.sub(" ", "".join(parser.article_title_parts)).strip()[:300]
-    heading_list = [h.strip() for h in "".join(parser.heading_parts).split("|") if h.strip()]
+    raw_title = clean_notice_title("".join(parser.title_parts))[:300]
+    article_title = clean_notice_title("".join(parser.article_title_parts))[:300]
+    heading_list = [clean_notice_title(h) for h in "".join(parser.heading_parts).split("|") if clean_notice_title(h)]
     headings = " | ".join(heading_list)[:500]
 
     if article_title and article_title.lower() not in _GENERIC_TITLES:

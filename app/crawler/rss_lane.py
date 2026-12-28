@@ -17,6 +17,7 @@ from app.agent.notice_search import parse_rss
 from app.core.config import settings
 from app.core.logging import logger
 from app.crawler.fetcher import PoliteFetcher
+from app.crawler.k2web_registry import extract_k2web_slug, is_k2web_slug_owned_by_host
 from app.crawler.url_utils import canonicalize_url, hash_url, is_globally_denied, match_site
 from app.db.crawl_models import CrawlFrontier, CrawlRssFeed, CrawlSite
 from app.tools.campus_web_fetch import validate_inu_url
@@ -40,16 +41,21 @@ def _merge_anchor(existing: Optional[List[str]], new_anchor: str) -> List[str]:
 
 
 def normalize_rss_url(raw_url: str) -> Optional[str]:
-    """K2Web RSS URL을 row=30 기준으로 정규화한다."""
+    """K2Web RSS URL을 표준 소유 호스트 + row=30 기준으로 정규화한다."""
     if not raw_url or not isinstance(raw_url, str):
         return None
-    parsed = urlparse(raw_url.strip())
+    canon = canonicalize_url(raw_url.strip()) or raw_url.strip()
+    parsed = urlparse(canon)
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         return None
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host or "rsslist.do" not in (parsed.path or "").lower():
         return None
+    if host == "inu.ac.kr" or host.endswith(".inu.ac.kr"):
+        slug = extract_k2web_slug(parsed.path)
+        if slug and not is_k2web_slug_owned_by_host(slug, host):
+            return None
 
     params = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=False) if k.lower() != "row"]
     params.append(("row", str(RSS_FAST_ROWS)))

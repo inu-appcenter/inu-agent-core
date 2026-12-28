@@ -36,6 +36,7 @@ _LIST_URL_MARKERS = (
     "bbslist",
 )
 _K2_BBS_BOARD_ROOT_RE = re.compile(r"/bbs/[^/]+/\d+/?$")
+_PAGINATION_TITLE_RE = re.compile(r"\b\d+\s*페이지\s*\|")
 _LIST_TITLE_EXACT = frozenset({
     "게시글 리스트",
     "게시물 리스트",
@@ -79,6 +80,8 @@ def _is_list_page_title(clean_title: str) -> bool:
 def _is_list_page_url(low_url: str) -> bool:
     if any(marker in low_url for marker in _LIST_URL_MARKERS):
         return True
+    if "/bbs/board.php" in low_url and "wr_id=" not in low_url:
+        return True
     if "/bbs/" in low_url and "artclview.do" not in low_url:
         path = low_url.split("?", 1)[0].split("#", 1)[0]
         if _K2_BBS_BOARD_ROOT_RE.search(path):
@@ -95,6 +98,8 @@ def is_proactive_candidate(
     """크롤링된 신규 페이지가 선톡 엔진 분석 후보인지 가볍게 걸러낸다."""
     clean_title = (title or "").strip()
     if len(clean_title) < 4 or _is_list_page_title(clean_title):
+        return False
+    if _PAGINATION_TITLE_RE.search(clean_title):
         return False
 
     low_title = clean_title.lower()
