@@ -133,7 +133,7 @@ class ManageAgentProfileTool(BaseTool):
         self.description = (
             "챗불이 에이전트 자체의 설정을 조회하거나 변경합니다. "
             "에이전트 브리핑 켜기/끄기(briefingEnabled), 브리핑 시각(briefingTime), "
-            "선톡 수신 동의(proactiveOptIn), 방해금지 시간(quietStart/quietEnd), "
+            "선톡 수신 동의(proactiveOptIn), 방해금지 사용 여부(quietHoursEnabled)·시간(quietStart/quietEnd), "
             "하루 최대 선톡 수(maxDailyProactive), 자율 실행 모드(autonomyLevel: confirm_all/auto_safe), "
             "관심 분야 태그(interestTags/addInterestTags/removeInterestTags), "
             "뮤트 토픽(mutedTopics/addMutedTopics/removeMutedTopics), 학과·입학년도를 다룹니다. "
@@ -151,6 +151,7 @@ class ManageAgentProfileTool(BaseTool):
                 "briefingEnabled": {"type": "boolean", "description": "에이전트 브리핑 활성화 여부"},
                 "briefingTime": {"type": "string", "description": "에이전트 브리핑 시각 (HH:MM 형식, 예: '08:00')"},
                 "proactiveOptIn": {"type": "boolean", "description": "에이전트 선톡(먼저 말 걸기) 수신 동의 여부"},
+                "quietHoursEnabled": {"type": "boolean", "description": "방해금지 시간 활성화 여부"},
                 "quietStart": {"type": "string", "description": "방해금지 시작 시각 (HH:MM 형식, 예: '22:00')"},
                 "quietEnd": {"type": "string", "description": "방해금지 종료 시각 (HH:MM 형식, 예: '07:30')"},
                 "maxDailyProactive": {"type": "integer", "minimum": 0, "maximum": 5, "description": "하루 최대 선톡 횟수 (0~5)"},
@@ -228,6 +229,12 @@ class ManageAgentProfileTool(BaseTool):
                     if parsed and not profile.proactive_opt_in and profile.consented_at is None:
                         profile.consented_at = utcnow()
                     profile.proactive_opt_in = parsed
+
+                if "quietHoursEnabled" in arguments and arguments["quietHoursEnabled"] is not None:
+                    parsed = _parse_bool(arguments["quietHoursEnabled"])
+                    if parsed is None:
+                        return {"error": "quietHoursEnabled 값은 true 또는 false여야 합니다.", "persisted": False}
+                    profile.quiet_hours_enabled = parsed
 
                 if "briefingEnabled" in arguments and arguments["briefingEnabled"] is not None:
                     parsed = _parse_bool(arguments["briefingEnabled"])

@@ -54,6 +54,7 @@ class ProfileUpdateRequest(BaseModel):
     proactiveOptIn: Optional[bool] = None
     briefingEnabled: Optional[bool] = None
     briefingTime: Optional[str] = None
+    quietHoursEnabled: Optional[bool] = None
     quietStart: Optional[str] = None
     quietEnd: Optional[str] = None
     maxDailyProactive: Optional[int] = Field(default=None, ge=0, le=5)
@@ -215,6 +216,8 @@ async def update_my_profile(
         profile.briefing_enabled = body.briefingEnabled
     if body.briefingTime is not None:
         profile.briefing_time = body.briefingTime
+    if body.quietHoursEnabled is not None:
+        profile.quiet_hours_enabled = body.quietHoursEnabled
     if body.quietStart is not None:
         profile.quiet_start = body.quietStart
     if body.quietEnd is not None:

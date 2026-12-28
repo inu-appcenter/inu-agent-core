@@ -99,6 +99,7 @@ async def init_db(url: Optional[str] = None) -> bool:
             # Stage 1~3 proactive upgrade idempotent schema expansion
             for stmt in (
                 "ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS campus_snapshot_opt_in BOOLEAN NOT NULL DEFAULT FALSE",
+                "ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS quiet_hours_enabled BOOLEAN NOT NULL DEFAULT TRUE",
                 "ALTER TABLE agent_messages ADD COLUMN IF NOT EXISTS delivery_status VARCHAR(16) NOT NULL DEFAULT 'DELIVERED'",
                 "ALTER TABLE agent_messages ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMPTZ",
                 "ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS source VARCHAR(16) NOT NULL DEFAULT 'MANUAL'",

@@ -107,6 +107,7 @@ class AgentProfile(Base):
     proactive_opt_in: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     briefing_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     briefing_time: Mapped[str] = mapped_column(String(5), nullable=False, default="08:00")
+    quiet_hours_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     quiet_start: Mapped[str] = mapped_column(String(5), nullable=False, default="22:00")
     quiet_end: Mapped[str] = mapped_column(String(5), nullable=False, default="07:30")
     max_daily_proactive: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
@@ -127,6 +128,7 @@ class AgentProfile(Base):
             "proactiveOptIn": bool(self.proactive_opt_in),
             "briefingEnabled": bool(self.briefing_enabled),
             "briefingTime": self.briefing_time,
+            "quietHoursEnabled": bool(self.quiet_hours_enabled),
             "quietStart": self.quiet_start,
             "quietEnd": self.quiet_end,
             "maxDailyProactive": int(self.max_daily_proactive),
