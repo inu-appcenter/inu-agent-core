@@ -35,7 +35,7 @@ from app.proactive.composer import (
     evaluate_delivery_match,
     personalize_notice_alert,
 )
-from app.proactive.crawler_bridge import _PAGINATION_TITLE_RE
+from app.crawler.extractor import _PAGINATION_TITLE_RE
 from app.proactive.notice_extractor import (
     LLMExtractFn,
     RawNotice,

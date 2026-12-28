@@ -30,6 +30,7 @@ _LOGIN_TEXT_RE = re.compile(r"(?:통합로그인|포털\s*로그인|로그인이
 _WHITESPACE_RE = re.compile(r"[ \t]+")
 _ALL_WS_RE = re.compile(r"\s+")
 _DUP_LEADING_TAG_RE = re.compile(r"^(\[[^\]]{1,20}\])\s+\1(?=\s|$)")
+_PAGINATION_TITLE_RE = re.compile(r"\b\d+\s*페이지\s*\|")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _BOILERPLATE_LINE_RE = re.compile(
     r"^(?:본문\s*바로가기|주메뉴\s*바로가기|바로가기\s*메뉴|즐겨찾는\s*메뉴|전체메뉴|사이트맵|TOP)$",

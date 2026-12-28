@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
 from app.core.logging import logger
+from app.crawler.extractor import _PAGINATION_TITLE_RE
 from app.proactive.notice_extractor import LLMExtractFn, RawNotice, default_llm_extract
 from app.proactive.nudge_guard import KST
 from app.proactive.service import ingest_and_dispatch_notice
@@ -36,7 +37,6 @@ _LIST_URL_MARKERS = (
     "bbslist",
 )
 _K2_BBS_BOARD_ROOT_RE = re.compile(r"/bbs/[^/]+/\d+/?$")
-_PAGINATION_TITLE_RE = re.compile(r"\b\d+\s*페이지\s*\|")
 _LIST_TITLE_EXACT = frozenset({
     "게시글 리스트",
     "게시물 리스트",
