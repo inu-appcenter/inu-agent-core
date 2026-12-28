@@ -43,8 +43,11 @@ class LibrarySeatTool(BaseTool):
     def __init__(self):
         self.name = "library_reading_rooms_status"
         self.description = (
-            "인천대학교 학산도서관 열람실 실시간 잔여 좌석 현황 및 스터디룸 목록/ID를 조회합니다. "
-            "실제 좌석 배정이나 스터디룸 예약 실행은 action_lib_* 도구를 사용하세요."
+            "인천대학교 학산도서관 열람실 잔여 좌석 현황만 조회합니다(로그인 불필요). "
+            "스터디룸 조회·예약에는 이 도구를 호출하지 말고 action_lib_get_study_rooms 또는 "
+            "browser_open('https://lib.inu.ac.kr/library-services/smuf/rooms', use_device=true)를 사용하세요. "
+            "도서 검색·대출 가능 여부 확인은 browser_open('https://lib.inu.ac.kr', use_device=true)를 사용하세요. "
+            "실제 열람실 좌석 배정은 action_lib_* 도구를 사용하세요."
         )
         self.category = "LIBRARY"
         self.api_url = "https://lib.inu.ac.kr/pyxis-api/1/seat-rooms"
@@ -58,34 +61,13 @@ class LibrarySeatTool(BaseTool):
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "target": {
-                            "type": "string",
-                            "enum": ["SEATS", "STUDY_ROOMS"],
-                            "description": "수행 작업: 'SEATS'(열람실 잔여 좌석 조회), 'STUDY_ROOMS'(스터디룸 목록 조회)",
-                        },
                         "room_name": {
                             "type": "string",
-                            "description": "열람실 또는 스터디룸 명칭 (예: '제1열람실', '제1노트북실', '205호')",
-                        },
-                        "seat_no": {
-                            "type": "string",
-                            "description": "배정 희망 좌석 번호 (예: '25', '30', 'A12')",
+                            "description": "열람실 명칭 (예: '제1열람실', '제1노트북실', '힐링존')",
                         },
                         "room_id": {
                             "type": "integer",
-                            "description": "열람실 또는 스터디룸 ID (선택사항)",
-                        },
-                        "date": {
-                            "type": "string",
-                            "description": "스터디룸 이용 날짜 (YYYY-MM-DD)",
-                        },
-                        "begin_time": {
-                            "type": "string",
-                            "description": "시작 시간 (HH:mm)",
-                        },
-                        "end_time": {
-                            "type": "string",
-                            "description": "종료 시간 (HH:mm)",
+                            "description": "열람실 ID (선택사항)",
                         },
                         "only_available": {
                             "type": "boolean",
@@ -124,11 +106,11 @@ class LibrarySeatTool(BaseTool):
                 "executed": False,
                 "error": "AUTH_REQUIRED_OR_BROWSER",
                 "mode": "STUDY_ROOMS",
-                "link": {"label": "학산도서관 스터디룸", "route": "/services/library?tab=study"},
+                "link": {"label": "학산도서관 스터디룸", "route": "https://lib.inu.ac.kr/library-services/smuf/rooms"},
                 "message": (
                     "스터디룸 실시간 목록·예약 가능 시간·정원·동반자 등록 조건은 도서관 로그인이 필요합니다. "
                     "단말기 계정 연동이 되어 있으면 action_lib_get_study_rooms로 실시간 목록을 조회하거나 "
-                    "browser_open('https://lib.inu.ac.kr')으로 예약 화면을 직접 열어 확인하세요. "
+                    "browser_open('https://lib.inu.ac.kr/library-services/smuf/rooms', use_device=true)로 예약 화면을 직접 열어 확인하세요. "
                     "스터디룸 예약 신청은 방별 최소 정원과 동반자 학번 검증이 필요하므로 정형 예약 API 대신 브라우저 화면에서 진행하세요."
                 ),
             }

@@ -25,6 +25,7 @@ from app.tools.base import BaseTool
 
 SCHEDULE_AGENT_JOB = "schedule_agent_job"
 _TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+_CONTINUOUS_WATCH_RE = re.compile(r"계속|매번|반복해서|여러\s*번")
 # 예약 의도: 이런 말이 있으면 이 도구를 함께 내놓는다
 SCHEDULE_INTENT_RE = re.compile(
     r"(매일|매주|평일|주말마다|아침마다|저녁마다|날마다|\d+\s*(시|분)(에|마다)|정기적으로|주기적으로).{0,40}(알려|확인|체크|챙겨|보내)"
@@ -173,7 +174,9 @@ class ScheduleAgentJobTool(BaseTool):
             if not weekdays:
                 return {"error": "WEEKLY 반복은 weekdays(0=월..6=일)가 필요합니다."}
 
-        if arguments.get("oneShot") is not None:
+        if fast_seat_watch and not _CONTINUOUS_WATCH_RE.search(goal_text):
+            one_shot = True
+        elif arguments.get("oneShot") is not None:
             one_shot = bool(arguments.get("oneShot")) or repeat == "ONCE"
         else:
             one_shot = fast_seat_watch or repeat == "ONCE"

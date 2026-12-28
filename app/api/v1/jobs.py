@@ -15,7 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.jobs.recipe import is_fast_seat_watch_recipe, validate_recipe
-from app.agent.jobs.runner import JobRunRequest, run_job
+from app.agent.jobs.runner import JobRunRequest, humanize_goal_to_notification_title, run_job
 from app.core.anonymizer import sanitize_text
 from app.core.jwt_auth import verify_agent_jwt
 from app.core.logging import logger
@@ -311,7 +311,8 @@ async def list_device_jobs(
         watches.append(
             {
                 "id": job.id,
-                "title": job.title,
+                # 기기 감시 러너가 raw job.title(질의 원문) 대신 자연스러운 요약 제목(digest.summaryTitle)을 쓰도록 비워 둔다.
+                "title": "",
                 "goal": job.goal or job.title,
                 "recipe": job.recipe_json if isinstance(job.recipe_json, dict) else {},
                 "intervalMinutes": int(job.interval_minutes or 60),
@@ -375,7 +376,8 @@ async def report_device_job(
         job.last_digest_hash = body.digestHash[:64]
 
     if body.changed:
-        safe_title = sanitize_text((body.summaryTitle or job.title).strip())[:120]
+        raw_title = (body.summaryTitle or "").strip() or humanize_goal_to_notification_title(job.title)
+        safe_title = sanitize_text(raw_title)[:120]
         safe_body = sanitize_text((body.summaryBody or "").strip())[:300]
         job.last_triggered_at = now
         job.last_summary = (safe_title if not safe_body else f"{safe_title} · {safe_body}")[:300]
