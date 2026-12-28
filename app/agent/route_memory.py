@@ -204,6 +204,20 @@ def _overlap(a: List[str], b: List[str]) -> float:
     return len(sa & sb) / min(len(sa), len(sb))
 
 
+def _contains_deprecated_host(refs: List[str], steps: List[PlaybookStep]) -> bool:
+    from app.agent.site_map import DEPRECATED_CAMPUS_HOSTS
+
+    for ref in refs or []:
+        r_low = str(ref or "").lower()
+        if any(host in r_low for host in DEPRECATED_CAMPUS_HOSTS):
+            return True
+    for step in steps or []:
+        p_low = str(getattr(step, "url_path", "") or "").lower()
+        if any(host in p_low for host in DEPRECATED_CAMPUS_HOSTS):
+            return True
+    return False
+
+
 def format_route_hints(routes: List[RouteRecord]) -> str:
     if not routes:
         return ""
@@ -375,6 +389,8 @@ class RouteMemory:
         intent = _mask_intent(question)
         if not intent or is_trivial_followup(intent) or not refs:
             return None
+        if _contains_deprecated_host(refs, list(steps or [])):
+            return None
         embs = await get_embeddings([intent])
         vec = embs[0] if embs and embs[0] else []
         now = time.time()
@@ -455,6 +471,8 @@ class RouteMemory:
 
         scored = []
         for x in items:
+            if _contains_deprecated_host(x.refs, x.steps):
+                continue
             if tool_registry is not None and (x.refs or x.tools):
                 live_refs = []
                 for ref in x.refs:
@@ -476,6 +494,41 @@ class RouteMemory:
                 scored.append((sim, x))
         scored.sort(key=lambda t: -t[0])
         return [x for _, x in scored[:top_k]]
+
+    async def prune_stale_routes(self) -> int:
+        """폐기된 도메인이나 존재하지 않는 도구만 참조하는 경로를 삭제한다."""
+        try:
+            from app.agent.tool_selector import _hidden_legacy_tools
+            from app.tools.registry import tool_registry
+
+            hidden_tools = _hidden_legacy_tools()
+        except Exception:
+            tool_registry = None  # type: ignore[assignment]
+            hidden_tools = set()
+
+        deleted = 0
+        for rec in await self.list_all(include_expired=True):
+            stale = _contains_deprecated_host(rec.refs, rec.steps)
+            if not stale and tool_registry is not None and (rec.refs or rec.tools):
+                tool_refs = [ref.split(":", 1)[1] for ref in rec.refs if ref.startswith("tool:")]
+                live_tool_refs = [
+                    t for t in tool_refs
+                    if t not in hidden_tools and tool_registry.get_tool(t) is not None
+                ]
+                non_tool_refs = [ref for ref in rec.refs if not ref.startswith("tool:")]
+                live_tools = [
+                    t for t in rec.tools
+                    if t not in hidden_tools and tool_registry.get_tool(t) is not None
+                ]
+                if rec.refs and not non_tool_refs and tool_refs and not live_tool_refs:
+                    stale = True
+                elif not rec.refs and rec.tools and not live_tools:
+                    stale = True
+            if stale and await self.delete(rec.route_id):
+                deleted += 1
+        if deleted:
+            logger.info(f"[RouteMemory] pruned {deleted} stale routes")
+        return deleted
 
 
 route_memory = RouteMemory()
