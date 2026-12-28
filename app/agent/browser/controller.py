@@ -146,6 +146,8 @@ def _element_line(el: Dict[str, Any]) -> str:
             line += f" 외 {len(opts) - MAX_SELECT_OPTIONS_SHOWN}개"
     if kind in ("checkbox", "radio"):
         line += " (선택됨)" if el.get("checked") else " (선택 안 됨)"
+    elif el.get("selected"):
+        line += " (선택됨)"
     if el.get("disabled"):
         line += " (비활성)"
     if el.get("context"):
@@ -212,7 +214,8 @@ def _find_in_state(state: Dict[str, Any], query: str) -> str:
     q = query.strip().lower()
     text_lines = [ln for ln in str(state.get("text") or "").splitlines() if q in ln.lower()]
     els = [e for e in state.get("elements") or [] if q in str(e.get("name") or "").lower()
-           or q in str(e.get("href") or "").lower()]
+           or q in str(e.get("href") or "").lower()
+           or q in str(e.get("context") or "").lower()]
     parts = [f"[찾기: \"{query}\"] {state.get('title') or ''} ({state.get('url')})"]
     if text_lines:
         parts.append("[본문에서 찾은 줄]\n" + "\n".join(text_lines[:40]))
@@ -291,6 +294,7 @@ def mutation_reason(state: Dict[str, Any], name: str, args: Dict[str, Any]) -> O
             return None
     has_form_inputs = any(
         e.get("kind") in ("input", "textarea", "select")
+        and _form_method(state, e) != "GET"
         for e in (state.get("elements") or [])
         if not e.get("nav")
     )
@@ -302,6 +306,9 @@ def mutation_reason(state: Dict[str, Any], name: str, args: Dict[str, Any]) -> O
     ):
         return None  # 입력 폼이 없는 화면에서 예약/신청 화면으로 들어가는 진입 버튼
     if _MUTATION_RE.search(label) and not _SAFE_RE.search(label):
+        ctx = str(el.get("context") or "").strip()
+        if ctx:
+            return f"'{ctx}' 항목의 '{label}' 버튼을 누릅니다"
         return f"'{label}' 버튼을 누릅니다"
     if el.get("submit") and _form_method(state, el) == "POST" and not _SAFE_RE.search(label):
         return f"'{label or '제출'}' 버튼으로 양식을 제출합니다"
@@ -709,6 +716,8 @@ class BrowserController:
         """단말기가 돌려준 결과를 상태에 반영하고 모델에게 줄 텍스트를 만든다."""
         code = str(error_code or "").upper()
         if not success:
+            if isinstance(data, dict) and data.get("url") and isinstance(data.get("elements"), list):
+                self._set_client_page(data, op)
             if code in ("AUTH_REQUIRED", "NO_CREDENTIALS", "LOGIN_FAILED"):
                 return _err(
                     "사용자의 포털 계정 연동이 필요하거나 로그인이 실패했습니다. 사용하는 확장 프로그램이나 INTIP 앱에서 포털 계정을 연동한 뒤 다시 요청하도록 짧게 안내하세요.",
@@ -723,7 +732,6 @@ class BrowserController:
             if code == "UNSUPPORTED_ACTION":
                 return _err("사용자 단말기가 이 브라우저 조작을 지원하지 않습니다(구버전). 확장 프로그램이나 INTIP 앱을 최신 버전으로 업데이트하도록 안내하세요.")
             if code == "STALE_REF" and isinstance(data, dict) and data.get("url"):
-                self._set_client_page(data, op)
                 return format_snapshot(self.state, note="페이지가 바뀌어 요소 번호가 달라졌습니다. 아래 새 번호로 다시 시도하세요.")
             return _err(error_message or "단말기 브라우저 작업이 실패했습니다.", error_code=code or None)
 

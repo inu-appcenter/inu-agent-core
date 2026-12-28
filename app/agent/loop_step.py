@@ -3,6 +3,7 @@
 """
 from dataclasses import dataclass, field
 import json
+import re
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 
 from app.agent.browser.controller import browser_tool_schemas
@@ -41,9 +42,40 @@ class LoopState:
     retry_note: str = ""
     retried_broken_call: bool = False
     retried_decline_guard: bool = False
+    retried_action_promise: bool = False
     repeat_counts: Dict[str, int] = field(default_factory=dict)
     consecutive_browser_steps: int = 0
     route_hint_text: str = ""
+
+
+_USER_PROMPT_REQUEST_RE = re.compile(
+    r"(\?|할까요|드릴까요|알려\s*주세|알려\s*주시면|입력해\s*주세|말씀해\s*주세|선택해\s*주세|확인해\s*주세|준비해\s*주세|연동해\s*주세)"
+)
+_UNFULFILLED_PROMISE_RE = re.compile(
+    r"(잠시만\s*기다려\s*주세(?:요|용)"
+    r"|(?:다시|바로|이어서|계속|바꿔서|변경해서|이동해서|선택해서|열어서)\s*(?:다시\s*)?"
+    r"(?:찾아볼게요|확인해\s*볼게요|조회해\s*볼게요|진행할게요|시도해\s*볼게요|열어\s*볼게요|살펴볼게요|바꿔\s*볼게요))"
+)
+
+
+def is_unfulfilled_action_promise(text: str) -> bool:
+    """도구 호출 없이 다음 조작을 예고만 하고 턴을 끝내는 응답인지 판별한다."""
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    tail = " ".join(lines[-2:])[-160:]
+    if _USER_PROMPT_REQUEST_RE.search(tail):
+        return False
+    return bool(_UNFULFILLED_PROMISE_RE.search(tail))
+
+
+def _last_tool_user_in_control(task: AgentTask) -> bool:
+    for msg in reversed(task.messages):
+        if msg.get("role") == "user":
+            break
+        if msg.get("role") == "tool" and "USER_IN_CONTROL" in str(msg.get("content") or ""):
+            return True
+    return False
 
 
 async def prepare_step_inputs(
@@ -189,6 +221,21 @@ def evaluate_no_tool_safety(
     if contains_prompt_leak(cleaned, user_message=task.latest_user_message()):
         logger.warning(f"[AGENT_TASK] blocked prompt leak in task={task.task_id}")
         return False, PROMPT_LEAK_REFUSAL, [], False
+
+    if (
+        not ls.retried_action_promise
+        and not declined_pending
+        and not failed_or_blocked
+        and not _last_tool_user_in_control(task)
+        and is_unfulfilled_action_promise(cleaned)
+    ):
+        logger.warning(f"[AGENT_TASK] unfulfilled action promise in task={task.task_id}; retrying once")
+        ls.retried_action_promise = True
+        ls.retry_note = (
+            "직전 응답에서 도구를 호출하지 않고 다음 조작을 하겠다는 예고 문구만 출력해 작업이 멈췄습니다. "
+            "같은 안내 문구를 반복하지 말고, 지금 필요한 도구를 바로 호출해 작업을 이어가세요."
+        )
+        return True, cleaned, held, streamed_content
 
     return False, cleaned, held, streamed_content
 

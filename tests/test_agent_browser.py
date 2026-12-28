@@ -912,3 +912,84 @@ async def test_device_preferred_hosts_route_to_client_or_explain_block(fake_web)
     assert "보안 정책" in data["error"]
     assert not data.get("auth_required")
     assert web.requests == []
+
+
+def test_snapshot_preserves_card_header_inside_main_contents():
+    html = """
+    <html><head><title>공간</title></head><body>
+      <header class="main-header"><nav class="gnb"><a href="/home">홈</a></nav></header>
+      <div id="contents">
+        <div class="ikc-card-rooms">
+          <div class="ikc-card-header">
+            <span class="ikc-card-name">205호</span>
+            <button type="button">예약</button>
+          </div>
+        </div>
+      </div>
+    </body></html>
+    """
+    snap = parse_html(html, "https://lib.inu.ac.kr/library-services/smuf/rooms")
+    assert "205호" in snap["text"]
+    reserve = [e for e in snap["elements"] if e["name"] == "예약"]
+    assert len(reserve) == 1
+    assert not reserve[0].get("nav")
+
+
+def test_browser_read_find_matches_element_context_and_selected_flag():
+    state = {
+        "url": "https://lib.inu.ac.kr/library-services/smuf/rooms",
+        "title": "공간",
+        "backend": "client",
+        "text": "목록",
+        "elements": [
+            {"ref": "e6", "kind": "button", "name": "중앙관 스터디룸", "selected": True},
+            {"ref": "e18", "kind": "button", "name": "예약", "context": "205호"},
+        ],
+    }
+    c = BrowserController(state, BrowserCapabilities(client_actions=True), "t_find")
+    found = controller_module._find_in_state(state, "205호")
+    assert '[e18] 버튼 "예약"' in found
+    assert "(문맥: 205호)" in found
+    formatted = controller_module.format_snapshot(state)
+    assert '[e6] 버튼 "중앙관 스터디룸" (선택됨)' in formatted
+
+
+def test_apply_client_result_syncs_snapshot_attached_to_error():
+    c = BrowserController({"url": "https://lib.inu.ac.kr/old", "elements": [{"ref": "e1", "kind": "button", "name": "구버튼"}]}, BrowserCapabilities(client_actions=True), "t_err")
+    out = c.apply_client_result(
+        "click",
+        False,
+        {
+            "url": "https://lib.inu.ac.kr/new",
+            "title": "새 화면",
+            "text": "갱신됨",
+            "elements": [{"ref": "e11", "kind": "button", "name": "미팅룸"}],
+        },
+        "OP_FAILED",
+        "요소 클릭 실패",
+    )
+    assert "OP_FAILED" in out
+    assert c.state["url"] == "https://lib.inu.ac.kr/new"
+    assert c.state["elements"][0]["ref"] == "e11"
+
+
+def test_runtime_retries_once_on_unfulfilled_action_promise(monkeypatch):
+    llm = use_llm(monkeypatch, [
+        answer_step("205호는 2층에 있으니 제가 층 설정을 '2층'으로 바꿔서 다시 찾아볼게요. 잠시만 기다려 주세요!"),
+        tool_step(("browser_open", {"url": "https://starinu.inu.ac.kr/index.do"})),
+        answer_step("조회를 마쳤습니다."),
+    ])
+    events = start("205호 찾아줘", ctx=DEVICE_CTX)
+    actions = of_type(events, "ACTION_REQUIRED")
+    assert len(actions) == 1
+    assert actions[0]["action"]["request"]["body"]["op"] == "open"
+    assert len(llm.calls) == 2
+
+    # 두 번 연속 예고 문구만 출력해도 1회만 재시도하고 멈춘다 (무한루프 방지)
+    llm2 = use_llm(monkeypatch, [
+        answer_step("다시 찾아볼게요. 잠시만 기다려 주세요!"),
+        answer_step("다시 찾아볼게요. 잠시만 기다려 주세요!"),
+    ])
+    events2 = start("또 찾아줘", ctx=DEVICE_CTX)
+    assert task_status(events2) == "completed"
+    assert len(llm2.calls) == 2

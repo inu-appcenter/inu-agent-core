@@ -34,10 +34,15 @@ _TEXT_INPUT_TYPES = {"", "text", "search", "email", "number", "date", "tel", "ur
 _WS = re.compile(r"\s+")
 _VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 _BOILER_TAGS = {"nav", "header", "footer", "aside"}
-# 메뉴·머리말·꼬리말 영역으로 보이는 id/class
+_STRICT_BOILER_ATTR = re.compile(
+    r"(^|[\s_\-])(gnb|lnb|snb|tnb|allmenu|sitemap|skip|breadcrumb|family[_-]?site)([\s_\-]|$)",
+    re.I,
+)
+# 페이지 외곽 셸의 메뉴·머리말·꼬리말 영역으로 보이는 id/class (카드·모달 내부 *-header/*-footer/*-popup/*-location 제외)
 _BOILER_ATTR = re.compile(
-    r"(^|[\s_\-])(gnb|lnb|snb|tnb|nav|navi|navigation|menu|allmenu|header|footer|sitemap|skip|quick|util|family|"
-    r"breadcrumb|location|top_?menu|side_?menu|sub_?menu|mobile_?menu|banner|popup|lang)([\s_\-]|$)",
+    r"(^|[\s_\-])(gnb|lnb|snb|tnb|nav|navi|navigation|allmenu|sitemap|skip|quick([_-]?menu)?|util([_-]?menu)?|"
+    r"family([_-]?site)?|breadcrumb|(main|site|global|top|page)[_-]?header|(main|site|global|top|page)[_-]?footer|"
+    r"(top|side|sub|mobile)[_-]?menu|lang([_-]?menu)?)([\s_\-]|$)",
     re.I,
 )
 _MAIN_ATTR = re.compile(r"(^|[\s_\-])(contents?|container_?sub|sub_?content|main|article|board|bbs|view)([\s_\-]|\d|$)", re.I)
@@ -97,8 +102,9 @@ class _SnapshotParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
         self.ignore_depth = 0
-        self.tag_stack: List[Tuple[str, bool]] = []  # (tag, 이 태그가 메뉴 영역을 시작했는지)
+        self.tag_stack: List[Tuple[str, bool, bool]] = []  # (tag, 메뉴 영역 시작, 본문 영역 시작)
         self.boiler_depth = 0
+        self.main_depth = 0
         self.tr_depth = 0
         self.refresh: Optional[str] = None
         self.main_text_parts: List[str] = []
@@ -149,13 +155,23 @@ class _SnapshotParser(HTMLParser):
 
         if t not in _VOID_TAGS:
             attr_text = f"{a.get('id', '')} {a.get('class', '')}"
-            starts_boiler = (
-                t in _BOILER_TAGS or a.get("role") in ("navigation", "banner", "contentinfo")
-                or (bool(_BOILER_ATTR.search(attr_text)) and not _MAIN_ATTR.search(attr_text))
-            )
+            is_main = t in ("main", "article") or a.get("role") == "main" or bool(_MAIN_ATTR.search(attr_text))
+            if self.main_depth > 0:
+                starts_boiler = (
+                    t == "nav"
+                    or a.get("role") == "navigation"
+                    or bool(_STRICT_BOILER_ATTR.search(attr_text))
+                )
+            else:
+                starts_boiler = (
+                    t in _BOILER_TAGS or a.get("role") in ("navigation", "banner", "contentinfo")
+                    or (bool(_BOILER_ATTR.search(attr_text)) and not is_main)
+                )
+            if is_main:
+                self.main_depth += 1
             if starts_boiler:
                 self.boiler_depth += 1
-            self.tag_stack.append((t, starts_boiler))
+            self.tag_stack.append((t, starts_boiler, is_main))
 
         if t == "title":
             self.in_title = True
@@ -402,12 +418,14 @@ class _SnapshotParser(HTMLParser):
     def _pop_tag(self, t: str) -> None:
         if t in _VOID_TAGS:
             return
-        if not any(tag == t for tag, _ in self.tag_stack):
+        if not any(tag == t for tag, _, _ in self.tag_stack):
             return
         while self.tag_stack:
-            tag, boiler = self.tag_stack.pop()
+            tag, boiler, is_main = self.tag_stack.pop()
             if boiler and self.boiler_depth:
                 self.boiler_depth -= 1
+            if is_main and self.main_depth:
+                self.main_depth -= 1
             if tag == t:
                 break
 
