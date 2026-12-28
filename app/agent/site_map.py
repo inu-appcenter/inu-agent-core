@@ -30,6 +30,7 @@ HOST_CACHE_TTL_SECONDS = 60.0
 MIN_OBSERVERS_TO_VERIFY = 2
 MAX_OBSERVERS_KEPT = 5
 FAIL_DROP_THRESHOLD = 2
+DEPRECATED_CAMPUS_HOSTS = frozenset({"cyber.inu.ac.kr"})
 
 _SAFE_QUERY_KEYS = frozenset({"url", "menuId", "pgmId", "paramStart"})
 _FIXED_ERP_MENU_RE = re.compile(r"^menu=M\d{5,7}$")
@@ -70,7 +71,7 @@ def normalize_menu_url(raw_url: str) -> Optional[str]:
     except ValueError:
         return None
     host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if parsed.scheme not in ("http", "https") or not _is_inu_host(host):
+    if parsed.scheme not in ("http", "https") or not _is_inu_host(host) or host in DEPRECATED_CAMPUS_HOSTS:
         return None
     netloc = f"{host}:{parsed.port}" if parsed.port and parsed.port not in (80, 443) else host
     path = parsed.path or "/"

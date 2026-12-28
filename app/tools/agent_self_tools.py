@@ -409,11 +409,14 @@ class ManageAgentMemoryTool(BaseTool):
                     profile = await _ensure_profile(session, user_id)
                     if profile is None:
                         return {"error": "존재하지 않는 에이전트 계정입니다.", "status_code": 404}
+                    from app.proactive.memory_extractor import embed_memory_fact
+                    vec = await embed_memory_fact(fact_text)
                     mem = AgentMemory(
                         user_id=user_id,
                         fact_text=fact_text,
                         category=category,
                         source="MANUAL",
+                        embedding=vec,
                     )
                     session.add(mem)
                     await session.commit()
@@ -444,6 +447,10 @@ class ManageAgentMemoryTool(BaseTool):
                     mem.fact_text = fact_text
                     if arguments.get("category") is not None:
                         mem.category = str(arguments["category"]).strip()[:40] or "general"
+                    from app.proactive.memory_extractor import embed_memory_fact
+                    vec = await embed_memory_fact(fact_text)
+                    if vec is not None:
+                        mem.embedding = vec
                     await session.commit()
                     await session.refresh(mem)
                     return {"memory": mem.to_public_dict()}

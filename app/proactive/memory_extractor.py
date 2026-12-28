@@ -212,6 +212,32 @@ async def extract_memories_from_turn(
     return {"created": created, "updated": updated, "skipped": 0}
 
 
+async def embed_memory_fact(fact_text: str, embedder: Any = None) -> Optional[List[float]]:
+    """단일 기억 문장의 1024차원 임베딩을 계산한다. 실패 시 None을 반환해 저장을 막지 않는다."""
+    text = str(fact_text or "").strip()
+    if not text:
+        return None
+    used = embedder
+    if used is None:
+        from app.core.config import settings
+        if not (settings.CRAWLER_EMBEDDING_BASE_URL or settings.LLM_BASE_URL):
+            return None
+        try:
+            from app.crawler.embedder import default_embedder
+            used = default_embedder()
+        except Exception as exc:
+            logger.debug(f"[MEMORY_EXT] default_embedder skipped ({type(exc).__name__})")
+            return None
+    try:
+        raw_vecs = await used.embed([text])
+        vec = raw_vecs[0] if raw_vecs else None
+        if isinstance(vec, list) and len(vec) == 1024:
+            return vec
+    except Exception as exc:
+        logger.debug(f"[MEMORY_EXT] single embed skipped ({type(exc).__name__})")
+    return None
+
+
 async def consolidate_all_memories(session: AsyncSession, now_utc: Optional[datetime] = None) -> Dict[str, int]:
     """만료된 기억을 일괄 정리한다(주간 배치)."""
     ref = now_utc or utcnow()

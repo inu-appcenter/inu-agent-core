@@ -177,3 +177,89 @@ def test_openapi_books_description_disambiguated_from_library():
     assert len(tools) == 1
     assert "중고책 거래" in tools[0].description
     assert "lib.inu.ac.kr" in tools[0].description
+
+
+def test_site_map_blocks_deprecated_cyber_host():
+    from app.agent.site_map import normalize_menu_url
+
+    assert normalize_menu_url("https://cyber.inu.ac.kr/course/index.php") is None
+    assert normalize_menu_url("https://lms.inu.ac.kr/course/index.php") == "https://lms.inu.ac.kr/course/index.php"
+
+
+@pytest.mark.asyncio
+async def test_route_memory_rejects_and_prunes_deprecated_host(tmp_path, monkeypatch):
+    from app.agent import route_memory as rm_mod
+    from app.agent.route_memory import PlaybookStep, RouteMemory, RouteRecord
+
+    mem = RouteMemory(file_path=tmp_path / "routes.json")
+    mem._redis_unavailable = True
+
+    async def fake_emb(texts):
+        return [[1.0, 0.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(rm_mod, "get_embeddings", fake_emb)
+
+    # observe() ignores deprecated host
+    ignored = await mem.observe(
+        "이러닝 공지사항 확인",
+        ["browser:cyber.inu.ac.kr"],
+        ["browser_open"],
+        "t1",
+        steps=[PlaybookStep(op="open", url_path="cyber.inu.ac.kr/")],
+    )
+    assert ignored is None
+
+    # seed stale confirmed route directly and confirm search skips + prune removes
+    stale_cyber = RouteRecord(
+        route_id="rt_cyber",
+        intent_text="이러닝 공지사항 확인",
+        status="confirmed",
+        refs=["browser:cyber.inu.ac.kr"],
+        tools=["browser_open"],
+        embedding=[1.0, 0.0, 0.0],
+        expires_at=9999999999.0,
+    )
+    stale_tool = RouteRecord(
+        route_id="rt_dead_tool",
+        intent_text="삭제된 도구 호출",
+        status="confirmed",
+        refs=["tool:nonexistent_legacy_tool_xyz"],
+        tools=["nonexistent_legacy_tool_xyz"],
+        embedding=[0.0, 1.0, 0.0],
+        expires_at=9999999999.0,
+    )
+    await mem._save(stale_cyber)
+    await mem._save(stale_tool)
+
+    found = await mem.search("이러닝 공지사항 확인")
+    assert all(r.route_id != "rt_cyber" for r in found)
+
+    pruned = await mem.prune_stale_routes()
+    assert pruned >= 1
+    remaining_ids = {r.route_id for r in await mem.list_all(include_expired=True)}
+    assert "rt_cyber" not in remaining_ids
+
+
+@pytest.mark.asyncio
+async def test_embed_memory_fact_and_manual_save_wiring():
+    import inspect
+    from app.api.v1 import me as me_api
+    from app.proactive.memory_extractor import embed_memory_fact
+    from app.tools import agent_self_tools
+
+    class _GoodEmbedder:
+        async def embed(self, texts):
+            return [[0.01] * 1024 for _ in texts]
+
+    class _BadEmbedder:
+        async def embed(self, texts):
+            raise RuntimeError("boom")
+
+    vec = await embed_memory_fact("컴퓨터공학부 4학년", embedder=_GoodEmbedder())
+    assert isinstance(vec, list) and len(vec) == 1024
+    assert await embed_memory_fact("컴퓨터공학부 4학년", embedder=_BadEmbedder()) is None
+    assert await embed_memory_fact("   ", embedder=_GoodEmbedder()) is None
+
+    assert "embed_memory_fact" in inspect.getsource(agent_self_tools.ManageAgentMemoryTool.execute)
+    assert "embed_memory_fact" in inspect.getsource(me_api.create_my_memory)
+    assert "embed_memory_fact" in inspect.getsource(me_api.update_my_memory)

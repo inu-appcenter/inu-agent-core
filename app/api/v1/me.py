@@ -283,11 +283,15 @@ async def create_my_memory(
     session: AsyncSession = Depends(get_db_session),
 ) -> Dict[str, Any]:
     await _ensure_profile(session, user_id)
+    clean_fact = body.factText.strip()
+    from app.proactive.memory_extractor import embed_memory_fact
+    vec = await embed_memory_fact(clean_fact)
     mem = AgentMemory(
         user_id=user_id,
-        fact_text=body.factText.strip(),
+        fact_text=clean_fact,
         category=(body.category or "general").strip()[:40],
         expires_at=body.expiresAt,
+        embedding=vec,
     )
     session.add(mem)
     await session.commit()
@@ -309,9 +313,14 @@ async def update_my_memory(
     ).scalar_one_or_none()
     if mem is None:
         raise HTTPException(status_code=404, detail="기억을 찾을 수 없습니다.")
-    mem.fact_text = body.factText.strip()
+    clean_fact = body.factText.strip()
+    mem.fact_text = clean_fact
     if body.category is not None:
         mem.category = body.category.strip()[:40] or "general"
+    from app.proactive.memory_extractor import embed_memory_fact
+    vec = await embed_memory_fact(clean_fact)
+    if vec is not None:
+        mem.embedding = vec
     await session.commit()
     await session.refresh(mem)
     return {"memory": mem.to_public_dict()}
