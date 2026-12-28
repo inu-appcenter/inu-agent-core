@@ -242,7 +242,7 @@ def build_schedule_card(data: Optional[Any] = None) -> Optional[ListCard]:
     return ListCard(
         title="📅 인천대학교 주요 학사일정",
         items=items,
-        footer_text="인팁 앱의 [학사일정]에서 전체 일정을 월별로 확인할 수 있습니다.",
+        footer_text="인천대학교 학사일정 안내 페이지에서 전체 일정을 월별로 확인할 수 있습니다.",
         link=CardLink(label="학사일정 전체보기", route="/home/calendar"),
     )
 

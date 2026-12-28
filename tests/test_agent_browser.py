@@ -705,7 +705,7 @@ def test_no_device_message_branches_between_app_and_web():
     app_msg = app_ctrl._no_device_message()
     web_msg = web_ctrl._no_device_message()
 
-    assert "INTIP 앱을 최신 버전으로 업데이트" in app_msg
+    assert "인천대 에이전트 앱을 최신 버전으로 업데이트" in app_msg
     assert "확장 프로그램을 설치" not in app_msg
     assert "확장 프로그램을 설치" in web_msg
 

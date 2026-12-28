@@ -363,6 +363,13 @@ class OpenApiConnector:
                 if any(blk in p_lower for blk in ["/api/members", "/api/admin"]) or "getallmember" in tool_name.lower():
                     continue
 
+                if path == "/api/books" or path.startswith("/api/books/"):
+                    clean_summary += (
+                        " (주의: 교내 중고책 거래 게시판 전용입니다. "
+                        "학산도서관 소장 도서·청구기호·대출 가능 여부는 이 도구가 아니라 "
+                        "browser_open('https://lib.inu.ac.kr', use_device=true)로 검색하세요.)"
+                    )
+
                 params_schema = self._build_params_schema(op.get("parameters", []), path=path)
 
                 tool = OpenApiTool(

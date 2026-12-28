@@ -122,3 +122,58 @@ def test_parse_real_ds_enro020t1_tuition_ssv():
     assert normalized["tuitions"][0]["status"] == "완납"
     assert normalized["tuitions"][0]["paidDate"] == "2026-08-10"
     assert normalized["tuitions"][0]["paidAmount"] == "100000"
+
+
+def test_legacy_intip_copy_removed_from_browser_and_cards():
+    import inspect
+    from app.agent.browser import controller as browser_ctrl
+    from app.orchestrator.cards.academic import build_timetable_card
+    from app.orchestrator.cards.campus import build_schedule_card
+
+    src_ctrl = inspect.getsource(browser_ctrl)
+    assert "INTIP 앱" not in src_ctrl
+
+    empty_tt = build_timetable_card({"courses": []}, is_app=True)
+    assert empty_tt is not None
+    assert "인팁" not in (empty_tt.items[0].subtitle or "")
+    assert "인팁" not in (empty_tt.footer_text or "")
+    assert empty_tt.items[0].link is None
+
+    sched = build_schedule_card([{"content": "개강", "start": "2027-03-02", "end": "2027-03-02"}])
+    assert sched is not None
+    assert "인팁" not in (sched.footer_text or "")
+
+
+def test_browser_about_blank_guides_retry_open():
+    from app.agent.browser.controller import BrowserCapabilities, BrowserController
+
+    ctrl = BrowserController({}, BrowserCapabilities(client_actions=True, is_app=True), "t-blank")
+    text = ctrl.apply_client_result(
+        "open",
+        True,
+        {"url": "about:blank", "title": "", "text": "", "elements": []},
+        None,
+        None,
+    )
+    assert "about:blank" in text
+    assert "browser_open" in text
+
+
+def test_openapi_books_description_disambiguated_from_library():
+    from app.tools.openapi import OpenApiConnector
+
+    spec = {
+        "paths": {
+            "/api/books/search": {
+                "get": {
+                    "operationId": "searchBook",
+                    "summary": "책 검색",
+                    "parameters": [{"name": "query", "in": "query", "schema": {"type": "string"}}],
+                }
+            }
+        }
+    }
+    tools = OpenApiConnector().parse_spec(spec)
+    assert len(tools) == 1
+    assert "중고책 거래" in tools[0].description
+    assert "lib.inu.ac.kr" in tools[0].description
