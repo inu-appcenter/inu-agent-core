@@ -20,10 +20,12 @@ from app.agent.output_guard import (
 )
 from app.agent.policy import is_false_completion_after_decline
 from app.agent.state import AgentTask
+from app.agent.route_memory import resolve_goal_question
 from app.agent.turn_context import (
     CallOutcome,
     RunContext,
     _turn_auth_blocked,
+    _turn_has_failed_mutation,
     _turn_has_only_errors,
     _user_turn,
 )
@@ -66,9 +68,11 @@ async def prepare_step_inputs(
 
     notes = [ls.route_hint_text]
     if task.browser.get("refresh_pending"):
+        goal = resolve_goal_question(task.messages)
+        goal_line = f' 원래 사용자 요청 목표: "{goal}".' if goal else ""
         notes.append(
-            "[작업 화면] 사용자가 브라우저를 직접 조작한 뒤 돌려줬습니다. "
-            "먼저 browser_read로 현재 화면을 확인하고 이어서 진행하세요."
+            "[작업 화면] 사용자가 브라우저를 직접 조작한 뒤 돌려줬습니다."
+            f"{goal_line} 무엇을 할지 되묻지 말고 먼저 browser_read로 현재 화면을 읽은 뒤 원래 목표를 바로 이어서 진행하세요."
         )
     declined_pending = (
         task.declined_turn == _user_turn(task)
@@ -160,7 +164,11 @@ def evaluate_no_tool_safety(
 
     cleaned = _SPECIAL_TOKEN_RE.sub("", content).strip() if _SPECIAL_TOKEN_RE.search(content) else content
 
-    failed_or_blocked = _turn_auth_blocked(task) or _turn_has_only_errors(task)
+    failed_or_blocked = (
+        _turn_auth_blocked(task)
+        or _turn_has_only_errors(task)
+        or _turn_has_failed_mutation(task)
+    )
     if (declined_pending or failed_or_blocked) and is_false_completion_after_decline(cleaned):
         if not ls.retried_decline_guard:
             reason = "승인 요청이 취소" if declined_pending else "도구 실행이 실패했거나 실행되지 않"

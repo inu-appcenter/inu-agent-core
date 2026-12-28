@@ -77,4 +77,24 @@ class ReadSiteGuideTool(BaseTool):
         guides = _load()
         if site_id not in guides:
             return {"error": f"'{site_id}' 가이드가 없습니다.", "available": list(guides.keys())}
-        return {"site_id": site_id, "guide": guides[site_id]["body"][:MAX_GUIDE_CHARS]}
+        guide_text = guides[site_id]["body"][:MAX_GUIDE_CHARS]
+        try:
+            from app.agent.site_map import site_menu_map
+            from app.tools.campus_site_directory import CampusSiteDirectoryTool
+
+            query = str((context or {}).get("query") or "")
+            site_entry = next(
+                (s for s in CampusSiteDirectoryTool._load_sites() if str(s.get("site_id") or "").lower() == site_id),
+                None,
+            )
+            hosts = list(site_entry.get("allowed_hosts") or []) if site_entry else []
+            if hosts:
+                menus = await site_menu_map.lookup_menus(hosts, query=query, limit=10)
+                if menus:
+                    lines = ["", "## [자동 확인된 사이트 메뉴 직행 주소]"]
+                    for m in menus:
+                        lines.append(f"- {m['label']}: {m['url']}")
+                    guide_text = (guide_text + "\n" + "\n".join(lines))[:MAX_GUIDE_CHARS]
+        except Exception:
+            pass
+        return {"site_id": site_id, "guide": guide_text}

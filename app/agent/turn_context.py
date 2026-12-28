@@ -103,6 +103,7 @@ def build_run_context(client: str, client_context: Optional[Dict[str, Any]], que
     raw_caps = ctx.get("capabilities")
     caps = {str(c) for c in raw_caps} if isinstance(raw_caps, (list, tuple, set)) else set()
     supports_browser_actions = bool(ctx.get("browserActions")) or ("browser_action" in caps)
+    supports_browser_batch = "browser_batch" in caps
     token = _extract_token(ctx)
     raw_auto = str(ctx.get("autonomyLevel") or "confirm_all").strip().lower()
     autonomy_level = raw_auto if raw_auto in ("confirm_all", "auto_safe") else "confirm_all"
@@ -125,6 +126,7 @@ def build_run_context(client: str, client_context: Optional[Dict[str, Any]], que
             client_actions=supports_browser_actions,
             snapshot=has_runner,
             is_app=is_app,
+            browser_batch=supports_browser_batch,
         ),
         autonomy_level=autonomy_level,
     )
@@ -312,6 +314,44 @@ def _turn_has_only_errors(task: AgentTask) -> bool:
     if not tool_outputs:
         return False
     return all(_is_error_tool_output(out) for out in tool_outputs)
+
+
+_MUTATION_SIDE_EFFECT_TOOLS = frozenset({
+    "schedule_agent_job",
+    "campus_seat_sniper_and_watch",
+    "manage_agent_jobs",
+    "manage_agent_memories",
+})
+
+
+_READONLY_TOOL_PREFIXES = (
+    "get_", "list_", "search_", "view_", "check_", "lookup_", "read_",
+    "action_portal_get_", "action_lms_get_", "action_lib_get_",
+    "api_schedule", "api_notice", "api_bus", "api_weather", "api_cafeteria", "api_course_offerings",
+)
+
+
+def _turn_has_failed_mutation(task: AgentTask) -> bool:
+    """한 턴에 조회 도구가 성공했더라도 변경/예약/감시 도구 중 실패가 있으면 True."""
+    for m in reversed(task.messages):
+        if m.get("role") == "user":
+            break
+        if m.get("role") != "tool":
+            continue
+        tname = str(m.get("name") or "")
+        if tname in CONTROL_TOOL_NAMES:
+            continue
+        text = str(m.get("content") or "").strip()
+        if not text or not _is_error_tool_output(text):
+            continue
+        if tname in _MUTATION_SIDE_EFFECT_TOOLS:
+            return True
+        tl = tname.lower()
+        if tl.startswith(_READONLY_TOOL_PREFIXES):
+            continue
+        if any(k in tl for k in ("reserve", "apply", "cancel", "delete", "submit", "register", "renew", "return", "schedule_")):
+            return True
+    return False
 
 
 def should_review_answer(

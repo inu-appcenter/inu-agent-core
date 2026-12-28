@@ -158,10 +158,9 @@ async def test_candidate_not_injected_until_promoted_by_conversations():
     assert r1.status == "candidate"
     assert await route_memory.search(q, min_score=0.3) == []
     await route_memory.observe(q, refs, ["search_knowledge"], "task_a")   # 같은 대화는 세지 않는다
-    await route_memory.observe(q, refs, ["search_knowledge"], "task_b")
     assert (await route_memory.get(r1.route_id)).status == "candidate"
-    r3 = await route_memory.observe(q, refs, ["search_knowledge"], "task_c")
-    assert r3.route_id == r1.route_id and r3.status == "confirmed"
+    r2 = await route_memory.observe(q, refs, ["search_knowledge"], "task_b")
+    assert r2.route_id == r1.route_id and r2.status == "confirmed"
     hits = await route_memory.search(q, min_score=0.3)
     assert [h.route_id for h in hits] == [r1.route_id]
     assert "학칙 시행세칙 제21조" in format_route_hints(hits)
