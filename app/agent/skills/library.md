@@ -9,8 +9,9 @@
 - 스터디룸 목록·예약 가능 시간·정원·동반자 필수 여부·내 예약 내역·취소: `action_lib_get_study_rooms`, `action_lib_get_study_room_timeline`, `action_lib_get_my_study_rooms`, `action_lib_cancel_study_room`
 
 ## 스터디룸 예약 (브라우저로 실제 폼을 보고 진행)
+- 스터디룸 예약 직행 주소: https://lib.inu.ac.kr/library-services/smuf/rooms
 - 스터디룸 예약 신청은 방마다 최소 정원(`minQuota`), 동반 이용자 등록(`useCompanionRegistration`), 이용 구분이 달라 정형 API 도구로 처리하지 않는다.
-- 먼저 `action_lib_get_study_rooms` / `action_lib_get_study_room_timeline`으로 가능 시간·최소/최대 인원·동반자 필수 여부를 확인하고, 실제 신청은 단말기 브라우저(`browser_open("https://lib.inu.ac.kr")`)로 예약 화면을 열어 폼의 필수 항목(인원, 동반자 학번·성명 등)을 사용자에게 확인한 뒤 승인받아 제출한다.
+- 먼저 `action_lib_get_study_rooms` / `action_lib_get_study_room_timeline` 또는 `browser_open("https://lib.inu.ac.kr/library-services/smuf/rooms")`으로 가능 시간·최소/최대 인원·동반자 필수 여부를 확인하고, 실제 신청 폼의 날짜·시간·옵션 선택은 `browser_select` / `browser_batch`로 채운 뒤(드롭다운에 `browser_click` 금지) 최종 예약 버튼 직전에만 사용자 승인을 받아 제출한다.
 
 ## 공지사항·운영시간 안내 (로그인 불필요, 서버 브라우저로 읽힌다)
 - 공지는 search_notices(boards: ["도서관"])로 먼저 찾는다. 최근 공지 100개를 훑고 상위 글 본문까지 읽어 온다.

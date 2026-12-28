@@ -397,6 +397,10 @@ async def execute_browser_tool(
         )
         return
 
+    if rt.exec_context.get("agent_user_id"):
+        task.browser["observer_id"] = str(rt.exec_context["agent_user_id"])
+    else:
+        task.browser.pop("observer_id", None)
     controller = BrowserController(task.browser, rt.browser_caps, task.task_id)
     el = find_browser_element(task, args.get("ref"))
     trace_op = name.replace("browser_", "") if name.startswith("browser_") else name
@@ -582,6 +586,8 @@ def resolve_action_result(
     pending = task.pending
     payload = pending.payload
     if payload.get("browser_op"):
+        if rt.exec_context.get("agent_user_id") or task.task_id:
+            task.browser["observer_id"] = str(rt.exec_context.get("agent_user_id") or task.task_id)
         controller = BrowserController(task.browser, rt.browser_caps, task.task_id)
         content = controller.apply_client_result(payload["browser_op"], success, data, error_code, error_message)
         if task.browser_trace:

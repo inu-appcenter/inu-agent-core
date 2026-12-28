@@ -41,6 +41,7 @@ BROWSER_OPEN = "browser_open"
 BROWSER_CLICK = "browser_click"
 BROWSER_TYPE = "browser_type"
 BROWSER_SELECT = "browser_select"
+BROWSER_BATCH = "browser_batch"
 BROWSER_BACK = "browser_back"
 BROWSER_READ = "browser_read"
 BROWSER_INSPECT_IMAGE = "browser_inspect_image"
@@ -49,6 +50,7 @@ BROWSER_TOOL_NAMES = {
     BROWSER_CLICK,
     BROWSER_TYPE,
     BROWSER_SELECT,
+    BROWSER_BATCH,
     BROWSER_BACK,
     BROWSER_READ,
     BROWSER_INSPECT_IMAGE,
@@ -56,8 +58,10 @@ BROWSER_TOOL_NAMES = {
 
 TEXT_CHARS_IN_RESULT = 3500
 READ_PAGE_CHARS = 4000
-MAX_ELEMENT_LINES = 80
-MAX_NAV_LINES = 60
+MAX_ELEMENT_LINES = 110
+MAX_NAV_LINES = 90
+MAX_SELECT_OPTIONS_SHOWN = 30
+MAX_BATCH_STEPS = 5
 MAX_HISTORY = 15
 FETCH_TIMEOUT = 12.0
 
@@ -65,6 +69,11 @@ FETCH_TIMEOUT = 12.0
 _MUTATION_RE = re.compile(r"신청|제출|등록|저장|삭제|결제|예약|변경|수정|연장|반납|접수|확정|발급|탈퇴|승인|취소하기|신청취소|예약취소|수강|담기|send|submit|apply|delete|save", re.I)
 # 조회성 버튼 (위 단어가 섞여 있어도 안전한 것: '신청내역 조회', '수강 과목 보기' 등)
 _SAFE_RE = re.compile(r"조회|검색|보기|목록|내역|현황|더보기|닫기|이전|다음|확인하기|열기|search|view|list", re.I)
+# 입력 폼이 없는 페이지에서 메뉴·화면 진입 용도로 쓰이는 예약/신청 탭·버튼
+_ENTRY_MENU_RE = re.compile(
+    r"^(?:.*?\s)?(?:시설|공간|스터디룸|좌석|열람실|외박|비교과|상담|프로그램)\s*(?:예약|신청)(?:\s*(?:안내|현황|바로가기|메뉴|목록|하기))?$",
+    re.I,
+)
 _LOGOUT_RE = re.compile(r"로그아웃|logout|log out", re.I)
 _SEARCH_FIELD_RE = re.compile(r"search|keyword|query|srch|kwd|검색|q$", re.I)
 
@@ -85,6 +94,7 @@ class BrowserCapabilities:
     client_actions: bool = False   # 확장 v2.2+ / 최신 INTIP 앱: BROWSER_ACTION 지원
     snapshot: bool = False         # 구버전 확장/앱: BROWSER_SNAPSHOT만
     is_app: bool = False
+    browser_batch: bool = False    # inu-action-core 2.6.0+: op="batch" 지원
 
 
 @dataclass
@@ -131,36 +141,42 @@ def _element_line(el: Dict[str, Any]) -> str:
         opts = el.get("options") or []
         cur = el.get("value")
         cur_text = next((o.get("text") for o in opts if o.get("value") == cur), cur)
-        line += f" 현재=\"{cur_text}\" 보기: " + ", ".join(str(o.get("text")) for o in opts[:12])
-        if len(opts) > 12:
-            line += f" 외 {len(opts) - 12}개"
+        line += f" 현재=\"{cur_text}\" 보기: " + ", ".join(str(o.get("text")) for o in opts[:MAX_SELECT_OPTIONS_SHOWN])
+        if len(opts) > MAX_SELECT_OPTIONS_SHOWN:
+            line += f" 외 {len(opts) - MAX_SELECT_OPTIONS_SHOWN}개"
     if kind in ("checkbox", "radio"):
         line += " (선택됨)" if el.get("checked") else " (선택 안 됨)"
     if el.get("disabled"):
         line += " (비활성)"
+    if el.get("context"):
+        line += f" (문맥: {str(el['context'])[:40]})"
     return line
 
 
 def format_snapshot(state: Dict[str, Any], note: str = "") -> str:
-    parts: List[str] = []
+    head_parts: List[str] = []
     if note:
-        parts.append(f"※ {note}")
-    parts.append(f"[현재 페이지] {state.get('title') or '(제목 없음)'}\nURL: {state.get('url')}")
+        head_parts.append(f"※ {note}")
+    head_parts.append(f"[현재 페이지] {state.get('title') or '(제목 없음)'}\nURL: {state.get('url')}")
     dialogs = state.get("dialogs") or []
     if dialogs:
-        parts.append("[페이지 알림창]\n" + "\n".join(f"- {d}" for d in dialogs[-5:]))
+        head_parts.append("[페이지 알림창]\n" + "\n".join(f"- {d}" for d in dialogs[-5:]))
     text = str(state.get("text") or "")
     if text:
         body = text[:TEXT_CHARS_IN_RESULT]
         more = len(text) - len(body)
         if more > 0:
             body += f"\n…(본문 {more}자 더 있음: browser_read로 이어 읽거나 find로 찾기)"
-        parts.append(f"[본문]\n{body}")
+        head_parts.append(f"[본문]\n{body}")
     else:
-        parts.append("[본문] (텍스트 없음)")
+        head_parts.append("[본문] (텍스트 없음)")
     if state.get("footer"):
-        parts.append(f"[페이지 하단 주소·연락처] {state['footer']}")
+        head_parts.append(f"[페이지 하단 주소·연락처] {state['footer']}")
 
+    # 날짜 주석(요일·오늘 기준 거리)은 본문/알림창에만 적용해 <select> 보기와 버튼 이름 원문을 보존한다.
+    formatted = annotate_dates(sanitize_text("\n\n".join(head_parts)))
+
+    el_parts: List[str] = []
     elements = state.get("elements") or []
     main_els = [e for e in elements if not e.get("nav")]
     nav_els = [e for e in elements if e.get("nav")]
@@ -169,15 +185,17 @@ def format_snapshot(state: Dict[str, Any], note: str = "") -> str:
         lines = [_element_line(e) for e in shown]
         if len(main_els) > len(shown):
             lines.append(f"…본문 요소 {len(main_els) - len(shown)}개 더 있음 (browser_read의 find로 이름 검색)")
-        parts.append("[조작 가능한 요소]\n" + "\n".join(lines))
+        el_parts.append("[조작 가능한 요소]\n" + "\n".join(lines))
     if nav_els:
         budget = MAX_NAV_LINES if main_els else MAX_ELEMENT_LINES
         compact = ", ".join(f"[{e.get('ref')}] {str(e.get('name') or '')[:20]}" for e in nav_els[:budget])
         more = f" …외 {len(nav_els) - budget}개 (find로 검색)" if len(nav_els) > budget else ""
-        parts.append(f"[사이트 메뉴]\n{compact}{more}")
+        el_parts.append(f"[사이트 메뉴]\n{compact}{more}")
     if state.get("backend") == "snapshot":
-        parts.append("(이 환경에서는 링크 이동만 가능합니다. 버튼·입력 조작은 지원되지 않습니다.)")
-    formatted = annotate_dates(sanitize_text("\n\n".join(parts)))  # 날짜에 실제 요일·오늘 기준 거리를 붙인다
+        el_parts.append("(이 환경에서는 링크 이동만 가능합니다. 버튼·입력 조작은 지원되지 않습니다.)")
+    if el_parts:
+        formatted += "\n\n" + sanitize_text("\n\n".join(el_parts))
+
     images = state.get("images") or []
     if images and len(text.strip()) < 250:
         # 이미지 URL 안의 날짜 숫자(예: 20261224.jpg)가 학번 마스킹되지 않도록 sanitize_text 뒤에 붙인다.
@@ -268,6 +286,21 @@ def mutation_reason(state: Dict[str, Any], name: str, args: Dict[str, Any]) -> O
         return None  # 일반 링크 이동
     if el.get("nav"):
         return None  # 사이트 메뉴 이동(등록/출석인정신청 등)은 화면 열기용이므로 승인 불필요
+    if el.get("role") in ("tab", "menuitem") and not el.get("submit"):
+        if not re.search(r"확정|제출|완료|취소|삭제", label):
+            return None
+    has_form_inputs = any(
+        e.get("kind") in ("input", "textarea", "select")
+        for e in (state.get("elements") or [])
+        if not e.get("nav")
+    )
+    if (
+        not has_form_inputs
+        and not el.get("submit")
+        and _ENTRY_MENU_RE.match(label.strip())
+        and not re.search(r"확정|제출|완료|취소|삭제", label)
+    ):
+        return None  # 입력 폼이 없는 화면에서 예약/신청 화면으로 들어가는 진입 버튼
     if _MUTATION_RE.search(label) and not _SAFE_RE.search(label):
         return f"'{label}' 버튼을 누릅니다"
     if el.get("submit") and _form_method(state, el) == "POST" and not _SAFE_RE.search(label):
@@ -360,6 +393,8 @@ class BrowserController:
             return BrowserResult(content=_err("열려 있는 페이지가 없습니다. 먼저 browser_open으로 페이지를 여세요."))
         if name == BROWSER_BACK:
             return await self._back()
+        if name == BROWSER_BATCH:
+            return await self._run_batch(args, approved=approved)
 
         el = _element(self.state, args.get("ref"))
         if el is None:
@@ -503,6 +538,8 @@ class BrowserController:
                 return {"url": final_url, "server_blocked": True, "title": "", "text": "", "elements": [], "forms": []}, ""
             return {"url": final_url, "login_wall": True, "title": "", "text": "", "elements": [], "forms": []}, ""
         if status_code >= 400:
+            if status_code == 404:
+                self._schedule_url_failure(final_url)
             return {}, f"페이지 응답 오류 (HTTP {status_code})"
         ctype = resp_headers.get("content-type", "")
         json_snap = _json_snapshot(raw, final_url)
@@ -632,7 +669,7 @@ class BrowserController:
     def _client_action(self, op: str, args: Dict[str, Any], approved: bool = False) -> BrowserResult:
         url = str(args.get("url") or self.state.get("url") or "")
         body: Dict[str, Any] = {"op": op, "tabKey": self.task_id, "currentUrl": self.state.get("url")}
-        for key in ("ref", "text", "value", "submit"):
+        for key in ("ref", "text", "value", "submit", "steps"):
             if key in args and args[key] is not None:
                 body[key] = args[key]
         # 단말기 작업 화면의 강조 표시 문구용 요소 이름(개인정보는 스냅샷 단계에서 이미 가려짐)
@@ -716,9 +753,105 @@ class BrowserController:
             )
         elif op == "open_escalated":
             note = "서버에서 할 수 없는 조작이라 사용자 단말기 브라우저로 같은 페이지를 다시 열었습니다. 요소 번호가 바뀌었으니 아래 번호로 다시 시도하세요."
+        elif op == "batch" and isinstance(data.get("batch"), dict):
+            b = data["batch"]
+            done = int(b.get("completedSteps") or 0)
+            total = int(b.get("totalSteps") or 0)
+            if b.get("errorMessage"):
+                note = f"연속 조작 {done}/{total}단계 실행 후 중단됨 ({b.get('errorCode') or 'ERROR'}): {b.get('errorMessage')}"
+            elif b.get("stoppedReason"):
+                note = f"연속 조작 {done}/{total}단계 실행 후 화면 변화({b.get('stoppedReason')})로 멈췄습니다. 현재 화면을 확인하세요."
+            else:
+                note = f"연속 조작 {done}/{total}단계를 마쳤습니다."
         elif data.get("navigated") is False and op in ("click", "type", "select"):
             note = "페이지 주소는 그대로입니다. 화면 내용이 바뀌었는지 본문을 확인하세요."
+        if "/not-found" in url_now.lower() or "페이지를 찾을 수 없습니다" in str(data.get("title") or ""):
+            self._schedule_url_failure(url_now)
         return format_snapshot(self.state, note=note)
+
+    async def _run_batch(self, args: Dict[str, Any], approved: bool = False) -> BrowserResult:
+        raw_steps = args.get("steps")
+        if not isinstance(raw_steps, list) or not raw_steps:
+            return BrowserResult(content=_err("steps 배열에 1~5개 조작 단계를 넣어 주세요."))
+        normalized: List[Dict[str, Any]] = []
+        for idx, raw in enumerate(raw_steps[:MAX_BATCH_STEPS]):
+            if not isinstance(raw, dict):
+                return BrowserResult(content=_err(f"{idx + 1}번째 배치 단계 형식이 올바르지 않습니다."))
+            sop = str(raw.get("op") or "").strip().lower()
+            if sop.startswith("browser_"):
+                sop = sop[len("browser_"):]
+            if sop not in ("click", "type", "select"):
+                return BrowserResult(content=_err(f"배치에서 지원하지 않는 op입니다: {sop}"))
+            el = _element(self.state, raw.get("ref"))
+            if el is None:
+                return BrowserResult(content=_err(f"현재 페이지에 '{raw.get('ref')}' 요소가 없습니다."))
+            label = str(el.get("name") or "")
+            if sop == "click" and _LOGOUT_RE.search(label):
+                return BrowserResult(content=_err("로그아웃은 누를 수 없습니다."))
+            if sop == "type" and el.get("kind") == "password":
+                return BrowserResult(content=_err("비밀번호 칸에는 입력할 수 없습니다."))
+            step_args: Dict[str, Any] = {
+                "op": sop,
+                "ref": str(el.get("ref") or _normalize_ref(raw.get("ref"))),
+                "label": label[:40],
+            }
+            if sop == "type":
+                step_args["text"] = str(raw.get("text") or "")
+                step_args["submit"] = bool(raw.get("submit"))
+            elif sop == "select":
+                step_args["value"] = str(raw.get("value") or "")
+            if not approved or idx > 0:
+                reason = mutation_reason(self.state, f"browser_{sop}", step_args)
+                if reason:
+                    if idx == 0:
+                        return BrowserResult(confirmation=confirmation_for(self.state, f"browser_{sop}", step_args, reason))
+                    break  # 승인 필요한 단계 직전까지만 먼저 실행하고 새 스냅샷 반환
+            elif approved and idx == 0:
+                step_args["approved"] = True
+            normalized.append(step_args)
+
+        if not normalized:
+            return BrowserResult(content=_err("실행할 배치 단계가 없습니다."))
+
+        backend = self.state.get("backend")
+        if backend == "client":
+            if self.caps.browser_batch:
+                return self._client_action("batch", {"steps": normalized}, approved=approved)
+            first = normalized[0]
+            return self._client_action(first["op"], first, approved=approved)
+
+        # 서버 백엔드에서는 비이동 입력/선택을 순차 적용하고 오류·클릭·제출에서 즉시 멈춘다
+        last_res: Optional[BrowserResult] = None
+        completed = 0
+        for step in normalized:
+            el = _element(self.state, step["ref"])
+            if el is None:
+                break
+            last_res = await self._server_interact(f"browser_{step['op']}", step, el)
+            if last_res.content:
+                try:
+                    parsed = json.loads(last_res.content)
+                    if isinstance(parsed, dict) and parsed.get("error"):
+                        return last_res
+                except (TypeError, ValueError):
+                    pass
+            completed += 1
+            if step["op"] == "click" or step.get("submit"):
+                return last_res
+        return BrowserResult(content=format_snapshot(self.state, note=f"연속 조작 {completed}단계를 반영했습니다."))
+
+    def _schedule_url_failure(self, url: str) -> None:
+        if not url:
+            return
+        try:
+            from app.agent.site_map import site_menu_map
+
+            loop = asyncio.get_running_loop()
+            loop.create_task(site_menu_map.record_url_failure(url))
+        except RuntimeError:
+            pass
+        except Exception as exc:
+            logger.debug(f"[BROWSER] site_map failure record skipped: {exc}")
 
     # ---------------------------------------------------------------- state
     def _set_page(self, snap: Dict[str, Any], backend: str) -> None:
@@ -749,16 +882,27 @@ class BrowserController:
             if isinstance(el, dict) and el.get("ref"):
                 elements.append({k: el[k] for k in (
                     "ref", "kind", "name", "href", "value", "options", "checked", "submit",
-                    "formMethod", "field", "disabled", "js", "form", "nav",
+                    "formMethod", "field", "disabled", "js", "form", "nav", "context", "role",
                 ) if k in el})
+        page_url = str(data.get("url") or self.state.get("url") or "")
         self._set_page({
-            "url": str(data.get("url") or self.state.get("url") or ""),
+            "url": page_url,
             "title": str(data.get("title") or ""),
             "text": str(data.get("text") or "")[:30000],
             "elements": elements[:400],
             "forms": [],
             "dialogs": [str(d)[:200] for d in data.get("dialogs") or []][:10],
         }, backend="client")
+        try:
+            from app.agent.site_map import site_menu_map
+
+            loop = asyncio.get_running_loop()
+            obs = str(self.state.get("observer_id") or "")
+            loop.create_task(site_menu_map.ingest_snapshot_menus(page_url, elements, observer_seed=obs))
+        except RuntimeError:
+            pass
+        except Exception as exc:
+            logger.debug(f"[BROWSER] site_map ingest skipped: {exc}")
 
     def _read(self, args: Dict[str, Any]) -> str:
         if not self.state.get("url"):
@@ -857,9 +1001,29 @@ def browser_tool_schemas() -> List[Dict[str, Any]]:
             "submit": {"type": "boolean", "description": "입력 후 바로 검색/제출할지 여부"}},
            ["ref", "text"]),
         fn(BROWSER_SELECT,
-           "현재 페이지의 선택 상자(드롭다운)에서 보기를 고릅니다.",
+           "현재 페이지의 선택 상자(드롭다운)에서 보기를 고릅니다. 드롭다운에는 browser_click 대신 반드시 이 도구를 쓰세요.",
            {"ref": ref, "value": {"type": "string", "description": "고를 보기의 글자 또는 값"}},
            ["ref", "value"]),
+        fn(BROWSER_BATCH,
+           "현재 페이지에서 여러 개의 입력·선택(select, type, click)을 한 번에 순서대로 실행합니다(최대 5개). "
+           "날짜·시간·인원 선택처럼 한 화면의 폼 채우기는 한 번의 browser_batch로 묶어 호출하세요. "
+           "최종 예약·제출 버튼은 승인 전 자동으로 그 직전에서 멈춥니다.",
+           {"steps": {
+               "type": "array",
+               "maxItems": MAX_BATCH_STEPS,
+               "items": {
+                   "type": "object",
+                   "properties": {
+                       "op": {"type": "string", "enum": ["select", "type", "click"]},
+                       "ref": ref,
+                       "text": {"type": "string"},
+                       "value": {"type": "string"},
+                       "submit": {"type": "boolean"},
+                   },
+                   "required": ["op", "ref"],
+               },
+           }},
+           ["steps"]),
         fn(BROWSER_BACK, "브라우저에서 이전 페이지로 돌아갑니다.", {}, []),
         fn(BROWSER_READ,
            "현재 페이지 본문을 더 읽거나(offset), 본문과 요소에서 단어를 찾습니다(find). 페이지가 길어 스냅샷에서 잘렸을 때 씁니다.",

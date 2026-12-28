@@ -83,15 +83,46 @@ class PlaybookStep(BaseModel):
 from app.agent.episodes import Signal, episode_store
 
 ROUTE_REDIS_KEY = "inu_agent:routes"
+ROUTE_VERSION_KEY = "inu_agent:routes:ver"
 DEFAULT_ROUTE_FILE = Path(__file__).resolve().parents[2] / "data" / "routes.json"
 MAX_ROUTES = 1000
 MERGE_SIMILARITY = 0.86       # 같은 의도로 볼 질문 유사도(근거 경로도 겹쳐야 합친다)
 MIN_REF_OVERLAP = 0.5         # 합칠 때 근거 경로가 이만큼 겹쳐야 한다
 SEARCH_SIMILARITY = 0.78      # 힌트로 꺼낼 질문 유사도
-PROMOTE_CONVERSATIONS = 3     # 부정 신호 없이 이만큼 서로 다른 대화에서 쓰이면 확정
+PROMOTE_CONVERSATIONS = 2     # 부정 신호 없이 이만큼 서로 다른 대화에서 쓰이면 확정
 DROP_FAILS = 2                # 실패가 이 이상이고 성공보다 많으면 지운다
 STABLE_TTL_DAYS = 365
 MAX_CONVERSATIONS_KEPT = 20
+MEM_CACHE_TTL_SECONDS = 30.0
+
+_TRIVIAL_FOLLOWUP_RE = re.compile(
+    r"^(?:응|네|예|그래|좋아|ㅇㅇ|ㄱㄱ|오케이|ok|okay|yes|확인|보여줘|했어|알려줘|계속|이어서|진행해|해줘|다음|고마워|감사|다음엔\s*헤매지마|직접\s*조작을\s*마쳤어요.*)$",
+    re.I,
+)
+
+
+def is_trivial_followup(text: str) -> bool:
+    """'응', '했어', '보여줘' 같은 추임새·제어 단문인지 판별한다."""
+    cleaned = re.sub(r"[.!?~…\s]+", "", str(text or ""))
+    if len(cleaned) <= 1:
+        return True
+    stripped = str(text or "").strip().rstrip(".!?~… ")
+    if _TRIVIAL_FOLLOWUP_RE.match(stripped):
+        return True
+    return False
+
+
+def resolve_goal_question(messages: List[Dict[str, Any]]) -> str:
+    """대화 이력에서 추임새를 거슬러 올라가 가장 최근의 실질 목표 질문을 돌려준다."""
+    user_texts = [
+        str(m.get("content") or "").strip()
+        for m in messages
+        if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
+    ]
+    for text in reversed(user_texts):
+        if text and not is_trivial_followup(text):
+            return text
+    return ""
 
 POSITIVE = {"feedback_up", "judge_pass", "eval_pass"}
 NEGATIVE = {"feedback_down", "correction", "rephrase", "loop_guard", "judge_fail", "eval_fail"}
@@ -196,6 +227,9 @@ class RouteMemory:
         self._file_path = file_path or DEFAULT_ROUTE_FILE
         self._cache: Optional[Dict[str, RouteRecord]] = None
         self._cache_mtime: float = 0.0
+        self._mem_items: Optional[List[RouteRecord]] = None
+        self._mem_ver: Optional[str] = None
+        self._mem_ts: float = 0.0
 
     # ---------------------------------------------------------------- 저장
     async def _get_redis(self) -> Optional[aioredis.Redis]:
@@ -238,23 +272,43 @@ class RouteMemory:
         except Exception as e:
             logger.warning(f"[RouteMemory] Failed to write local file: {e}")
 
+    async def _bump_version(self, r: aioredis.Redis) -> None:
+        try:
+            await r.incr(ROUTE_VERSION_KEY)
+        except Exception:
+            pass
+        self._mem_items = None
+        self._mem_ver = None
+        self._mem_ts = 0.0
+
     async def list_all(self, include_expired: bool = False) -> List[RouteRecord]:
         r = await self._get_redis()
+        now = time.time()
         items: List[RouteRecord] = []
         if r is not None:
             try:
-                for raw in (await r.hgetall(ROUTE_REDIS_KEY)).values():
-                    try:
-                        items.append(RouteRecord.model_validate_json(raw))
-                    except (ValueError, TypeError) as exc:
-                        logger.debug(f"[RouteMemory] Skipped invalid route record: {exc}")
-                        continue
+                cur_ver = str(await r.get(ROUTE_VERSION_KEY) or "0")
+                if (
+                    self._mem_items is not None
+                    and self._mem_ver == cur_ver
+                    and (now - self._mem_ts) < MEM_CACHE_TTL_SECONDS
+                ):
+                    items = list(self._mem_items)
+                else:
+                    for raw in (await r.hgetall(ROUTE_REDIS_KEY)).values():
+                        try:
+                            items.append(RouteRecord.model_validate_json(raw))
+                        except (ValueError, TypeError) as exc:
+                            logger.debug(f"[RouteMemory] Skipped invalid route record: {exc}")
+                            continue
+                    self._mem_items = list(items)
+                    self._mem_ver = cur_ver
+                    self._mem_ts = now
             except Exception as e:
                 logger.warning(f"[RouteMemory] Redis read failed ({type(e).__name__}); using local JSON fallback.")
                 items = list(self._load_local().values())
         else:
             items = list(self._load_local().values())
-        now = time.time()
         return items if include_expired else [x for x in items if not x.is_expired(now)]
 
     async def get(self, route_id: str) -> Optional[RouteRecord]:
@@ -274,6 +328,7 @@ class RouteMemory:
         if r is not None:
             try:
                 await r.hset(ROUTE_REDIS_KEY, rec.route_id, rec.model_dump_json())
+                await self._bump_version(r)
                 if await r.hlen(ROUTE_REDIS_KEY) > MAX_ROUTES:
                     await self._evict()
                 return
@@ -299,7 +354,10 @@ class RouteMemory:
         r = await self._get_redis()
         if r is not None:
             try:
-                return bool(await r.hdel(ROUTE_REDIS_KEY, route_id))
+                deleted = bool(await r.hdel(ROUTE_REDIS_KEY, route_id))
+                if deleted:
+                    await self._bump_version(r)
+                return deleted
             except Exception as e:
                 logger.warning(f"[RouteMemory] Redis delete failed ({type(e).__name__}); using local JSON fallback.")
         items = dict(self._load_local())
@@ -315,7 +373,7 @@ class RouteMemory:
         """운영 대화 한 턴이 끝났을 때: 비슷한 후보·확정 경로가 있으면 대화를 더하고, 없으면 새 후보를 만든다.
         이것만으로는 힌트에 쓰이지 않는다(확정은 신호가 있어야 한다). 돌려준 route_id를 에피소드에 적어 신호와 잇는다."""
         intent = _mask_intent(question)
-        if not intent or not refs:
+        if not intent or is_trivial_followup(intent) or not refs:
             return None
         embs = await get_embeddings([intent])
         vec = embs[0] if embs and embs[0] else []
@@ -386,8 +444,33 @@ class RouteMemory:
         embs = await get_embeddings([q])
         if not embs or not embs[0]:
             return []
+        try:
+            from app.agent.tool_selector import _hidden_legacy_tools
+            from app.tools.registry import tool_registry
+
+            hidden_tools = _hidden_legacy_tools()
+        except Exception:
+            tool_registry = None  # type: ignore[assignment]
+            hidden_tools = set()
+
         scored = []
         for x in items:
+            if tool_registry is not None and (x.refs or x.tools):
+                live_refs = []
+                for ref in x.refs:
+                    if ref.startswith("tool:"):
+                        tname = ref.split(":", 1)[1]
+                        if tname in hidden_tools or tool_registry.get_tool(tname) is None:
+                            continue
+                    live_refs.append(ref)
+                live_tools = [
+                    t for t in x.tools
+                    if t not in hidden_tools and tool_registry.get_tool(t) is not None
+                ]
+                if x.refs and not live_refs:
+                    continue
+                if len(live_refs) != len(x.refs) or len(live_tools) != len(x.tools):
+                    x = x.model_copy(update={"refs": live_refs, "tools": live_tools})
             sim = _cosine_similarity(embs[0], x.embedding)
             if sim >= min_score:
                 scored.append((sim, x))

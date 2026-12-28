@@ -142,17 +142,30 @@ async def wrap_stream_with_persistence(
     stream: AsyncIterator[Any],
     user_id: Optional[str],
     user_message: str,
+    *,
+    is_resume: bool = False,
+    resume_kind: str = "",
 ) -> AsyncIterator[Any]:
-    """SSE 스트림을 그대로 통과시키면서 USER 질문과 최종 ASSISTANT 답변·카드를 DB에 적재한다."""
+    """SSE 스트림을 통과시키며 USER 질문과 실제 답변·카드를 DB에 적재한다.
+    인터럽트 대기(awaiting_*)로 끝난 빈 스트림은 ASSISTANT 행을 저장하지 않고,
+    client_action/confirmation 재개에서는 중복 USER 행을 만들지 않는다.
+    """
     if not user_id or not is_db_enabled():
         async for ev in stream:
             yield ev
         return
 
-    await save_agent_message(user_id=user_id, role="USER", content=user_message, source_type="CHAT")
+    clean_user = (user_message or "").strip()
+    should_save_user = (not is_resume and bool(clean_user)) or (
+        is_resume and resume_kind == "user_input" and bool(clean_user)
+    )
+    if should_save_user:
+        await save_agent_message(user_id=user_id, role="USER", content=clean_user, source_type="CHAT")
 
     tokens: List[str] = []
     cards: List[Dict[str, Any]] = []
+    last_task_status = ""
+    paused = False
     saved = False
     try:
         async for ev in stream:
@@ -168,9 +181,22 @@ async def wrap_stream_with_persistence(
                         cards.append(card.model_dump() if hasattr(card, "model_dump") else dict(card))
                     except Exception:
                         pass
+            elif ev_type == "TASK":
+                last_task_status = str(getattr(ev, "task_status", "") or "")
+                if last_task_status in ("awaiting_action", "awaiting_confirmation", "awaiting_input"):
+                    paused = True
+            elif ev_type in ("ACTION_REQUIRED", "CONFIRM_REQUIRED", "ASK_USER"):
+                paused = True
             elif ev_type == "DONE" and not saved:
                 saved = True
                 assistant_text = "".join(tokens).strip()
+                if not assistant_text and not cards:
+                    # 인터럽트 대기 종료 등 본문/카드가 없는 스트림은 빈 ASSISTANT 행을 남기지 않는다.
+                    if paused or last_task_status in ("awaiting_action", "awaiting_confirmation", "awaiting_input"):
+                        yield ev
+                        return
+                    yield ev
+                    return
                 await save_agent_message(
                     user_id=user_id,
                     role="ASSISTANT",
@@ -184,12 +210,12 @@ async def wrap_stream_with_persistence(
                     from app.proactive.memory_extractor import extract_memories_from_turn
 
                     sm = get_sessionmaker()
-                    if sm is not None:
+                    if sm is not None and assistant_text and clean_user:
                         task = asyncio.create_task(
                             extract_memories_from_turn(
                                 sm,
                                 user_id,
-                                user_message,
+                                clean_user,
                                 assistant_text,
                                 source="AUTO_CHAT",
                                 embedder=default_embedder(),

@@ -8,8 +8,11 @@ from typing import Callable
 from app.agent.episodes import build_episode, episode_store, implicit_signal_kind
 from app.agent.route_memory import (
     _FAIL_ANSWER_RE,
+    PlaybookStep,
     _mask_intent,
+    _normalize_url_path,
     format_route_hints,
+    resolve_goal_question,
     route_memory,
     submit_signal,
 )
@@ -58,9 +61,23 @@ async def record_turn(task: AgentTask) -> None:
             and task.declined_turn != ep.turn
             and not _FAIL_ANSWER_RE.search(last_assistant)
         )
-        if usable:
+        goal_question = resolve_goal_question(task.messages)
+        if usable and goal_question:
+            steps = [
+                PlaybookStep(
+                    op=tr["op"],
+                    url_path=_normalize_url_path(str(tr.get("url") or "")),
+                    element_kind=tr.get("element_kind"),
+                    element_label=tr.get("element_label"),
+                )
+                for tr in (task.browser_trace or [])
+                if isinstance(tr, dict)
+                and tr.get("ok")
+                and tr.get("op") in ("open", "click", "type", "select", "back")
+                and _normalize_url_path(str(tr.get("url") or ""))
+            ][:15]
             rec = await route_memory.observe(
-                task.latest_user_message(), ep.refs, ep.tools, task.task_id, None
+                goal_question, ep.refs, ep.tools, task.task_id, steps or None
             )
             if rec is not None:
                 ep.route_id = rec.route_id

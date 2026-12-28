@@ -89,6 +89,7 @@ from app.agent.turn_context import (
     _no_device_result,
     _truncate,
     _turn_auth_blocked,
+    _turn_has_failed_mutation,
     _turn_has_only_errors,
     _user_turn,
     assign_call_ids,
@@ -363,7 +364,12 @@ class AgentRuntime:
                 system_prompt=self._system_prompt(task, rt),
                 prompt_messages=self._prompt_messages(task),
             )
-            hold = declined_pending or _turn_auth_blocked(task) or _turn_has_only_errors(task)
+            hold = (
+                declined_pending
+                or _turn_auth_blocked(task)
+                or _turn_has_only_errors(task)
+                or _turn_has_failed_mutation(task)
+            )
 
             response: Dict[str, Any] = {}
             streamed_content = False

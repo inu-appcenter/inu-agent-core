@@ -73,7 +73,7 @@ class CampusSiteDirectoryTool(BaseTool):
         if site_id:
             exact = [s for s in sites if str(s.get("site_id", "")).lower() == site_id]
             if exact:
-                return self._format_response(exact, query, agent_browser=bool((context or {}).get("agent_browser")))
+                return await self._format_response_async(exact, query, agent_browser=bool((context or {}).get("agent_browser")))
 
         q_lower = query.lower()
         tokens = [t for t in re.findall(r"[a-z0-9가-힣]+", q_lower) if len(t) >= 2]
@@ -105,9 +105,30 @@ class CampusSiteDirectoryTool(BaseTool):
         scored.sort(key=lambda x: x[0], reverse=True)
         matched_sites = [s for _, s in scored[:5]] if scored else sites[:5]
 
-        return self._format_response(
+        return await self._format_response_async(
             matched_sites, query, fallback_all=not bool(scored), agent_browser=bool((context or {}).get("agent_browser")),
         )
+
+    @classmethod
+    async def _format_response_async(
+        cls, sites: List[Dict[str, Any]], query: str, fallback_all: bool = False, agent_browser: bool = False,
+    ) -> Dict[str, Any]:
+        resp = cls._format_response(sites, query, fallback_all=fallback_all, agent_browser=agent_browser)
+        if not agent_browser:
+            return resp
+        try:
+            from app.agent.site_map import site_menu_map
+
+            for match, raw_site in zip(resp.get("matches") or [], sites):
+                hosts = list(raw_site.get("allowed_hosts") or [])
+                if not hosts:
+                    continue
+                menus = await site_menu_map.lookup_menus(hosts, query=query, limit=6)
+                if menus:
+                    match["discovered_menus"] = menus
+        except Exception:
+            pass
+        return resp
 
     @staticmethod
     def _format_response(

@@ -15,6 +15,7 @@
       "메인": "https://starinu.inu.ac.kr/index.do?paramStart=paramStart",
       "교내비교과": "https://starinu.inu.ac.kr/ptfol/imng/icmpNsbjtPgm/findIcmpNsbjtPgmList.do",
       "자율비교과": "https://starinu.inu.ac.kr/menu/redirect.do?url=/ptfol/imng/outsiNsbjt/findOutsiNsbjtTotalBoardList.do",
+      "장학(유니)포인트 내역": "https://starinu.inu.ac.kr/ptfol/imng/eflnMlgDtls/index.do",
       "소그룹학습지원": "https://starinu.inu.ac.kr/menu/redirect.do?url=/ptfol/grLrn/stGrp/stRcri/index.do",
       "취/창업 동아리": "https://starinu.inu.ac.kr/menu/redirect.do?url=/ptfol/ncEm/club/aply/index.do"
     },
@@ -91,7 +92,8 @@
     ],
     "entry_urls": {
       "메인": "https://lib.inu.ac.kr",
-      "좌석현황": "https://lib.inu.ac.kr/relation/seat"
+      "좌석현황": "https://lib.inu.ac.kr/relation/seat",
+      "스터디룸 예약": "https://lib.inu.ac.kr/library-services/smuf/rooms"
     },
     "fast_tools": ["library_reading_rooms_status", "action_lib_get_my_seat", "action_lib_renew_seat"]
   },

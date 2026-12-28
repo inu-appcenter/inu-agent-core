@@ -142,7 +142,9 @@ async def agent_resume(
     )
     room_scope = str((ctx or {}).get("roomScope") or "TIMELINE").upper()
     if agent_user_id and room_scope != "CHAT_ROOM":
-        stream = wrap_stream_with_persistence(stream, agent_user_id, body.answer or "")
+        stream = wrap_stream_with_persistence(
+            stream, agent_user_id, body.answer or "", is_resume=True, resume_kind=body.kind
+        )
     return create_sse_response(
         stream,
         req,

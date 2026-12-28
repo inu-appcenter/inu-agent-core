@@ -22,6 +22,8 @@ class ProactiveScheduler:
         self._task: Optional[asyncio.Task[None]] = None
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._last_minute: str = ""
+        self._precompute_done_day: str = ""
+        self._precompute_running: bool = False
 
     def start(self) -> None:
         if not settings.PROACTIVE_SCHEDULER_ENABLED or not is_db_enabled():
@@ -81,15 +83,47 @@ class ProactiveScheduler:
             await asyncio.sleep(20)
 
     async def _run_precompute_bg(self, sm, now: datetime) -> None:
-        lock_key = f"precompute:{now.strftime('%Y-%m-%d')}"
+        day_key = now.strftime("%Y-%m-%d")
+        if self._precompute_running or self._precompute_done_day == day_key:
+            return
+        lock_key = f"precompute:{day_key}"
+        done_key = f"proactive:precompute:done:{day_key}"
         if not await self._acquire_tick_lock(lock_key, ttl_sec=3600):
             return
+        self._precompute_running = True
         try:
             async with sm() as session:
                 pre = await precompute_morning_briefings(session, now_kst=now)
                 logger.info(f"[PROACTIVE_SCHED] precompute {pre}")
+            self._precompute_done_day = day_key
+            try:
+                from app.core.redis_client import redis_manager
+
+                client = await redis_manager.get_client()
+                if client is not None:
+                    await client.set(done_key, "1", ex=86400)
+            except Exception as exc:
+                logger.debug(f"[PROACTIVE_SCHED] precompute done marker skipped ({type(exc).__name__})")
         except Exception as exc:
             logger.warning(f"[PROACTIVE_SCHED] precompute error ({type(exc).__name__})")
+        finally:
+            self._precompute_running = False
+
+    async def _is_precompute_done(self, day_key: str) -> bool:
+        if self._precompute_done_day == day_key:
+            return True
+        try:
+            from app.core.redis_client import redis_manager
+
+            client = await redis_manager.get_client()
+            if client is not None:
+                done = bool(await client.get(f"proactive:precompute:done:{day_key}"))
+                if done:
+                    self._precompute_done_day = day_key
+                return done
+        except Exception:
+            pass
+        return False
 
     async def _run_minute_tick(self, sm, now: datetime) -> None:
         # 1) 매 분: 예약 발송(SCHEDULED -> DELIVERED + FCM 배치)
@@ -101,8 +135,9 @@ class ProactiveScheduler:
         except Exception as exc:
             logger.warning(f"[PROACTIVE_SCHED] dispatch error ({type(exc).__name__})")
 
-        # 2) 새벽 사전 생성 배치 (기본 04:00 KST, 일 1회 백그라운드 태스크)
-        if now.hour == int(settings.PROACTIVE_PRECOMPUTE_HOUR_KST) and now.minute == 0:
+        # 2) 새벽 사전 생성 배치 (기본 04:00 KST, 재배포·재기동 시 04:00~07:59 구간 내 1회 보충 실행)
+        pre_hour = int(settings.PROACTIVE_PRECOMPUTE_HOUR_KST)
+        if pre_hour <= now.hour < 8 and not await self._is_precompute_done(now.strftime("%Y-%m-%d")):
             self._spawn_bg(self._run_precompute_bg(sm, now), name=f"precompute-{now.strftime('%Y%m%d')}")
 
         # 3) 사전 생성 미적중/신규 가입 유저 보완 즉시 브리핑
