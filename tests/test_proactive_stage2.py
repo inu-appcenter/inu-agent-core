@@ -311,3 +311,116 @@ def test_crawler_hook_and_council_poller_pass_embedder(stage2_db, monkeypatch):
 
     asyncio.run(_run())
 
+
+def test_memory_extractor_filters_notice_summary_and_sets_temporal_ttl(stage2_db):
+    async def _run():
+        from sqlalchemy import select
+
+        sm = get_sessionmaker()
+        assert sm is not None
+        async with sm() as session:
+            user = AgentUser(identity_hash="hash-memfilter-1", status="ACTIVE")
+            session.add(user)
+            await session.flush()
+            uid = user.id
+            await session.commit()
+
+        # 1) 공지 본문 요약 FACT는 저장되지 않아야 함
+        async def notice_summary_llm(_prompt: str) -> str:
+            return json.dumps(
+                {
+                    "memories": [
+                        {
+                            "factText": "2027-1학기 RISE 교과목은 교수님마다 신청 기간과 방법이 다르므로 개별 확인이 필요함",
+                            "memoryType": "FACT",
+                            "category": "academic",
+                            "ttlDays": None,
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        res_blocked = await extract_memories_from_turn(
+            sm,
+            uid,
+            '"[학사공지] 2027-1학기 RISE 교과목 수강 사전 신청 안내" 일정과 신청 방법 자세히 알려줘',
+            "2027학년도 1학기 정보통신공학과 RISE 교과목 수강생 모집 안내예요.",
+            llm_fn=notice_summary_llm,
+        )
+        assert res_blocked["created"] == 0
+
+        # 2) 학생 관심 의도(OPEN_INTENT)와 학생 지속 속성(FACT)은 정상 저장됨
+        async def personal_llm(_prompt: str) -> str:
+            return json.dumps(
+                {
+                    "memories": [
+                        {
+                            "factText": "2027-1학기 RISE 교과목 신청에 관심 있음",
+                            "memoryType": "OPEN_INTENT",
+                            "category": "academic",
+                            "ttlDays": None,
+                        },
+                        {
+                            "factText": "컴퓨터공학부 4학년임",
+                            "memoryType": "FACT",
+                            "category": "general",
+                            "ttlDays": None,
+                        },
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        res_saved = await extract_memories_from_turn(
+            sm,
+            uid,
+            "컴퓨터공학부 4학년인데 2027-1학기 RISE 교과목 신청해볼까 해",
+            "관련 안내입니다.",
+            llm_fn=personal_llm,
+        )
+        assert res_saved["created"] == 2
+
+        # 3) 시한성(특정 학기) FACT에 ttlDays가 None이어도 약 45일 만료가 자동 부여됨
+        async def temporal_fact_llm(_prompt: str) -> str:
+            return json.dumps(
+                {
+                    "memories": [
+                        {
+                            "factText": "2027-1학기 복수전공을 준비 중임",
+                            "memoryType": "FACT",
+                            "category": "academic",
+                            "ttlDays": None,
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        res_temporal = await extract_memories_from_turn(
+            sm,
+            uid,
+            "2027-1학기에 복수전공 신청하려고 준비 중이야",
+            "일정을 알려드릴게요.",
+            llm_fn=temporal_fact_llm,
+        )
+        assert res_temporal["created"] == 1
+
+        async with sm() as session:
+            rows = (
+                await session.execute(
+                    select(AgentMemory).where(AgentMemory.user_id == uid).order_by(AgentMemory.id.asc())
+                )
+            ).scalars().all()
+            by_text = {r.fact_text: r for r in rows}
+            assert "2027-1학기 RISE 교과목은 교수님마다 신청 기간과 방법이 다르므로 개별 확인이 필요함" not in by_text
+            assert by_text["컴퓨터공학부 4학년임"].expires_at is None
+            assert by_text["2027-1학기 RISE 교과목 신청에 관심 있음"].expires_at is not None
+            temporal_exp = by_text["2027-1학기 복수전공을 준비 중임"].expires_at
+            assert temporal_exp is not None
+            temporal_utc = temporal_exp if temporal_exp.tzinfo else temporal_exp.replace(tzinfo=timezone.utc)
+            delta_days = (temporal_utc - datetime.now(timezone.utc)).total_seconds() / 86400
+            assert 43 <= delta_days <= 46
+
+    asyncio.run(_run())
+
