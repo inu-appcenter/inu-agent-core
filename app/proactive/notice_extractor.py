@@ -15,6 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent.dates import latest_deadline
 from app.core.anonymizer import sanitize_text
 from app.core.logging import logger
+from app.crawler.extractor import clean_notice_title
+from app.crawler.k2web_registry import is_grad_or_ipsi_url, resolve_k2web_department
+from app.crawler.url_utils import canonicalize_url
 from app.db.models import NoticeStructuredCache, utcnow
 
 KST = timezone(timedelta(hours=9))
@@ -39,6 +42,8 @@ _NON_ACTIONABLE_KEYWORDS = (
 )
 _GRADE_RE = re.compile(r"([1-4])\s*학년")
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.S)
+_K2_ARTCL_KEY_RE = re.compile(r"/bbs/([a-zA-Z][a-zA-Z0-9_-]*)/(\d+)/(\d+)/artclview\.do", re.IGNORECASE)
+_GENERIC_DEPT_TOKENS = frozenset({"전체", "전학과", "전학부", "학부생", "전체학생", "모든학생", "전교생", "공통", "all"})
 
 
 class RawNotice(BaseModel):
@@ -55,10 +60,26 @@ class RawNotice(BaseModel):
 
 
 def compute_notice_key(url: str, title: str) -> str:
-    canonical = (url or "").strip().lower().rstrip("/")
+    raw_url = (url or "").strip()
+    m = _K2_ARTCL_KEY_RE.search(raw_url)
+    if m:
+        # K2Web 공유 WAS 특성상 호스트가 달라도 동일 게시글이면 같은 해시를 생성한다.
+        canonical = f"k2bbs:{m.group(1).lower()}:{m.group(2)}:{m.group(3)}"
+    else:
+        canon_url = canonicalize_url(raw_url) if raw_url else None
+        canonical = (canon_url or raw_url.lower().rstrip("/")).strip()
     if not canonical:
-        canonical = re.sub(r"\s+", " ", (title or "").strip().lower())
+        canonical = clean_notice_title(title).lower()
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _resolve_notice_source(raw: RawNotice) -> str:
+    url_kind = is_grad_or_ipsi_url(raw.url)
+    if raw.source == "grad" or url_kind == "grad":
+        return "grad"
+    if raw.source == "family_ipsi" or url_kind == "ipsi":
+        return "family_ipsi"
+    return (raw.source or "inu_main")[:40]
 
 
 def _parse_iso_dt(raw: Any) -> Optional[datetime]:
@@ -75,7 +96,8 @@ def _parse_iso_dt(raw: Any) -> Optional[datetime]:
 
 
 def _heuristic_extract(raw: RawNotice) -> Dict[str, Any]:
-    text = f"{raw.title}\n{raw.body}"
+    clean_title = clean_notice_title(sanitize_text(raw.title))[:300]
+    text = f"{clean_title}\n{raw.body}"
     low = text.lower()
     category = "GENERAL"
     for cat, kws in _CATEGORY_KEYWORDS:
@@ -83,9 +105,15 @@ def _heuristic_extract(raw: RawNotice) -> Dict[str, Any]:
             category = cat
             break
 
+    effective_source = _resolve_notice_source(raw)
     target_departments: List[str] = []
-    if raw.department and raw.department.strip():
-        target_departments.append(raw.department.strip()[:60])
+    if effective_source not in ("grad", "family_ipsi"):
+        if raw.department and raw.department.strip():
+            target_departments.append(raw.department.strip()[:60])
+        else:
+            url_dept = resolve_k2web_department(raw.url)
+            if url_dept:
+                target_departments.append(url_dept[:60])
 
     grades = sorted({int(m.group(1)) for m in _GRADE_RE.finditer(text)})
 
@@ -97,9 +125,9 @@ def _heuristic_extract(raw: RawNotice) -> Dict[str, Any]:
     except Exception:
         deadline_dt = None
 
-    is_noise = any(k in raw.title for k in _NON_ACTIONABLE_KEYWORDS)
+    is_noise = any(k in clean_title for k in _NON_ACTIONABLE_KEYWORDS)
     actionable = (not is_noise) and (
-        any(k in raw.title for k in _ACTIONABLE_KEYWORDS)
+        any(k in clean_title for k in _ACTIONABLE_KEYWORDS)
         or (category == "SCHOLARSHIP" and not is_noise)
     )
     if is_noise:
@@ -111,10 +139,10 @@ def _heuristic_extract(raw: RawNotice) -> Dict[str, Any]:
             near_deadline = deadline_dt <= now_kst + timedelta(days=7)
         urgency = (
             "HIGH"
-            if any(k in raw.title for k in _HIGH_URGENCY_KEYWORDS) or (category == "SCHOLARSHIP" and actionable and near_deadline)
+            if any(k in clean_title for k in _HIGH_URGENCY_KEYWORDS) or (category == "SCHOLARSHIP" and actionable and near_deadline)
             else "MEDIUM"
         )
-    summary_body = re.sub(r"\s+", " ", sanitize_text(raw.title)).strip()[:240]
+    summary_body = clean_title[:240]
     return {
         "category": category,
         "target_departments": target_departments,
@@ -143,12 +171,18 @@ def _normalize_llm_payload(data: Dict[str, Any], fallback: Dict[str, Any]) -> Di
     if urg not in VALID_URGENCIES:
         urg = fallback["urgency"]
 
+    fallback_depts = list(fallback.get("target_departments") or [])
     depts = data.get("targetDepartments") or data.get("target_departments")
-    norm_depts = (
-        [str(d).strip()[:60] for d in depts if isinstance(d, str) and d.strip()][:10]
-        if isinstance(depts, list)
-        else fallback["target_departments"]
-    )
+    if isinstance(depts, list):
+        llm_depts = [str(d).strip()[:60] for d in depts if isinstance(d, str) and d.strip()]
+        if fallback_depts:
+            # 출처 학과가 명확한 공지는 LLM이 빈 배열이나 '전체'를 반환해도 원본 학과를 보존한다.
+            filtered_llm = [d for d in llm_depts if d.replace(" ", "").lower() not in _GENERIC_DEPT_TOKENS]
+            norm_depts = list(dict.fromkeys([*fallback_depts, *filtered_llm]))[:10]
+        else:
+            norm_depts = llm_depts[:10]
+    else:
+        norm_depts = fallback_depts
     grades = data.get("targetGrades") or data.get("target_grades")
     norm_grades = (
         sorted({int(g) for g in grades if isinstance(g, (int, str)) and str(g).isdigit() and 1 <= int(g) <= 4})
@@ -265,14 +299,17 @@ async def extract_and_cache_notice(
                     logger.debug(f"[PROACTIVE] notice embedding backfill skipped ({type(exc).__name__})")
             return existing, True
 
+    clean_title = clean_notice_title(sanitize_text(raw.title))[:300]
+    effective_source = _resolve_notice_source(raw)
+    canonical_raw_url = (canonicalize_url(raw.url) if raw.url else None) or (raw.url or "").strip()
+
     fallback = _heuristic_extract(raw)
     extracted = fallback
 
     llm_ok = llm_fn is None
     if llm_fn is not None:
-        safe_title = sanitize_text(raw.title)
         safe_body = sanitize_text(raw.body[:6000])
-        prompt = f"제목: {safe_title}\n작성부서: {raw.department or ''}\n본문:\n{safe_body}"
+        prompt = f"제목: {clean_title}\n작성부서: {raw.department or ''}\n본문:\n{safe_body}"
         try:
             llm_text = await llm_fn(prompt)
             match = _JSON_BLOCK_RE.search(llm_text or "")
@@ -287,16 +324,16 @@ async def extract_and_cache_notice(
     embedding_vec: Optional[List[float]] = None
     if embedder is not None:
         try:
-            vecs = await embedder.embed([f"{sanitize_text(raw.title)}\n{extracted['summary']}"])
+            vecs = await embedder.embed([f"{clean_title}\n{extracted['summary']}"])
             if vecs and isinstance(vecs[0], list):
                 embedding_vec = vecs[0]
         except Exception as exc:
             logger.debug(f"[PROACTIVE] notice embedding skipped ({type(exc).__name__})")
 
     if existing is not None:
-        existing.source = (raw.source or existing.source or "inu_main")[:40]
-        existing.title = sanitize_text(raw.title)[:300]
-        existing.url = (raw.url or existing.url or "").strip()[:600]
+        existing.source = effective_source
+        existing.title = clean_title
+        existing.url = (canonical_raw_url or existing.url or "").strip()[:600]
         existing.category = extracted["category"]
         existing.target_departments = extracted["target_departments"]
         existing.target_grades = extracted["target_grades"]
@@ -320,9 +357,9 @@ async def extract_and_cache_notice(
 
     row = NoticeStructuredCache(
         notice_key=key,
-        source=(raw.source or "inu_main")[:40],
-        title=sanitize_text(raw.title)[:300],
-        url=(raw.url or "").strip()[:600],
+        source=effective_source,
+        title=clean_title,
+        url=canonical_raw_url[:600],
         category=extracted["category"],
         target_departments=extracted["target_departments"],
         target_grades=extracted["target_grades"],
