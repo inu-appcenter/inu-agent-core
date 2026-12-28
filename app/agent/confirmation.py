@@ -32,6 +32,7 @@ from app.orchestrator.card_synthesizer import CardSynthesizer
 from app.tools.base import BaseTool
 
 _HHMM_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+_CONTINUOUS_WATCH_RE = re.compile(r"계속|매번|반복해서|여러\s*번")
 
 
 def job_seen_keys(turn: List[Dict[str, Any]], key: str) -> List[str]:
@@ -197,11 +198,13 @@ def build_job_confirmation(
     bound = {k: v for k, v in args.items() if k != "recipe"}
     bound["recipe"] = recipe.model_dump()
     bound["seen_keys"] = seen_keys
-    if fast_seat_watch and not args.get("repeatType"):
-        bound["repeatType"] = "INTERVAL"
+    if fast_seat_watch:
+        if not args.get("repeatType"):
+            bound["repeatType"] = "INTERVAL"
         bound.setdefault("intervalMinutes", 1)
-        bound.setdefault("oneShot", True)
         bound.setdefault("ttlDays", 1)
+        if not _CONTINUOUS_WATCH_RE.search(goal):
+            bound["oneShot"] = True
 
     default_repeat = "INTERVAL" if (execution_side == "DEVICE" or fast_seat_watch) else "EVERYDAY"
     raw_repeat = str(bound.get("repeatType") or default_repeat).upper()
@@ -244,6 +247,8 @@ def build_job_confirmation(
         iv = min(1440, iv)
         bound["intervalMinutes"] = iv
         schedule_label = f"{iv}분마다 확인"
+        if bound.get("oneShot"):
+            schedule_label += " (1회 알림 후 자동 종료)"
     elif raw_repeat == "WEEKDAYS":
         schedule_label = f"평일 {formatted_time}".strip()
     elif raw_repeat == "ONCE":

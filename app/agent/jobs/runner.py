@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from app.agent.jobs.recipe import (
     JOB_SAFE_NAMED_TOOLS,
     JOB_SAFE_ROUTES,
+    is_fast_seat_watch_recipe,
     is_job_safe,
     resolve_tool,
     tool_route,
@@ -208,8 +209,110 @@ async def default_judge(question: str, evidence: str) -> bool:
     return text.startswith("예") or text.lower().startswith("yes")
 
 
-def _compose(recipe: Recipe, shown: List[Dict[str, str]], raws: List[str]) -> Tuple[str, str]:
-    title = recipe.goal[:40]
+_INTERNAL_ID_RE = re.compile(r"\s*\(\s*(?:ID|id|room_id|roomId)\s*[:=]\s*[^)]+\)")
+_QUERY_SUFFIX_RE = re.compile(
+    r"(?:에\s*)?(?:빈\s*자리가?\s*(?:생기면|나면)\s*(?:알려\s*줘|알려\s*주세요|푸시로?\s*알려\s*줘|알림(?:\s*보내\s*줘)?)|"
+    r"새\s*글이?\s*(?:올라오면|있으면)\s*(?:알려\s*줘|알려\s*주세요|알림(?:\s*보내\s*줘)?)|"
+    r"(?:알려\s*줘|알려\s*주세요|보내\s*줘|보내\s*주세요|보내기|체크해\s*줘|확인해\s*줘|알림))\.?$"
+)
+
+
+def humanize_goal_to_notification_title(goal: str) -> str:
+    """사용자 요청 문장 형태의 목표 문자열을 자연스러운 알림 제목으로 다듬는다."""
+    text = _INTERNAL_ID_RE.sub("", str(goal or "")).strip()
+    if not text:
+        return "알림이 도착했어요"
+    if re.search(r"빈\s*자리.*(?:생기면|나면)", text):
+        subject = _QUERY_SUFFIX_RE.sub("", text).strip().rstrip(".,")
+        if subject:
+            subject = re.sub(r"^학산도서관\s+", "", subject).strip()
+            return f"{subject}에 자리가 생겼어요"[:60]
+    if re.search(r"(?:새\s*(?:글|공지)|올라오면)", text):
+        subject = _QUERY_SUFFIX_RE.sub("", text).strip().rstrip(".,")
+        if subject:
+            return f"{subject} 새 소식이 있어요"[:60]
+        return "새 공지가 올라왔어요"
+    cleaned = _QUERY_SUFFIX_RE.sub("", text).strip().rstrip(".,")
+    if cleaned and cleaned != text:
+        return f"{cleaned} 알려드려요"[:60]
+    return text[:60]
+
+
+def _seat_counts(item: Dict[str, Any]) -> Tuple[str, Optional[int], Optional[int]]:
+    name = str(item.get("name") or item.get("title") or "열람실").strip()
+    name = re.sub(r"\s*\(잔여\s*\d+/\d+석\)\s*$", "", name).strip()
+    seats = item.get("seats") if isinstance(item.get("seats"), dict) else {}
+    avail = item.get("available_seats", seats.get("available"))
+    total = item.get("total_seats", seats.get("total"))
+    try:
+        avail_i = int(avail) if avail is not None else None
+    except (TypeError, ValueError):
+        avail_i = None
+    try:
+        total_i = int(total) if total is not None else None
+    except (TypeError, ValueError):
+        total_i = None
+    return name, avail_i, total_i
+
+
+def _compose(
+    recipe: Recipe,
+    shown: List[Dict[str, str]],
+    raws: List[str],
+    raw_items: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[str, str]:
+    items_for_seat = raw_items or []
+    if is_fast_seat_watch_recipe(recipe) and items_for_seat:
+        parsed = [_seat_counts(it) for it in items_for_seat]
+        if len(parsed) == 1:
+            r_name, avail, total = parsed[0]
+            title = f"{r_name}에 자리가 생겼어요"
+            if avail is not None and total is not None:
+                body = f"지금 {r_name}에 {avail}석 남아 있어요 (전체 {total}석). 도서관에서 좌석을 배정해 보세요."
+            elif avail is not None:
+                body = f"지금 {r_name}에 {avail}석 남아 있어요. 도서관에서 좌석을 배정해 보세요."
+            else:
+                body = f"지금 {r_name}에 빈자리가 생겼어요. 도서관에서 좌석을 배정해 보세요."
+            return title, body
+        first_name = parsed[0][0]
+        title = f"{first_name} 외 {len(parsed) - 1}곳에 자리가 생겼어요"
+        n = recipe.summary.max_items
+        lines = []
+        for r_name, avail, total in parsed[:n]:
+            if avail is not None and total is not None:
+                lines.append(f"· {r_name} ({avail}/{total}석 남음)")
+            elif avail is not None:
+                lines.append(f"· {r_name} ({avail}석 남음)")
+            else:
+                lines.append(f"· {r_name}")
+        if len(parsed) > n:
+            lines.append(f"외 {len(parsed) - n}곳")
+        return title, "\n".join(lines)
+
+    first_tool = recipe.steps[0].tool if recipe.steps else ""
+    if first_tool == "search_notices" and recipe.condition.type == "new_items":
+        kws = recipe.steps[0].args.get("keywords") or []
+        if isinstance(kws, str):
+            kws = [kws]
+        kws = [str(k).strip() for k in kws if str(k).strip()]
+        title = f"'{kws[0]}' 새 공지가 올라왔어요" if kws else "새 공지가 올라왔어요"
+    elif recipe.condition.type == "always":
+        lower_tool = first_tool.lower()
+        if "cafeteria" in lower_tool or "menu" in lower_tool:
+            title = "오늘 학식 메뉴 알려드려요"
+        elif "weather" in lower_tool:
+            title = "오늘 송도 캠퍼스 날씨 알려드려요"
+        elif "bus" in lower_tool:
+            title = "버스 도착 정보 알려드려요"
+        elif "schedule" in lower_tool or "calendar" in lower_tool:
+            title = "주요 학사일정 알려드려요"
+        elif first_tool == "library_reading_rooms_status":
+            title = "학산도서관 열람실 좌석 현황 알려드려요"
+        else:
+            title = humanize_goal_to_notification_title(recipe.goal)
+    else:
+        title = humanize_goal_to_notification_title(recipe.goal)
+
     if shown:
         n = recipe.summary.max_items
         lines = [f"· {it['title'] or it['url'] or it['key']}" for it in shown[:n]]
@@ -229,6 +332,7 @@ async def evaluate(recipe: Recipe, reminder_id: str, raws: List[str], items: Lis
                    store: JobStateStore, judge: Judge) -> JobRunResult:
     cond = recipe.condition
     views = [_item_view(it, cond.key) for it in items]
+    shown_raw: List[Dict[str, Any]] = items
     if cond.type == "new_items":
         if not await store.has_baseline(reminder_id):
             # 처음 실행(등록 때 기준선이 없던 작업): 지금 있는 글은 기준선으로만 남기고 알리지 않는다
@@ -236,6 +340,7 @@ async def evaluate(recipe: Recipe, reminder_id: str, raws: List[str], items: Lis
             return JobRunResult(notify=False, status="empty", detail="기준선 저장(첫 실행)")
         fresh = set(await store.filter_new(reminder_id, [v["key"] for v in views]))
         shown = [v for v in views if v["key"] in fresh]
+        shown_raw = [it for it, v in zip(items, views) if v["key"] in fresh]
         if not shown:
             return JobRunResult(notify=False, status="empty", detail="새 항목 없음")
     elif cond.type == "nonempty":
@@ -248,7 +353,7 @@ async def evaluate(recipe: Recipe, reminder_id: str, raws: List[str], items: Lis
             return JobRunResult(notify=False, status="empty", detail="조건 불충족")
     else:
         shown = views
-    title, body = _compose(recipe, shown, raws)
+    title, body = _compose(recipe, shown, raws, raw_items=shown_raw)
     route = shown[0]["url"] if shown and shown[0]["url"] else None
     return JobRunResult(notify=True, title=title, body=body, route=route, status="ok",
                         items=[{"title": v["title"], "url": v["url"]} for v in shown[:recipe.summary.max_items]])

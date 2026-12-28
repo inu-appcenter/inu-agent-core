@@ -629,5 +629,142 @@ async def test_seat_watch_min_gap_seconds_allows_one_minute_runs(store):
     }
     r1 = await run_job(JobRunRequest(reminderId=99, recipe=seat_recipe, min_gap_seconds=40), executor=ex, store=store)
     assert r1.notify is True and r1.status == "ok"
+    assert r1.title == "힐링존에 자리가 생겼어요"
     r2 = await run_job(JobRunRequest(reminderId=99, recipe=seat_recipe, min_gap_seconds=40), executor=ex, store=store)
     assert r2.status == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_compose_natural_notification_phrasing(store):
+    from app.agent.jobs.runner import humanize_goal_to_notification_title
+
+    # 1) 단일 열람실 빈자리
+    async def ex_one_room(name, args, route=None):
+        return json.dumps({
+            "rooms": [{
+                "id": 107,
+                "name": "힐링존",
+                "title": "힐링존 (잔여 3/13석)",
+                "url": "https://lib.inu.ac.kr",
+                "available_seats": 3,
+                "total_seats": 13,
+            }]
+        }, ensure_ascii=False)
+
+    seat_recipe = {
+        "goal": "학산도서관 힐링존(ID: 107)에 빈자리가 생기면 알려줘",
+        "steps": [{"tool": "library_reading_rooms_status", "args": {"room_name": "힐링존", "only_available": True}}],
+        "condition": {"type": "nonempty", "key": "id"},
+    }
+    res_one = await run_job(JobRunRequest(reminderId=101, recipe=seat_recipe), executor=ex_one_room, store=store, enforce_gap=False)
+    assert res_one.title == "힐링존에 자리가 생겼어요"
+    assert "3석 남아 있어요 (전체 13석)" in res_one.body
+    assert "ID:" not in res_one.title and "ID:" not in res_one.body
+
+    # 2) 여러 열람실 빈자리
+    async def ex_multi_rooms(name, args, route=None):
+        return json.dumps({
+            "rooms": [
+                {"id": 1, "name": "제1열람실", "available_seats": 12, "total_seats": 246, "url": "https://lib.inu.ac.kr"},
+                {"id": 2, "name": "힐링존", "available_seats": 2, "total_seats": 13, "url": "https://lib.inu.ac.kr"},
+            ]
+        }, ensure_ascii=False)
+
+    res_multi = await run_job(JobRunRequest(reminderId=102, recipe=seat_recipe), executor=ex_multi_rooms, store=store, enforce_gap=False)
+    assert res_multi.title == "제1열람실 외 1곳에 자리가 생겼어요"
+    assert "제1열람실 (12/246석 남음)" in res_multi.body
+    assert "힐링존 (2/13석 남음)" in res_multi.body
+
+    # 3) 공지 새 글
+    async def ex_notice(name, args, route=None):
+        return notices("n1")
+
+    n_recipe = {
+        "goal": "장학 게시판에 해외연수 새 공지 올라오면 알려줘",
+        "steps": [{"tool": "search_notices", "args": {"keywords": ["해외연수"], "boards": ["장학금"]}}],
+        "condition": {"type": "new_items", "key": "url"},
+    }
+    await store.seed_baseline("103", [])
+    res_notice = await run_job(JobRunRequest(reminderId=103, recipe=n_recipe), executor=ex_notice, store=store, enforce_gap=False)
+    assert res_notice.title == "'해외연수' 새 공지가 올라왔어요"
+
+    # 4) 학식 정기 루틴
+    async def ex_cafeteria(name, args, route=None):
+        return json.dumps({"summary": "제육덮밥 5,000원"}, ensure_ascii=False)
+
+    c_recipe = {
+        "goal": "평일 오전 11시 20분마다 오늘 학식 메뉴 알림 보내줘",
+        "steps": [{"tool": "api_cafeteria", "args": {}}],
+        "condition": {"type": "always"},
+    }
+    res_cafe = await run_job(JobRunRequest(reminderId=104, recipe=c_recipe), executor=ex_cafeteria, store=store, enforce_gap=False)
+    assert res_cafe.title == "오늘 학식 메뉴 알려드려요"
+
+    # 5) fallback 휴머나이즈: (ID: 107) 제거
+    humanized = humanize_goal_to_notification_title("학산도서관 힐링존(ID: 107)에 빈자리가 생기면 알려줘")
+    assert "ID:" not in humanized
+    assert "힐링존" in humanized and "자리가 생겼어요" in humanized
+
+
+def test_fast_seat_watch_forces_one_shot_unless_continuous():
+    from app.agent.confirmation import build_job_confirmation
+    from app.agent.state import AgentTask
+    from app.agent.turn_context import CallOutcome
+    from app.tools.agent_job_tool import ScheduleAgentJobTool
+
+    def _run_confirm(goal: str, extra_args: dict):
+        task = AgentTask(task_id="t_seat", client="WEB")
+        task.messages = [
+            {"role": "user", "content": goal},
+            {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "function": {
+                        "name": "library_reading_rooms_status",
+                        "arguments": json.dumps({"room_name": "힐링존", "only_available": True}, ensure_ascii=False),
+                    },
+                }],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "name": "library_reading_rooms_status",
+                "content": json.dumps({"rooms": [{"id": 107, "name": "힐링존", "title": "힐링존 (잔여 0/13석)"}]}, ensure_ascii=False),
+            },
+        ]
+        out = CallOutcome()
+        build_job_confirmation(task, out, "call_2", ScheduleAgentJobTool(), {"goal": goal, "condition": "nonempty", **extra_args})
+        return out
+
+    # LLM이 repeatType="INTERVAL"과 oneShot=False를 명시해도 기본 1회 종료
+    out_once = _run_confirm("힐링존 빈자리 나면 바로 푸시로 알려줘.", {"repeatType": "INTERVAL", "intervalMinutes": 1, "oneShot": False})
+    assert out_once.pending is not None
+    assert out_once.pending.payload["bound_args"]["oneShot"] is True
+    details = out_once.pending.payload["confirmation"]["details"]
+    assert any(d["label"] == "일정" and "1회 알림 후 자동 종료" in d["value"] for d in details)
+
+    # 사용자가 명시적으로 "계속"을 요청하면 반복 유지
+    out_cont = _run_confirm("힐링존 빈자리 나면 계속 알려줘.", {"repeatType": "INTERVAL", "intervalMinutes": 1, "oneShot": False})
+    assert out_cont.pending is not None
+    assert out_cont.pending.payload["bound_args"]["oneShot"] is False
+
+
+def test_device_jobs_returns_empty_title_and_humanizes_report_fallback(monkeypatch):
+    import inspect
+    from app.api.v1 import jobs as jobs_api
+
+    src_list = inspect.getsource(jobs_api.list_device_jobs)
+    assert '"title": ""' in src_list
+    src_report = inspect.getsource(jobs_api.report_device_job)
+    assert "humanize_goal_to_notification_title" in src_report
+
+
+def test_lms_skill_uses_new_lms_domain():
+    from app.agent.skills import get_guide_body
+
+    body = get_guide_body("lms")
+    assert body is not None
+    assert "https://lms.inu.ac.kr" in body
+    assert 'browser_open("https://cyber.inu.ac.kr"' not in body
+    assert "구 사이트이므로 접속하거나 안내하지 마세요" in body
