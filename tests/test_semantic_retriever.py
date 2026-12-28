@@ -11,6 +11,8 @@ import numpy as np
 from app.tools.openapi import OpenApiConnector
 from app.tools.inuchat import InuAiKnowledgeTool
 from app.tools.library import LibrarySeatTool
+from app.tools.action_tool import ClientActionTool
+from app.rules.catalog import DEFAULT_ACTION_RULES
 from app.orchestrator.retriever import SemanticToolRetriever, serialize_tool, extract_tool_keywords
 from app.llm.schemas import ChatMessage
 
@@ -23,9 +25,10 @@ def portal_tools():
 
     connector = OpenApiConnector()
     tools = connector.parse_spec(spec)
-    # Add INUChat Knowledge tool and Library seat tool
+    # Add INUChat Knowledge tool, Library seat tool, and device timetable action tool
     tools.append(InuAiKnowledgeTool())
     tools.append(LibrarySeatTool())
+    tools.append(ClientActionTool(DEFAULT_ACTION_RULES["PORTAL_GET_STUDENT_TIMETABLE"]))
     return tools
 
 
@@ -79,10 +82,10 @@ async def test_semantic_retriever_domain_matching(portal_tools):
     assert len(weather_tools) >= 1
     assert weather_tools[0].category == "WEATHER"
 
-    # 5. Timetable Query
+    # 5. Timetable Query (served by device action tool, no longer INTIP OpenAPI)
     time_tools = await retriever.retrieve("오늘 내 수업 시간표 보여줘", top_k=2)
     assert len(time_tools) >= 1
-    assert time_tools[0].category == "TIMETABLE"
+    assert time_tools[0].category in ["TIMETABLE", "PORTAL"]
 
     # 6. Notice Query
     notice_tools = await retriever.retrieve("학사 공지사항 목록 조회해줘", top_k=2)

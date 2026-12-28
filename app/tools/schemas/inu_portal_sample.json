@@ -128,7 +128,7 @@
         }
       }
     },
-    "/api/weather": {
+    "/api/weathers": {
       "get": {
         "tags": ["Weather"],
         "summary": "송도 캠퍼스 실시간 날씨 및 미세먼지 조회",
@@ -142,7 +142,7 @@
         }
       }
     },
-    "/api/calendar": {
+    "/api/schedules": {
       "get": {
         "tags": ["Schedule"],
         "summary": "학사일정 캘린더 조회",
