@@ -302,6 +302,15 @@ def test_portal_dashboard_guides_to_nexacro_erp():
     assert "https://erp.inu.ac.kr:8443/nx/" in text
     assert "read_site_guide('portal')" in text
 
+    login_text = ctrl.apply_client_result(
+        "open",
+        True,
+        {"url": "https://portal.inu.ac.kr:444/enview/", "title": "인천대 포털", "text": "로그인 폼", "elements": []},
+        None,
+        None,
+    )
+    assert "여기는 포털 메인 대시보드" not in login_text
+
 
 def test_catalog_advisor_and_lms_assignment_metadata_and_unlinked_prompt():
     from app.agent.prompts import build_agent_system_prompt
