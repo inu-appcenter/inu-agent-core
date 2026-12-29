@@ -15,10 +15,12 @@ RE_RRN = re.compile(r"\b\d{6}-[1-4]\d{6}\b")  # Resident Registration Number
 RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b")
 
 
-def sanitize_text(text: str) -> str:
+def sanitize_text(text: str, *, preserve_campus_email: bool = False) -> str:
     """
     Sanitize raw user text or prompt content by masking all personal identifiers.
     Converts full student IDs (e.g. 202101234) to matriculation year only (e.g. 2021학번).
+    When preserve_campus_email=True (public campus web/directory snapshots), keeps @inu.ac.kr
+    and @*.inu.ac.kr official contact addresses while still masking external personal emails.
     """
     if not text:
         return ""
@@ -29,10 +31,17 @@ def sanitize_text(text: str) -> str:
         year = full_id[:4]
         return f"{year}학번"
 
+    def _replace_email(match):
+        email = match.group(0)
+        domain = email.rsplit("@", 1)[-1].lower()
+        if preserve_campus_email and (domain == "inu.ac.kr" or domain.endswith(".inu.ac.kr")):
+            return email
+        return "[이메일]"
+
     sanitized = RE_FULL_STUDENT_ID.sub(_replace_student_id, text)
     sanitized = RE_RRN.sub("[주민번호비식별화]", sanitized)
     sanitized = RE_PHONE_NUMBER.sub("[개인전화번호]", sanitized)
-    sanitized = RE_EMAIL.sub("[이메일]", sanitized)
+    sanitized = RE_EMAIL.sub(_replace_email, sanitized)
 
     return sanitized
 
