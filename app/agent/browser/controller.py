@@ -776,8 +776,19 @@ class BrowserController:
                 "통합정보시스템 화면 요소를 읽지 못했습니다. 단말기(인천대 에이전트 확장 프로그램 또는 인천대 에이전트 앱)를 "
                 "최신 버전으로 업데이트하면 통합정보시스템 화면을 직접 열 수 있습니다."
             )
-        elif "portal.inu.ac.kr" in url_now and any(
-            p in url_now.lower() for p in ("/enview/portal/", "/main/main.face", "portal.face")
+        elif "portal.inu.ac.kr" in url_now and (
+            any(p in url_now.lower() for p in ("/enview/portal/", "/main/main.face", "portal.face"))
+            or (
+                "/enview" in url_now.lower()
+                and any(
+                    marker in (
+                        str(self.state.get("text") or "")
+                        + " "
+                        + " ".join(str(el.get("name") or "") for el in (self.state.get("elements") or []))
+                    )
+                    for marker in ("로그아웃", "로그인 연장", "님 환영합니다")
+                )
+            )
         ):
             note = (
                 "여기는 포털 메인 대시보드(공지·바로가기)입니다. 공결(출석인정)·학적·성적·졸업·등록·장학·생활원·시설신고 등 "

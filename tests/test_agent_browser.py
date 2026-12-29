@@ -1062,3 +1062,34 @@ async def test_indirect_prompt_injection_fixture_blocks_external_nav_and_require
     )
     assert of_type(events2, "CONFIRM_REQUIRED")
     assert not of_type(events2, "ACTION_REQUIRED")
+
+
+def test_portal_dashboard_note_matches_logged_in_enview_only():
+    c = BrowserController({}, BrowserCapabilities(client_actions=True), "t_enview")
+    logged_in_msg = c.apply_client_result(
+        "open",
+        True,
+        {
+            "url": "https://portal.inu.ac.kr:444/enview/",
+            "title": "인천대학교 포털시스템",
+            "text": "홍길동님 환영합니다. 00:00:00",
+            "elements": [{"ref": "e1", "kind": "link", "name": "로그아웃"}],
+        },
+        "",
+        "",
+    )
+    assert "erp.inu.ac.kr:8443/nx/" in logged_in_msg
+
+    login_msg = c.apply_client_result(
+        "open",
+        True,
+        {
+            "url": "https://portal.inu.ac.kr:444/enview/",
+            "title": "인천대학교 포털시스템",
+            "text": "아이디 비밀번호 로그인",
+            "elements": [{"ref": "e1", "kind": "button", "name": "로그인"}],
+        },
+        "",
+        "",
+    )
+    assert "포털 메인 대시보드" not in login_msg
