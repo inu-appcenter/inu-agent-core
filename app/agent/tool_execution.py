@@ -93,7 +93,7 @@ def format_browse_snapshot(raw_snapshot: Any) -> str:
     else:
         formatted = str(raw_snapshot)[:6500]
 
-    sanitized = sanitize_text(formatted)
+    sanitized = sanitize_text(formatted, preserve_campus_email=True)
     sanitized = re.sub(r"\b(?:19|20)\d{7}\b", "[학번 마스킹]", sanitized)
     sanitized = re.sub(
         r"([가-힣]{2,4})\s*(?:\([^)]{1,15}\))?\s*님(?=\s*(?:환영|안녕|로그아웃|마이페이지|\||$))",
