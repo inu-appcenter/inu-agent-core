@@ -176,7 +176,7 @@ def format_snapshot(state: Dict[str, Any], note: str = "") -> str:
         head_parts.append(f"[페이지 하단 주소·연락처] {state['footer']}")
 
     # 날짜 주석(요일·오늘 기준 거리)은 본문/알림창에만 적용해 <select> 보기와 버튼 이름 원문을 보존한다.
-    formatted = annotate_dates(sanitize_text("\n\n".join(head_parts)))
+    formatted = annotate_dates(sanitize_text("\n\n".join(head_parts), preserve_campus_email=True))
 
     el_parts: List[str] = []
     elements = state.get("elements") or []
@@ -196,7 +196,7 @@ def format_snapshot(state: Dict[str, Any], note: str = "") -> str:
     if state.get("backend") == "snapshot":
         el_parts.append("(이 환경에서는 링크 이동만 가능합니다. 버튼·입력 조작은 지원되지 않습니다.)")
     if el_parts:
-        formatted += "\n\n" + sanitize_text("\n\n".join(el_parts))
+        formatted += "\n\n" + sanitize_text("\n\n".join(el_parts), preserve_campus_email=True)
 
     images = state.get("images") or []
     if images and len(text.strip()) < 250:
@@ -223,7 +223,7 @@ def _find_in_state(state: Dict[str, Any], query: str) -> str:
         parts.append("[이름이 맞는 요소]\n" + "\n".join(_element_line(e) for e in els[:40]))
     if not text_lines and not els:
         parts.append("현재 페이지에서 찾지 못했습니다. 다른 표현으로 찾거나 관련 링크로 이동하세요.")
-    return sanitize_text("\n\n".join(parts))
+    return sanitize_text("\n\n".join(parts), preserve_campus_email=True)
 
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -776,6 +776,13 @@ class BrowserController:
                 "통합정보시스템 화면 요소를 읽지 못했습니다. 단말기(인천대 에이전트 확장 프로그램 또는 인천대 에이전트 앱)를 "
                 "최신 버전으로 업데이트하면 통합정보시스템 화면을 직접 열 수 있습니다."
             )
+        elif "portal.inu.ac.kr" in url_now and "login.face" not in url_now.lower():
+            note = (
+                "여기는 포털 메인 대시보드(공지·바로가기)입니다. 공결(출석인정)·학적·성적·졸업·등록·장학·생활원·시설신고 등 "
+                "실제 업무 화면은 통합정보시스템(Nexacro ERP, https://erp.inu.ac.kr:8443/nx/)에 있습니다. "
+                "업무 화면이 필요하면 read_site_guide('portal')에서 메뉴 코드를 확인해 "
+                "browser_open('https://erp.inu.ac.kr:8443/nx/#menu=M00xxxx', use_device=true)로 바로 이동하세요."
+            )
         elif op == "open_escalated":
             note = "서버에서 할 수 없는 조작이라 사용자 단말기 브라우저로 같은 페이지를 다시 열었습니다. 요소 번호가 바뀌었으니 아래 번호로 다시 시도하세요."
         elif op == "batch" and isinstance(data.get("batch"), dict):
@@ -945,7 +952,7 @@ class BrowserController:
             return _err(f"본문 끝입니다 (전체 {len(text)}자).")
         end = offset + len(chunk)
         tail = f"\n…(다음: offset={end}, 전체 {len(text)}자)" if end < len(text) else "\n(본문 끝)"
-        return annotate_dates(sanitize_text(f"[본문 {offset}~{end}자] {self.state.get('title') or ''}\n{chunk}{tail}"))
+        return annotate_dates(sanitize_text(f"[본문 {offset}~{end}자] {self.state.get('title') or ''}\n{chunk}{tail}", preserve_campus_email=True))
 
 
 def _looks_script_rendered(snap: Dict[str, Any]) -> bool:
