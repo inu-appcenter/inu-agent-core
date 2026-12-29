@@ -40,7 +40,11 @@ def build_agent_system_prompt(
     runner_line = (
         "사용자 단말기(앱/확장 프로그램)가 연결되어 있어 포털·LMS·도서관 등 로그인이 필요한 작업도 사용자 세션으로 수행할 수 있습니다."
         if has_action_runner
-        else "사용자 단말기 연동 도구가 없는 환경입니다. 로그인이 필요한 개인 조회·변경은 실행할 수 없으니 필요한 경우 연동을 안내하세요."
+        else (
+            "현재 사용자 단말기(포털 계정 연동)가 연결되어 있지 않습니다. "
+            "학적·지도교수·성적·공결 신청·이러닝 과제처럼 로그인이 필요한 개인 요청을 받으면 "
+            "'시스템상 지원하지 않는다'고 거절하지 말고, 앱 또는 확장 프로그램에서 포털 계정을 연동하면 바로 조회·진행할 수 있다고 안내하세요."
+        )
     )
     browser_line = BROWSER_MODE_LINES.get(browser_mode, BROWSER_MODE_LINES["server"])
     if current_url:

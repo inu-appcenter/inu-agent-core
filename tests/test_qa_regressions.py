@@ -263,3 +263,58 @@ async def test_embed_memory_fact_and_manual_save_wiring():
     assert "embed_memory_fact" in inspect.getsource(agent_self_tools.ManageAgentMemoryTool.execute)
     assert "embed_memory_fact" in inspect.getsource(me_api.create_my_memory)
     assert "embed_memory_fact" in inspect.getsource(me_api.update_my_memory)
+
+
+def test_sanitize_text_preserve_campus_email_option():
+    from app.core.anonymizer import sanitize_text
+
+    sample = "문의: prof@inu.ac.kr / 연구실: lab@cse.inu.ac.kr / 개인: user@gmail.com"
+    default_masked = sanitize_text(sample)
+    assert "prof@inu.ac.kr" not in default_masked
+    assert "lab@cse.inu.ac.kr" not in default_masked
+    assert "user@gmail.com" not in default_masked
+
+    campus_kept = sanitize_text(sample, preserve_campus_email=True)
+    assert "prof@inu.ac.kr" in campus_kept
+    assert "lab@cse.inu.ac.kr" in campus_kept
+    assert "user@gmail.com" not in campus_kept
+    assert "[이메일]" in campus_kept
+
+
+def test_portal_dashboard_guides_to_nexacro_erp():
+    from app.agent.browser.controller import BrowserCapabilities, BrowserController
+    from app.agent.skills import get_guide_body
+
+    guide = get_guide_body("portal")
+    assert guide is not None
+    first_line = guide.splitlines()[0]
+    assert "erp.inu.ac.kr:8443/nx/" in first_line
+    assert "공결" in first_line
+
+    ctrl = BrowserController({}, BrowserCapabilities(client_actions=True, is_app=True), "t-portal")
+    text = ctrl.apply_client_result(
+        "open",
+        True,
+        {"url": "https://portal.inu.ac.kr:444/enview/portal/main.face", "title": "인천대 포털", "text": "공지", "elements": []},
+        None,
+        None,
+    )
+    assert "https://erp.inu.ac.kr:8443/nx/" in text
+    assert "read_site_guide('portal')" in text
+
+
+def test_catalog_advisor_and_lms_assignment_metadata_and_unlinked_prompt():
+    from app.agent.prompts import build_agent_system_prompt
+    from app.rules.catalog import DEFAULT_ACTION_RULES
+
+    acad = DEFAULT_ACTION_RULES["PORTAL_GET_ACADEMIC_RECORD"]
+    assert "담임교수" in acad.title
+    assert "담임 교수님" in acad.description
+
+    lms = DEFAULT_ACTION_RULES["LMS_GET_UPCOMING_ASSIGNMENTS"]
+    assert "Formative evaluation" in lms.description
+    assert "폭력예방교육" in lms.description
+    assert "[과제]" in lms.description
+
+    prompt = build_agent_system_prompt(client="INTIP", has_action_runner=False)
+    assert "포털 계정을 연동하면" in prompt
