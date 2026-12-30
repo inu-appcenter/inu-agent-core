@@ -6,12 +6,17 @@ import json
 import re
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 
-from app.agent.browser.controller import browser_tool_schemas
-from app.agent.campus_search import campus_search_enabled, search_campus_web_schema
+from app.agent.browser.controller import BROWSER_TOOL_NAMES, browser_tool_schemas
+from app.agent.campus_search import SEARCH_CAMPUS_WEB, campus_search_enabled, search_campus_web_schema
 from app.agent.context_budget import compact_messages_to_budget, is_context_overflow_error
-from app.agent.control_tools import control_tool_schemas
-from app.agent.knowledge_search import knowledge_search_enabled, search_knowledge_schema
-from app.agent.notice_search import search_notices_schema
+from app.agent.control_tools import (
+    CONTROL_TOOL_NAMES,
+    control_tool_schemas,
+    is_mutation_tool,
+    self_settings_change_info,
+)
+from app.agent.knowledge_search import SEARCH_KNOWLEDGE, knowledge_search_enabled, search_knowledge_schema
+from app.agent.notice_search import SEARCH_NOTICES, search_notices_schema
 from app.agent.output_guard import (
     PROMPT_LEAK_REFUSAL,
     _LEAKED_CALL_START_RE,
@@ -19,9 +24,10 @@ from app.agent.output_guard import (
     _TokenSanitizer,
     contains_prompt_leak,
 )
-from app.agent.policy import is_false_completion_after_decline
+from app.agent.policy import has_required_auth, is_false_completion_after_decline, tool_auth_kind
 from app.agent.state import AgentTask
 from app.agent.route_memory import resolve_goal_question
+from app.agent.tool_selector import _hidden_legacy_tools
 from app.agent.turn_context import (
     CallOutcome,
     RunContext,
@@ -33,7 +39,47 @@ from app.agent.turn_context import (
 from app.core.config import settings
 from app.core.logging import logger
 from app.llm.schemas import AgentStreamEvent
+from app.tools.action_tool import ClientActionTool
+from app.tools.agent_job_tool import SCHEDULE_AGENT_JOB
 from app.tools.base import BaseTool
+from app.tools.registry import tool_registry
+
+_BUILTIN_READONLY_TOOLS = frozenset({SEARCH_NOTICES, SEARCH_KNOWLEDGE, SEARCH_CAMPUS_WEB})
+_DISALLOWED_PARALLEL_TOOLS = frozenset({"campus_client_browse", SCHEDULE_AGENT_JOB})
+
+
+def _is_safe_parallel_server_readonly(tc: Dict[str, Any], rt: RunContext) -> bool:
+    """client_action 대기 중에도 인터럽트·상태 변경 없이 선실행 가능한 서버 읽기 전용 도구인지 판별한다."""
+    fn = tc.get("function") or {}
+    tc_name = str(fn.get("name") or "")
+    raw_args = fn.get("arguments")
+    if raw_args is not None and not isinstance(raw_args, dict):
+        return False
+    tc_args = raw_args if isinstance(raw_args, dict) else {}
+    if tc_name in _BUILTIN_READONLY_TOOLS:
+        return True
+    if (
+        tc_name in CONTROL_TOOL_NAMES
+        or tc_name in BROWSER_TOOL_NAMES
+        or tc_name in _DISALLOWED_PARALLEL_TOOLS
+        or tc_name in _hidden_legacy_tools()
+    ):
+        return False
+    tool = tool_registry.get_tool(tc_name)
+    if tool is None:
+        return False
+    if tool.name != tc_name and tool.name not in rt.offered_tools:
+        return False
+    if isinstance(tool, ClientActionTool):
+        return False
+    if tool_auth_kind(tool.name, tool) == "agent" and not has_required_auth(tool.name, tool, rt.exec_context):
+        return False
+    if self_settings_change_info(tool, tc_args) is not None:
+        return False
+    # auto_safe 설정이더라도 일시정지 중인 client_action 뒤에서 저위험 DB 변경이 일어나지 않도록 confirm_all 기준으로 검사
+    if is_mutation_tool(tool, tc_args, autonomy_level="confirm_all"):
+        return False
+    return True
 
 
 @dataclass
@@ -285,9 +331,36 @@ async def run_tool_batch(
         if task.browser.get("url") != prev_url:
             ls.consecutive_browser_steps = 0
         if outcome.pending is not None:
-            outcome.pending.payload["skipped_call_ids"] = [
-                {"id": later["id"], "name": later["function"]["name"]} for later in tool_calls[idx + 1:]
-            ]
+            later_calls = tool_calls[idx + 1:]
+            if outcome.pending.kind == "client_action" and later_calls:
+                after_calls: List[Dict[str, Any]] = []
+                skipped_legacy: List[Dict[str, Any]] = []
+                for later in later_calls:
+                    later_id = later["id"]
+                    later_name = later["function"]["name"]
+                    if _is_safe_parallel_server_readonly(later, rt):
+                        sub_outcome = CallOutcome()
+                        async for sub_ev in handle_call_fn(task, rt, later, sub_outcome):
+                            yield sub_ev, False
+                        if sub_outcome.pending is None:
+                            after_calls.append({
+                                "id": later_id,
+                                "name": later_name,
+                                "completed": True,
+                                "content": sub_outcome.content or "{}",
+                            })
+                            continue
+                        logger.warning(
+                            f"[AGENT_TASK] sibling readonly call unexpectedly paused: tool={later_name} task={task.task_id}"
+                        )
+                    after_calls.append({"id": later_id, "name": later_name, "completed": False})
+                    skipped_legacy.append({"id": later_id, "name": later_name})
+                outcome.pending.payload["after_calls"] = after_calls
+                outcome.pending.payload["skipped_call_ids"] = skipped_legacy
+            else:
+                outcome.pending.payload["skipped_call_ids"] = [
+                    {"id": later["id"], "name": later["function"]["name"]} for later in later_calls
+                ]
             async for ev in pause_fn(task, outcome):
                 yield ev, False
             yield None, True

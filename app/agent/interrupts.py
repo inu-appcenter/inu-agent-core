@@ -28,6 +28,31 @@ def append_skipped_calls(task: AgentTask, skipped_calls: List[Dict[str, Any]]) -
         })
 
 
+def append_after_calls(task: AgentTask, payload: Dict[str, Any]) -> None:
+    after_calls = payload.get("after_calls")
+    if isinstance(after_calls, list):
+        reason = "앞선 단계에서 사용자 응답을 기다리느라 실행하지 않았습니다. 필요하면 다시 호출하세요."
+        for item in after_calls:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            if item.get("completed"):
+                task.messages.append({
+                    "role": "tool",
+                    "tool_call_id": item["id"],
+                    "name": item.get("name") or "",
+                    "content": str(item.get("content") or "{}"),
+                })
+            else:
+                task.messages.append({
+                    "role": "tool",
+                    "tool_call_id": item["id"],
+                    "name": item.get("name") or "",
+                    "content": json.dumps({"skipped": True, "reason": reason}, ensure_ascii=False),
+                })
+        return
+    append_skipped_calls(task, payload.get("skipped_call_ids") or [])
+
+
 def close_pending(task: AgentTask, content: str) -> None:
     pending = task.pending
     if pending is None:
@@ -38,7 +63,7 @@ def close_pending(task: AgentTask, content: str) -> None:
         "name": pending.tool_name,
         "content": content,
     })
-    append_skipped_calls(task, pending.payload.get("skipped_call_ids") or [])
+    append_after_calls(task, pending.payload or {})
     task.pending = None
 
 

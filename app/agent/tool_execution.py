@@ -50,7 +50,7 @@ from app.agent.turn_context import (
 )
 from app.core.anonymizer import sanitize_text
 from app.core.logging import logger
-from app.core.ssv_parser import normalize_action_callback_data
+from app.core.ssv_parser import is_internal_do_url, normalize_action_callback_data
 from app.llm.schemas import AgentStreamEvent, AskUserPayload, ChatRequest, PlanItemPayload
 from app.orchestrator.card_synthesizer import CardSynthesizer
 from app.tools.base import BaseTool
@@ -379,6 +379,65 @@ async def handle_builtin_search(
     )
 
 
+async def append_sitemap_hints(url: str, content: str, query: str, *, limit: int = 6) -> str:
+    """browser_open 성공 시 SiteMenuMap에서 검증된 직행 메뉴 바로가기를 스냅샷 끝에 붙인다."""
+    if not url or not content or content.lstrip().startswith('{"error":'):
+        return content
+    try:
+        import asyncio
+        from urllib.parse import urlparse
+
+        from app.agent.site_map import site_menu_map
+
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            return content
+        path = (parsed.path or "/").lower()
+        is_root = path in ("/", "/index.do", "/nx/", "/nx", "/main.do") or bool(
+            re.fullmatch(r"/sites/[^/]+/index\.do", path) or re.fullmatch(r"/[^/]+/index\.do", path)
+        )
+        menus = await asyncio.wait_for(
+            site_menu_map.lookup_menus([host], query=query, limit=limit),
+            timeout=0.8,
+        )
+        if not menus:
+            return content
+        if host == "www.inu.ac.kr":
+            parts = [p for p in path.split("/") if p]
+            subsite = parts[1] if len(parts) >= 2 and parts[0] == "sites" else (parts[0] if parts else "")
+            if subsite and subsite not in ("inu", "bbs", "index.do", "main.do"):
+                menus = [
+                    m for m in menus
+                    if f"/{subsite}/" in str(m.get("url") or "").lower()
+                    or f"/sites/{subsite}/" in str(m.get("url") or "").lower()
+                ]
+                if not menus:
+                    return content
+        q_tokens = [t for t in re.findall(r"[a-z0-9가-힣]{2,}", (query or "").lower())]
+        if not is_root and q_tokens:
+            matched = [
+                m for m in menus
+                if any(tok in f"{m.get('label', '')} {m.get('url', '')}".lower() for tok in q_tokens)
+            ]
+            menus = matched
+        elif not is_root:
+            return content
+        if not menus:
+            return content
+        # 이미 스냅샷 본문에 들어 있는 동일한 URL은 중복 표시하지 않는다
+        filtered = [m for m in menus if m.get("url") and m["url"] not in content]
+        if not filtered:
+            return content
+        lines = ["[자동 확인된 사이트 메뉴 바로가기]"]
+        for m in filtered[:limit]:
+            lines.append(f"- {m['label']}: {m['url']}")
+        return _truncate(content + "\n\n" + "\n".join(lines), BROWSER_RESULT_CHARS)
+    except Exception as exc:
+        logger.debug(f"[AGENT] append_sitemap_hints skipped: {exc}")
+        return content
+
+
 async def execute_browser_tool(
     task: AgentTask,
     rt: RunContext,
@@ -455,6 +514,12 @@ async def execute_browser_tool(
         trace_entry["ok"] = True
         trace_entry["url"] = str(task.browser.get("url") or trace_entry["url"])
         task.browser_trace.append(trace_entry)
+    if not is_err and trace_op == "open":
+        content_text = await append_sitemap_hints(
+            str(task.browser.get("url") or trace_entry["url"]),
+            content_text,
+            task.latest_user_message() or "",
+        )
     outcome.content = content_text
 
 
@@ -594,7 +659,17 @@ def _epoch_to_kst_str(value: Any) -> str:
 
 
 def _compact_action_data_for_llm(domain: str, data: Any) -> Any:
-    """카드 합성 이후 LLM에 전달할 때만 LMS 이벤트의 비대한 메타데이터를 핵심 필드로 압축한다."""
+    """카드 합성 이후 LLM에 전달할 때만 LMS 이벤트의 비대한 메타데이터를 압축하고 내부 SSV/.do 경로를 제거한다."""
+    if isinstance(data, dict):
+        drop_keys = set()
+        if "ssv" in data:
+            drop_keys.add("ssv")
+        if "rawSsv" in data:
+            drop_keys.add("rawSsv")
+        if is_internal_do_url(data.get("url")):
+            drop_keys.add("url")
+        if drop_keys:
+            data = {k: v for k, v in data.items() if k not in drop_keys}
     if domain == "LMS" and isinstance(data, dict) and isinstance(data.get("events"), list):
         compact_events: List[Dict[str, Any]] = []
         for ev in data["events"]:

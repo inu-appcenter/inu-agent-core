@@ -66,6 +66,7 @@ from app.agent.state import AgentTask, PendingInterrupt, strip_secrets
 from app.agent.store import agent_task_store
 from app.agent.telemetry import build_implicit_signal_coro, load_memory_hints, record_turn
 from app.agent.tool_execution import (
+    append_sitemap_hints,
     execute_browser_tool,
     execute_domain_tool,
     handle_builtin_search,
@@ -148,9 +149,23 @@ def _close_dangling_tool_calls(task: AgentTask) -> None:
     if tail_msg.get("role") != "assistant":
         return
     tool_calls = tail_msg.get("tool_calls") or []
+    completed_after: Dict[str, Dict[str, Any]] = {}
+    if task.pending is not None:
+        for item in (task.pending.payload or {}).get("after_calls") or []:
+            if isinstance(item, dict) and item.get("completed") and item.get("id"):
+                completed_after[str(item["id"])] = item
     for tc in tool_calls:
         tc_id = tc.get("id")
         if not tc_id or tc_id in answered_ids:
+            continue
+        if tc_id in completed_after:
+            done_item = completed_after[tc_id]
+            msgs.append({
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "name": str(done_item.get("name") or (tc.get("function") or {}).get("name", "")),
+                "content": str(done_item.get("content") or "{}"),
+            })
             continue
         msgs.append({
             "role": "tool",
@@ -305,7 +320,16 @@ class AgentRuntime:
                 if task.status != "running":
                     return
             elif kind == "client_action":
-                for ev in self._apply_action_result(task, rt, success, data, error_code, error_message):
+                browser_op = str((task.pending.payload or {}).get("browser_op") or "")
+                events, content = resolve_action_result(task, rt, success, data, error_code, error_message)
+                if success and browser_op in ("open", "open_escalated"):
+                    content = await append_sitemap_hints(
+                        str(task.browser.get("url") or (task.pending.payload or {}).get("url") or ""),
+                        content,
+                        task.latest_user_message() or "",
+                    )
+                self._close_pending(task, content)
+                for ev in events:
                     yield ev
 
             async for ev in self._run_loop(task, rt):

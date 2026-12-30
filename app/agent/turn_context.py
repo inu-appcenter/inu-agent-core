@@ -540,16 +540,18 @@ def _mask(text: str) -> str:
 
 
 def _domain_for_action(action_id: str, category: str) -> str:
-    a = action_id.lower()
-    if any(k in a for k in ("timetable", "sreg", "tlsn")):
-        return "TIMETABLE"
-    if any(k in a for k in ("grade", "mrks")):
-        return "GRADE"
-    if any(k in a for k in ("lms", "assign", "course")):
+    a = (action_id or "").strip().lower()
+    core_id = a[4:] if a.startswith("act_") else a
+    cat = (category or "").strip().upper()
+    if core_id.startswith("lms_") or cat == "LMS":
         return "LMS"
-    if any(k in a for k in ("library", "lib", "seat")):
+    if core_id.startswith(("lib_", "library_")) or cat == "LIBRARY":
         return "LIBRARY"
-    return (category or "PORTAL").upper()
+    if any(k in core_id for k in ("timetable", "tlsn")):
+        return "TIMETABLE"
+    if any(k in core_id for k in ("grade_report", "semester_grades", "full_academic_record", "mrks")):
+        return "GRADE"
+    return cat or "PORTAL"
 
 
 def assign_call_ids(response: Dict[str, Any]) -> List[Dict[str, Any]]:

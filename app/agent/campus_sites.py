@@ -45,7 +45,7 @@ DEPT_SITES: List[Tuple[str, str]] = [
     ("조형예술학부", "https://finearts.inu.ac.kr"),
     ("디자인학부", "https://design.inu.ac.kr"),
     ("공연예술학과", "https://uipa10.inu.ac.kr"),
-    ("스포츠과학부", "http://sports.inu.ac.kr"),
+    ("스포츠과학부", "https://sports.inu.ac.kr"),
     ("운동건강학부", "https://uiex.inu.ac.kr"),
     ("국어교육과", "https://edukorean.inu.ac.kr"),
     ("영어교육과", "https://eduenglish.inu.ac.kr"),
