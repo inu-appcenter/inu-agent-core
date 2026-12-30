@@ -28,6 +28,9 @@ HIDDEN_LEGACY_TOOLS = frozenset({
     "action_portal_download_syllabus",
 })
 _MEMORY_INTENT_RE = re.compile(r"기억해|기억하고\s*있|기억\s*지워|메모리|잊어\s*줘|저장해\s*둬|내\s*정보\s*저장")
+_JOB_MANAGE_INTENT_RE = re.compile(
+    r"알림\s*목록|감시\s*목록|예약\s*작업|등록\s*(?:안\s*)?된\s*거|취소한\s*거.{0,15}등록|켜져\s*있는\s*알림|등록돼\s*있|등록되어\s*있|알림\s*뭐\s*있|감시\s*뭐\s*있"
+)
 KNOWLEDGE_LEGACY_TOOLS = frozenset({"inuai_knowledge_search", "api_inu_ai_knowledge"})
 _INIT_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 
@@ -119,10 +122,27 @@ async def select_tools_for_turn(task: AgentTask, rt: RunContext, *, retriever: A
     for name in reversed(task.pinned_tools):
         add(tool_registry.get_tool(name))
     latest_msg = task.latest_user_message() or ""
+    prev_msg = previous_user_message(task)
+    combined_recent = f"{prev_msg} {latest_msg}".strip()
+    allow_schedule_tool = (
+        SCHEDULE_AGENT_JOB in task.pinned_tools
+        or bool(SCHEDULE_INTENT_RE.search(latest_msg))
+        or bool(SCHEDULE_INTENT_RE.search(prev_msg))
+    )
+    saw_schedule_call = any(
+        msg.get("role") == "tool" and msg.get("name") == SCHEDULE_AGENT_JOB
+        for msg in task.messages[-10:]
+    )
     if _MEMORY_INTENT_RE.search(latest_msg):
         add(_exact_tool("manage_agent_memory"))
-    if SCHEDULE_INTENT_RE.search(latest_msg):
+    if allow_schedule_tool:
         add(_exact_tool(SCHEDULE_AGENT_JOB))
+    if (
+        allow_schedule_tool
+        or saw_schedule_call
+        or task.declined_turn is not None
+        or _JOB_MANAGE_INTENT_RE.search(combined_recent)
+    ):
         add(_exact_tool("manage_agent_jobs"))
 
     # 2. 시맨틱 검색 결과
@@ -133,11 +153,31 @@ async def select_tools_for_turn(task: AgentTask, rt: RunContext, *, retriever: A
             top_k=RETRIEVE_TOP_K,
         )
         for t in retrieved:
+            if t.name == SCHEDULE_AGENT_JOB and not allow_schedule_tool:
+                continue
             add(t)
     except Exception as e:
         logger.warning(f"[AGENT_TASK] tool retrieval failed: {e}")
 
-    # 3. 상시 사용 가능 도구
+    # 3. 활성 pinned 도구와 같은 사이트의 정형 도구 연속성 확보 (단말기 연동 시 최대 6개)
+    if rt.has_action_runner and task.pinned_tools and len(selected) < MAX_DOMAIN_TOOLS:
+        try:
+            from app.tools.campus_site_directory import CampusSiteDirectoryTool
+
+            added_siblings = 0
+            for site in CampusSiteDirectoryTool.sites_for_pinned_tools(list(task.pinned_tools)):
+                for tool_name in site.get("fast_tools") or []:
+                    if added_siblings >= 6 or len(selected) >= MAX_DOMAIN_TOOLS:
+                        break
+                    if tool_name in seen:
+                        continue
+                    add(_exact_tool(tool_name))
+                    if tool_name in seen:
+                        added_siblings += 1
+        except Exception as exc:
+            logger.debug(f"[AGENT_TASK] sibling fast_tools skipped: {exc}")
+
+    # 4. 상시 사용 가능 도구
     for name in ALWAYS_AVAILABLE_TOOLS:
         add(tool_registry.get_tool(name))
 

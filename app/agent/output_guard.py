@@ -22,8 +22,34 @@ INTERNAL_TOOL_RE = re.compile(
 )
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^<>|\n]{0,24}\|?>|<\|>")
+_WRAPPED_REF_TAG_RE = re.compile(r"\(\s*`?\[e\d+\]`?\s*\)|`\[e\d+\]`")
 _INTERNAL_REF_TAG_RE = re.compile(r"\[e\d+\](?!\()[ \t]*")
-_PARTIAL_REF_TAIL_RE = re.compile(r"\[(?:e\d{0,6})?$")
+_INTERNAL_KB_TAG_RE = re.compile(r"[ \t]*\[K\d+(?:\s*,\s*K\d+)*\](?!\()")
+_PARTIAL_REF_TAIL_RE = re.compile(r"\[(?:e\d{0,6}|K[\d,\s]{0,24})?$")
+_EMPTY_BACKTICK_PAREN_RE = re.compile(r"\(\s*`{1,3}\s*`{1,3}\s*\)|\(\s*\)")
+_INTERNAL_MENU_CODE_RE = re.compile(
+    r"(?:\(\s*)?(?:또는\s*)?(?:메뉴\s*(?:번호|코드|ID)\s*[:：]?\s*)?(?<!menu=)(?<![A-Za-z0-9_])M00\d{4}(?![A-Za-z0-9_])(?:\s*(?:로|으로)\s*바로\s*이동\s*가능합니다\.?)?(?:\s*\))?"
+)
+_STREAM_TAIL_HOLD_RE = re.compile(
+    r"(?:\(\s*`{0,3}(?:\[(?:e\d{0,6}|K[\d,\s]{0,24})?)?"
+    r"|`{1,3}\[(?:e\d{0,6}|K[\d,\s]{0,24})?"
+    r"|\[(?:e\d{0,6}|K[\d,\s]{0,24})?"
+    r"|\(\s*`{1,3}\s*`{0,2}"
+    r"|(?<!menu=)M0{0,2}\d{0,3}"
+    r"|\[[^\]\n]{1,60}\]\(\s*<?https?://[^)\n]{0,80}"
+    r"|<https?://[^>\s\n]{0,80}"
+    r"|https?://(?:s|su|sug|suga|sugan|sugang|c|cy|cyb|cybe|cyber)[^\s)>\n]{0,80})$",
+    re.IGNORECASE,
+)
+_FORBIDDEN_MD_LINK_RE = re.compile(
+    r"\[([^\]]+)\]\(\s*<?https?://((?:sugang|cyber)\.inu\.ac\.kr)[^)\s>]*>?\s*\)",
+    re.IGNORECASE,
+)
+_FORBIDDEN_RAW_URL_RE = re.compile(
+    r"<?https?://((?:sugang|cyber)\.inu\.ac\.kr)[^\s)>]*>?",
+    re.IGNORECASE,
+)
+_ANGLE_URL_RE = re.compile(r"<(https?://[^>\s]+)>", re.IGNORECASE)
 _LEAKED_CALL_START_RE = re.compile(r"call:[A-Za-z_]")
 _LEAKED_CALL_RE = re.compile(r"call:([A-Za-z_]\w*)\s*\{(.*?)\}(?=\s*(?:call:|$))", re.S)
 _CALL_PREFIXES = ("call:", "call", "cal", "ca", "c")
@@ -71,11 +97,21 @@ class _TokenSanitizer:
             text = text.lstrip(" \t")
             if text:
                 self._eat_space = False
+        if _WRAPPED_REF_TAG_RE.search(text):
+            text = _WRAPPED_REF_TAG_RE.sub("", text)
         if _INTERNAL_REF_TAG_RE.search(text):
             ends_with_ref = bool(re.search(r"\[e\d+\](?!\()$", text))
             text = _INTERNAL_REF_TAG_RE.sub("", text)
             if ends_with_ref:
                 self._eat_space = True
+        if _INTERNAL_KB_TAG_RE.search(text):
+            text = _INTERNAL_KB_TAG_RE.sub("", text)
+        if "M00" in text:
+            text = _INTERNAL_MENU_CODE_RE.sub("", text)
+        if "``" in text or "()" in text:
+            text = _EMPTY_BACKTICK_PAREN_RE.sub("", text)
+        if "http://" in text.lower() or "https://" in text.lower():
+            text = _unlink_forbidden_domains(text)
         m = _LEAKED_CALL_START_RE.search(text)
         if m:
             self.muted = True
@@ -85,7 +121,7 @@ class _TokenSanitizer:
             self._held, text = text[idx:], text[:idx]
         elif text.endswith("<"):
             self._held, text = "<", text[:-1]
-        elif (rm := _PARTIAL_REF_TAIL_RE.search(text)) is not None:
+        elif (rm := _STREAM_TAIL_HOLD_RE.search(text)) is not None:
             idx = rm.start()
             self._held, text = text[idx:], text[:idx]
         else:
@@ -99,7 +135,12 @@ class _TokenSanitizer:
         held, self._held = self._held, ""
         if self.muted:
             return ""
+        held = _WRAPPED_REF_TAG_RE.sub("", held)
         held = _INTERNAL_REF_TAG_RE.sub("", held)
+        held = _INTERNAL_KB_TAG_RE.sub("", held)
+        held = _INTERNAL_MENU_CODE_RE.sub("", held)
+        held = _EMPTY_BACKTICK_PAREN_RE.sub("", held)
+        held = _unlink_forbidden_domains(held)
         return held if held == "<" or held in _CALL_PREFIXES else held.replace("<|", "")
 
 
@@ -229,8 +270,20 @@ def _strip_react_json_wrappers(text: str) -> str:
     return "".join(out)
 
 
+def _unlink_forbidden_domains(text: str) -> str:
+    """수강신청(sugang)·구 이러닝(cyber) 도메인은 클릭 가능한 링크나 스킴 없이 평문 도메인으로만 남긴다."""
+    def _md_repl(match: re.Match) -> str:
+        label, host = match.group(1).strip(), match.group(2).lower()
+        return host if label.lower() == host or "sugang" in label.lower() or "cyber" in label.lower() else f"{label} ({host})"
+
+    out = _FORBIDDEN_MD_LINK_RE.sub(_md_repl, text)
+    out = _FORBIDDEN_RAW_URL_RE.sub(lambda m: m.group(1).lower(), out)
+    out = _ANGLE_URL_RE.sub(lambda m: m.group(1), out)
+    return out
+
+
 def sanitize_user_facing_text(text: str) -> str:
-    """사용자 노출 텍스트에서 깨진 제어 토큰·thought 블록·ReAct 래퍼만 제거한다."""
+    """사용자 노출 텍스트에서 깨진 제어 토큰·thought 블록·ReAct 래퍼·내부 태그·금지 링크를 제거한다."""
     if not text:
         return ""
     out = _SPECIAL_TOKEN_RE.sub("", text)
@@ -240,7 +293,12 @@ def sanitize_user_facing_text(text: str) -> str:
     out = _THOUGHT_LINE_RE.sub("\n", out)
     out = _INLINE_THOUGHT_RE.sub("", out)
     out = _LEAKED_CALL_TEXT_RE.sub("", out)
+    out = _WRAPPED_REF_TAG_RE.sub("", out)
     out = _INTERNAL_REF_TAG_RE.sub("", out)
+    out = _INTERNAL_KB_TAG_RE.sub("", out)
+    out = _INTERNAL_MENU_CODE_RE.sub("", out)
+    out = _EMPTY_BACKTICK_PAREN_RE.sub("", out)
+    out = _unlink_forbidden_domains(out)
     out = re.sub(r"[ \t]{2,}", " ", out)
     return out.strip()
 

@@ -47,6 +47,54 @@ def get_guide_body(site_id: str, max_chars: int = 3200) -> Optional[str]:
     return entry["body"][:max_chars]
 
 
+_SKILL_TOKEN_STOP = frozenset({
+    "알려", "알려줘", "찾아", "찾아줘", "보여", "보여줘", "확인", "확인해", "어디", "어떻게",
+    "있어", "있음", "있나", "해줘", "할수", "가능", "관련", "정보", "페이지", "사이트", "홈페이지",
+    "메뉴", "화면", "링크", "주소", "방법", "안내", "조회", "신청", "인천대학교", "인천대", "학생",
+    "이번", "지난", "다음", "오늘", "지금", "최근", "학기", "우리", "내가", "그거", "거기", "여기",
+})
+
+
+def match_skill_excerpts(query: str, max_guides: int = 2, max_lines: int = 3) -> List[Dict[str, Any]]:
+    """질문 토큰으로 스킬 문서(*.md) 본문 줄을 동적 색인 매칭해 관련 핵심 줄을 반환한다."""
+    raw_tokens = re.findall(r"[A-Za-z0-9가-힣]{2,}", (query or "").lower())
+    tokens = list(dict.fromkeys(t for t in raw_tokens if t not in _SKILL_TOKEN_STOP))
+    if not tokens:
+        return []
+
+    scored_guides: List[tuple[int, str, str, List[str]]] = []
+    for site_id, info in _load().items():
+        body = info.get("body") or ""
+        guide_lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        line_scores: List[tuple[int, str]] = []
+        total_score = 0
+        id_hit = 3 if site_id in tokens else 0
+        for ln in guide_lines:
+            ln_low = ln.lower()
+            hits = sum(1 for t in tokens if t in ln_low)
+            sc = sum(2 if len(t) >= 3 else 1 for t in tokens if t in ln_low) + (2 if hits >= 2 else 0)
+            if sc > 0:
+                line_scores.append((sc, ln[:180]))
+                total_score += sc
+        if total_score + id_hit >= 4 and line_scores:
+            line_scores.sort(key=lambda x: (-x[0], len(x[1])))
+            top_lines: List[str] = []
+            seen_ln: set[str] = set()
+            for _, ln in line_scores:
+                if ln not in seen_ln:
+                    seen_ln.add(ln)
+                    top_lines.append(ln)
+                if len(top_lines) >= max_lines:
+                    break
+            scored_guides.append((total_score + id_hit, site_id, info.get("name") or site_id, top_lines))
+
+    scored_guides.sort(key=lambda x: -x[0])
+    return [
+        {"site_id": sid, "name": name, "lines": lines}
+        for _, sid, name, lines in scored_guides[:max_guides]
+    ]
+
+
 class ReadSiteGuideTool(BaseTool):
     name: str = "read_site_guide"
     description: str = (

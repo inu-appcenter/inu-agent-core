@@ -71,7 +71,7 @@ _MUTATION_RE = re.compile(r"신청|제출|등록|저장|삭제|결제|예약|변
 _SAFE_RE = re.compile(r"조회|검색|보기|목록|내역|현황|더보기|닫기|이전|다음|확인하기|열기|search|view|list", re.I)
 # 입력 폼이 없는 페이지에서 메뉴·화면 진입 용도로 쓰이는 예약/신청 탭·버튼
 _ENTRY_MENU_RE = re.compile(
-    r"^(?:.*?\s)?(?:시설|공간|스터디룸|좌석|열람실|외박|비교과|상담|프로그램)\s*(?:예약|신청)(?:\s*(?:안내|현황|바로가기|메뉴|목록|하기))?$",
+    r"^(?:.*?\s)?(?:시설|공간|스터디룸|좌석|열람실|외박|비교과|상담|진로상담|심리상담|취업상담|진로취업상담|프로그램|입사)\s*(?:예약|신청)(?:\s*(?:안내|현황|바로가기|메뉴|목록|하기))?$",
     re.I,
 )
 _LOGOUT_RE = re.compile(r"로그아웃|logout|log out", re.I)
@@ -301,9 +301,13 @@ def mutation_reason(state: Dict[str, Any], name: str, args: Dict[str, Any]) -> O
             return str(forms[idx].get("method") or "GET").upper() == "GET"
         return False
 
+    def _is_search_field(e: Dict[str, Any]) -> bool:
+        return bool(_SEARCH_FIELD_RE.search(f"{e.get('field') or ''} {e.get('name') or ''}"))
+
     has_form_inputs = any(
         e.get("kind") in ("input", "textarea", "select")
         and not _is_explicit_get_field(e)
+        and not _is_search_field(e)
         for e in (state.get("elements") or [])
         if not e.get("nav")
     )

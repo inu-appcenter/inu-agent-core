@@ -97,11 +97,6 @@ def format_browse_snapshot(raw_snapshot: Any) -> str:
 
     sanitized = sanitize_text(formatted, preserve_campus_email=True)
     sanitized = re.sub(r"\b(?:19|20)\d{7}\b", "[학번 마스킹]", sanitized)
-    sanitized = re.sub(
-        r"([가-힣]{2,4})\s*(?:\([^)]{1,15}\))?\s*님(?=\s*(?:환영|안녕|로그아웃|마이페이지|\||$))",
-        "[사용자]님",
-        sanitized,
-    )
     return sanitized[:6500]
 
 
@@ -401,32 +396,50 @@ async def append_sitemap_hints(url: str, content: str, query: str, *, limit: int
             site_menu_map.lookup_menus([host], query=query, limit=limit),
             timeout=0.8,
         )
-        if not menus:
+        merged: List[Dict[str, str]] = []
+        seen_urls: set[str] = set()
+        for m in menus or []:
+            u = str(m.get("url") or "").strip()
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                merged.append({"label": str(m.get("label") or "").strip(), "url": u})
+        if is_root or query:
+            try:
+                from app.tools.campus_site_directory import CampusSiteDirectoryTool
+
+                for entry in CampusSiteDirectoryTool.entry_urls_for_host(host, path=path, query=query):
+                    u = entry["url"]
+                    if u not in seen_urls:
+                        seen_urls.add(u)
+                        merged.append(entry)
+            except Exception:
+                pass
+        if not merged:
             return content
         if host == "www.inu.ac.kr":
             parts = [p for p in path.split("/") if p]
             subsite = parts[1] if len(parts) >= 2 and parts[0] == "sites" else (parts[0] if parts else "")
             if subsite and subsite not in ("inu", "bbs", "index.do", "main.do"):
-                menus = [
-                    m for m in menus
+                merged = [
+                    m for m in merged
                     if f"/{subsite}/" in str(m.get("url") or "").lower()
                     or f"/sites/{subsite}/" in str(m.get("url") or "").lower()
                 ]
-                if not menus:
+                if not merged:
                     return content
         q_tokens = [t for t in re.findall(r"[a-z0-9가-힣]{2,}", (query or "").lower())]
         if not is_root and q_tokens:
             matched = [
-                m for m in menus
+                m for m in merged
                 if any(tok in f"{m.get('label', '')} {m.get('url', '')}".lower() for tok in q_tokens)
             ]
-            menus = matched
+            merged = matched
         elif not is_root:
             return content
-        if not menus:
+        if not merged:
             return content
         # 이미 스냅샷 본문에 들어 있는 동일한 URL은 중복 표시하지 않는다
-        filtered = [m for m in menus if m.get("url") and m["url"] not in content]
+        filtered = [m for m in merged if m.get("url") and m["url"] not in content]
         if not filtered:
             return content
         lines = ["[자동 확인된 사이트 메뉴 바로가기]"]
@@ -696,7 +709,11 @@ def _compact_action_data_for_llm(domain: str, data: Any) -> Any:
                 "activity_str": str(ev.get("activitystr") or "").strip(),
                 "url": str(ev.get("url") or "").strip(),
             })
-        return {**{k: v for k, v in data.items() if k != "events"}, "events": compact_events}
+        out: Dict[str, Any] = {**{k: v for k, v in data.items() if k != "events"}, "events": compact_events}
+        if not compact_events:
+            out["empty"] = True
+            out["note"] = "현재 마감 예정이거나 미제출로 잡힌 이러닝 과제·퀴즈 일정이 0건입니다."
+        return out
     return data
 
 
