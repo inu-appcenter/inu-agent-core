@@ -56,10 +56,35 @@ _SKILL_TOKEN_STOP = frozenset({
 })
 
 
+_KO_SUFFIXES = (
+    "하려면", "하려는데", "했다가", "려는데", "하는", "했던",
+    "에서", "에게", "한테", "으로", "이랑", "부터", "까지", "처럼", "보다",
+    "님", "랑", "은", "는", "가", "을", "를", "에", "도", "만",
+)
+
+
+def _expand_ko_tokens(raw_tokens: List[str], stop_set: frozenset) -> List[str]:
+    """한국어 조사·어미를 1회 제거해 원형 토큰과 어간 토큰을 함께 돌려준다."""
+    out: List[str] = []
+    seen: set[str] = set()
+    for tok in raw_tokens:
+        if tok not in stop_set and tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+        for suf in _KO_SUFFIXES:
+            if tok.endswith(suf) and len(tok) - len(suf) >= 2:
+                stem = tok[: -len(suf)]
+                if stem not in stop_set and stem not in seen:
+                    seen.add(stem)
+                    out.append(stem)
+                break
+    return out
+
+
 def match_skill_excerpts(query: str, max_guides: int = 2, max_lines: int = 3) -> List[Dict[str, Any]]:
     """질문 토큰으로 스킬 문서(*.md) 본문 줄을 동적 색인 매칭해 관련 핵심 줄을 반환한다."""
     raw_tokens = re.findall(r"[A-Za-z0-9가-힣]{2,}", (query or "").lower())
-    tokens = list(dict.fromkeys(t for t in raw_tokens if t not in _SKILL_TOKEN_STOP))
+    tokens = _expand_ko_tokens(raw_tokens, _SKILL_TOKEN_STOP)
     if not tokens:
         return []
 
@@ -77,11 +102,11 @@ def match_skill_excerpts(query: str, max_guides: int = 2, max_lines: int = 3) ->
             if line_hits:
                 matched_tokens.update(line_hits)
                 sc = sum(2 if len(t) >= 3 else 1 for t in line_hits) + (2 if len(line_hits) >= 2 else 0)
-                line_scores.append((sc, ln[:180]))
+                line_scores.append((sc, ln[:340]))
                 total_score += sc
         if (
             (len(matched_tokens) >= 2 or id_hit > 0 or any(len(t) >= 4 for t in matched_tokens))
-            and (total_score + id_hit >= 5)
+            and (total_score + id_hit >= 4)
             and line_scores
         ):
             line_scores.sort(key=lambda x: (-x[0], len(x[1])))

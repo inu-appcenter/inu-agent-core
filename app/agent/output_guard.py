@@ -30,22 +30,39 @@ _INTERNAL_MENU_CODE_RE = re.compile(
     r"(?:\(\s*)?(?:또는\s*)?(?:메뉴\s*(?:번호|코드|ID)\s*[:：]?\s*)?(?<![mM][eE][nN][uU]=)(?<![A-Za-z0-9_])M00\d{4}(?![A-Za-z0-9_])(?:\s*(?:로|으로)\s*바로\s*이동\s*가능합니다\.?)?(?:\s*\))?"
 )
 _FORBIDDEN_MD_LINK_RE = re.compile(
-    r"\[([^\]]+)\]\(\s*<?https?://((?:sugang|cyber)\.inu\.ac\.kr)(?=[/?#:\s)>,;]|$|\.(?:[\s)>,;]|$))(?:[^\s)>]*[^\s)>,.;])?>?\s*\)",
+    r"\[([^\]]+)\]\(\s*<?https?://(?:www\.)?((?:sugang|cyber)\.inu\.ac\.kr)(?=[/?#:\s)`>,;]|$|\.(?:[\s)`>,;]|$))(?:[^\s)>`]*[^\s)>`,.;])?>?\s*\)",
+    re.IGNORECASE,
+)
+_BACKTICK_FORBIDDEN_MD_RE = re.compile(
+    r"(?<!`)`\[([^\]]+)\]\(\s*<?https?://(?:www\.)?((?:sugang|cyber)\.inu\.ac\.kr)(?=[/?#:\s)`>,;]|$|\.(?:[\s)`>,;]|$))(?:[^\s)>`]*[^\s)>`,.;])?>?\s*\)`(?!`)",
+    re.IGNORECASE,
+)
+_BACKTICK_FORBIDDEN_RE = re.compile(
+    r"(?<!`)`<?(?:https?://)?(?:www\.)?((?:sugang|cyber)\.inu\.ac\.kr)(?=[/?#:\s`>,;]|$|\.(?:[\s`>,;]|$))(?:[^\s`>]*[^\s`>,.;])?>?([.,;]?)`(?!`)",
+    re.IGNORECASE,
+)
+_BACKTICK_URL_RE = re.compile(
+    r"(?<!`)`<?(https?://[^\s`<>]+)>?`(?!`)",
     re.IGNORECASE,
 )
 _FORBIDDEN_RAW_URL_RE = re.compile(
-    r"<?https?://((?:sugang|cyber)\.inu\.ac\.kr)(?=[/?#:\s)>,;]|$|\.(?:[\s)>,;]|$))(?:[^\s)>]*[^\s)>,.;])?>?",
+    r"<?https?://(?:www\.)?((?:sugang|cyber)\.inu\.ac\.kr)(?=[/?#:\s)`>,;]|$|\.(?:[\s)`>,;]|$))(?:[^\s)>`]*[^\s)>`,.;])?>?",
+    re.IGNORECASE,
+)
+_FORBIDDEN_WWW_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.])www\.((?:sugang|cyber)\.inu\.ac\.kr)(?=[/?#:\s)`>,;]|$|\.(?:[\s)`>,;]|$))(?:[^\s)>`]*[^\s)>`,.;])?",
     re.IGNORECASE,
 )
 _ANGLE_URL_RE = re.compile(r"<(https?://[^>\s]+)>", re.IGNORECASE)
 _STREAM_TAIL_HOLD_RE = re.compile(
     r"(?:\([ \t]*`{0,3}(?:\[(?:e\d{0,6}|K[\d,\sK]{0,24})\][ \t]*`{0,3}|\[(?:e\d{0,6}|K[\d,\sK]{0,24})?)?"
     r"|`{1,3}(?:\[(?:e\d{0,6}|K[\d,\sK]{0,24})\][ \t]*`{0,3}|\[(?:e\d{0,6}|K[\d,\sK]{0,24})?)?"
-    r"|\[[^\]\n]{0,60}\]?"
-    r"|\[[^\]\n]{1,60}\]\([ \t]*<?[^)\n]{0,160}"
-    r"|<h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^>\s\n]{0,160})?)?)?)?)?)?)?"
-    r"|(?<![A-Za-z0-9_])https?://[^\s)>\n]{0,160}"
-    r"|(?<![A-Za-z0-9_])h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^\s)>\n]{0,160})?)?)?)?)?)?)?)$",
+    r"|`?\[[^\]\n]{0,60}\]?"
+    r"|`?\[[^\]\n]{1,60}\]\([ \t]*<?[^)\n]{0,220}\)?"
+    r"|(?<!`)`<?(?:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^\s`\n]{0,220})?)?)?)?)?)?)?|w(?:w(?:w(?:\.[^\s`\n]{0,120})?)?)?|s(?:u(?:g(?:a(?:n(?:g(?:\.[^\s`\n]{0,120})?)?)?)?)?)?|c(?:y(?:b(?:e(?:r(?:\.[^\s`\n]{0,120})?)?)?)?)?)?"
+    r"|<h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^>\s\n]{0,220})?)?)?)?)?)?)?"
+    r"|(?<![A-Za-z0-9_])https?://[^\s)>`\n]{0,220}"
+    r"|(?<![A-Za-z0-9_])(?:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^\s)>`\n]{0,220})?)?)?)?)?)?)?|w(?:w(?:w(?:\.[^\s)>`\n]{0,120})?)?)?))$",
     re.IGNORECASE,
 )
 _LEAKED_CALL_START_RE = re.compile(r"call:[A-Za-z_]")
@@ -98,7 +115,8 @@ class _TokenSanitizer:
             text = _INTERNAL_KB_TAG_RE.sub("", text)
         if "``" in text or "`" in text:
             text = _EMPTY_BACKTICK_PAREN_RE.sub("", text)
-        if "http://" in text.lower() or "https://" in text.lower():
+        low = text.lower()
+        if "http://" in low or "https://" in low or "sugang" in low or "cyber" in low:
             text = _unlink_forbidden_domains(text)
         return text
 
@@ -115,15 +133,21 @@ class _TokenSanitizer:
         if m:
             self.muted = True
             return self._sanitize_complete_chunk(raw[: m.start()])
+        if "`" in raw:
+            raw_low = raw.lower()
+            if "http://" in raw_low or "https://" in raw_low or "sugang" in raw_low or "cyber" in raw_low:
+                raw = _BACKTICK_FORBIDDEN_MD_RE.sub(_forbidden_md_repl, raw)
+                raw = _BACKTICK_FORBIDDEN_RE.sub(lambda m: m.group(1).lower() + (m.group(2) or ""), raw)
+                raw = _BACKTICK_URL_RE.sub(lambda m: m.group(1), raw)
         if "<|" in raw:
             idx = raw.rfind("<|")
             self._held, raw = raw[idx:], raw[:idx]
-        elif raw.endswith("<"):
-            self._held, raw = "<", raw[:-1]
         elif (rm := _STREAM_TAIL_HOLD_RE.search(raw)) is not None:
             candidate = raw[rm.start():]
-            if len(candidate) <= 240:
+            if len(candidate) <= 280:
                 self._held, raw = candidate, raw[: rm.start()]
+        elif raw.endswith("<"):
+            self._held, raw = "<", raw[:-1]
         else:
             for pre in _CALL_PREFIXES:
                 if raw.endswith(pre):
@@ -265,14 +289,19 @@ def _strip_react_json_wrappers(text: str) -> str:
     return "".join(out)
 
 
+def _forbidden_md_repl(match: re.Match) -> str:
+    label, host = match.group(1).strip(), match.group(2).lower()
+    return host if label.lower() == host or "sugang" in label.lower() or "cyber" in label.lower() else f"{label} ({host})"
+
+
 def _unlink_forbidden_domains(text: str) -> str:
     """수강신청(sugang)·구 이러닝(cyber) 도메인은 클릭 가능한 링크나 스킴 없이 평문 도메인으로만 남긴다."""
-    def _md_repl(match: re.Match) -> str:
-        label, host = match.group(1).strip(), match.group(2).lower()
-        return host if label.lower() == host or "sugang" in label.lower() or "cyber" in label.lower() else f"{label} ({host})"
-
-    out = _FORBIDDEN_MD_LINK_RE.sub(_md_repl, text)
+    out = _BACKTICK_FORBIDDEN_MD_RE.sub(_forbidden_md_repl, text)
+    out = _FORBIDDEN_MD_LINK_RE.sub(_forbidden_md_repl, out)
+    out = _BACKTICK_FORBIDDEN_RE.sub(lambda m: m.group(1).lower() + (m.group(2) or ""), out)
+    out = _BACKTICK_URL_RE.sub(lambda m: m.group(1), out)
     out = _FORBIDDEN_RAW_URL_RE.sub(lambda m: m.group(1).lower(), out)
+    out = _FORBIDDEN_WWW_RE.sub(lambda m: m.group(1).lower(), out)
     out = _ANGLE_URL_RE.sub(lambda m: m.group(1), out)
     return out
 

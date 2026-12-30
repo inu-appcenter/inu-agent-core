@@ -14,6 +14,53 @@ from app.tools.base import BaseTool
 _SITES_JSON_PATH = Path(__file__).parent / "campus_sites.json"
 
 
+_GENERIC_SUBTOKEN_STOP = frozenset({
+    "연구", "연구실", "실험실", "강의실", "사무실", "행정실", "학생", "교수", "학교", "대학",
+    "센터", "본부", "시스템", "지원", "안내", "교육", "관리", "신청", "조회", "확인", "예약",
+})
+
+
+def _matches_proximity_phrase(q_lower: str, kw: str, max_gap: int = 4) -> bool:
+    """공백 포함 키워드(예: '강의실 예약')가 문장 경계 없이 max_gap자 이내 순서대로 인접 등장하는지 판별한다."""
+    parts = [p for p in kw.split() if p]
+    if len(parts) < 2:
+        return bool(parts and parts[0] in q_lower)
+    pattern = rf"[^?.!,\n]{{0,{max_gap}}}".join(re.escape(p) for p in parts)
+    return bool(re.search(pattern, q_lower))
+
+
+def _score_site_for_query(site: Dict[str, Any], q_lower: str, tokens: List[str]) -> int:
+    score = 0
+    sid = str(site.get("site_id") or "").lower()
+    name = str(site.get("name") or "").lower()
+    desc = str(site.get("description") or "").lower()
+    keywords = [str(k).lower() for k in site.get("keywords", [])]
+    if sid and len(sid) >= 3 and sid in q_lower:
+        score += 15
+    for kw in keywords:
+        if len(kw) < 2:
+            continue
+        if " " in kw:
+            if _matches_proximity_phrase(q_lower, kw):
+                score += 10
+        elif kw in q_lower:
+            score += 10
+        elif any(
+            (tok in kw or kw in tok)
+            for tok in tokens
+            if tok not in _GENERIC_SUBTOKEN_STOP and len(tok) >= 2
+        ):
+            score += 4
+    for tok in tokens:
+        if tok in _GENERIC_SUBTOKEN_STOP:
+            continue
+        if tok in name:
+            score += 5
+        if tok in desc:
+            score += 2
+    return score
+
+
 class CampusSiteDirectoryTool(BaseTool):
     name: str = "lookup_campus_sites"
     description: str = (
@@ -89,7 +136,7 @@ class CampusSiteDirectoryTool(BaseTool):
             "family_safetylabs": {
                 "auth_type": "PORTAL_SSO",
                 "description": "연구실안전관리시스템 (연구실 안전교육 이수, 정기점검, 사고 신고, 법정교육)",
-                "keywords": ["연구실안전", "안전교육", "안전관리시스템", "safetylabs", "실험실안전", "법정교육"],
+                "keywords": ["연구실 안전", "실험실 안전", "연구실안전", "안전교육", "안전관리시스템", "safetylabs", "실험실안전", "법정교육"],
             },
             "family_liberaledu": {
                 "description": "기초교육원 (교양 교육과정, 기초학력 진단, 글쓰기·의사소통 클리닉, 핵심교양 안내)",
@@ -203,7 +250,7 @@ class CampusSiteDirectoryTool(BaseTool):
                 "allowed_hosts": ["fm.inu.ac.kr"],
                 "auth_type": "NONE",
                 "description": "학내 강의실, 세미나실, 강당, 회의실 등 공간 예약 현황 조회 및 신청",
-                "keywords": ["공간예약", "시설예약", "강의실대관", "강당", "fm", "대관"],
+                "keywords": ["공간예약", "시설예약", "강의실예약", "강의실 예약", "강의실 대여", "강의실 빌리", "세미나실 예약", "강의실대관", "강당", "fm", "대관"],
                 "entry_urls": {"메인": "https://fm.inu.ac.kr/icu/reserve_guest.jsp"},
                 "fast_tools": [],
             },
@@ -215,34 +262,17 @@ class CampusSiteDirectoryTool(BaseTool):
     @classmethod
     def match_related_sites(cls, query: str, limit: int = 3, min_score: int = 10) -> List[Dict[str, Any]]:
         """질문과 관련도가 높은 공식 사이트 메타데이터를 메모리 캐시에서 즉시 반환한다."""
-        from app.agent.skills import guide_exists
+        from app.agent.skills import _expand_ko_tokens, guide_exists
 
         sites = cls._load_sites()
         q_lower = (query or "").strip().lower()
         if not sites or not q_lower:
             return []
-        tokens = [t for t in re.findall(r"[a-z0-9가-힣]+", q_lower) if len(t) >= 2]
+        raw_tokens = [t for t in re.findall(r"[a-z0-9가-힣]+", q_lower) if len(t) >= 2]
+        tokens = _expand_ko_tokens(raw_tokens, frozenset())
         scored: List[tuple[int, Dict[str, Any]]] = []
         for site in sites:
-            score = 0
-            sid = str(site.get("site_id") or "").lower()
-            name = str(site.get("name") or "").lower()
-            desc = str(site.get("description") or "").lower()
-            keywords = [str(k).lower() for k in site.get("keywords", [])]
-            if sid and len(sid) >= 3 and sid in q_lower:
-                score += 15
-            for kw in keywords:
-                if len(kw) < 2:
-                    continue
-                if kw in q_lower:
-                    score += 10
-                elif any(tok in kw or kw in tok for tok in tokens):
-                    score += 4
-            for tok in tokens:
-                if tok in name:
-                    score += 5
-                if tok in desc:
-                    score += 2
+            score = _score_site_for_query(site, q_lower, tokens)
             if score >= min_score:
                 scored.append((score, site))
         scored.sort(key=lambda x: -x[0])
@@ -362,30 +392,15 @@ class CampusSiteDirectoryTool(BaseTool):
             if exact:
                 return await self._format_response_async(exact, query, agent_browser=bool((context or {}).get("agent_browser")))
 
+        from app.agent.skills import _expand_ko_tokens
+
         q_lower = query.lower()
-        tokens = [t for t in re.findall(r"[a-z0-9가-힣]+", q_lower) if len(t) >= 2]
+        raw_tokens = [t for t in re.findall(r"[a-z0-9가-힣]+", q_lower) if len(t) >= 2]
+        tokens = _expand_ko_tokens(raw_tokens, frozenset())
 
         scored: List[tuple[int, Dict[str, Any]]] = []
         for site in sites:
-            score = 0
-            sid = str(site.get("site_id", "")).lower()
-            name = str(site.get("name", "")).lower()
-            desc = str(site.get("description", "")).lower()
-            keywords = [str(k).lower() for k in site.get("keywords", [])]
-
-            if sid and sid in q_lower:
-                score += 15
-            for kw in keywords:
-                if kw in q_lower:
-                    score += 10
-                elif any(tok in kw or kw in tok for tok in tokens):
-                    score += 4
-            for tok in tokens:
-                if tok in name:
-                    score += 5
-                if tok in desc:
-                    score += 2
-
+            score = _score_site_for_query(site, q_lower, tokens)
             if score > 0:
                 scored.append((score, site))
 
