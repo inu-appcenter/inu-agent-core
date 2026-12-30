@@ -142,8 +142,8 @@ def validate_inu_url(url: str) -> Tuple[bool, str]:
             )
         return (
             False,
-            "수강신청 사이트(sugang.inu.ac.kr)는 에이전트가 접근할 수 없습니다. "
-            "개설 강의·강의계획서 조회는 포털 통합정보시스템(https://erp.inu.ac.kr:8443/nx/#menu=M002483)을 이용하세요.",
+            "수강신청 사이트(sugang.inu.ac.kr)는 챗불이 에이전트가 접근·안내·대행 등 일체의 도움을 제공하지 않습니다. "
+            "개설 강의·강의계획서·시간표 조회는 포털 통합정보시스템(https://erp.inu.ac.kr:8443/nx/#menu=M002483)을 이용해 주세요.",
         )
 
     if hostname == "inu.ac.kr" or hostname.endswith(".inu.ac.kr"):
