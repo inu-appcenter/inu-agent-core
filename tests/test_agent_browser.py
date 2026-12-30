@@ -1093,3 +1093,27 @@ def test_portal_dashboard_note_matches_logged_in_enview_only():
         "",
     )
     assert "포털 메인 대시보드" not in login_msg
+
+
+async def test_sugang_domain_is_blocked_and_points_to_erp_syllabus():
+    from app.tools.campus_web_fetch import validate_inu_url
+
+    ok, err = validate_inu_url("https://sugang.inu.ac.kr/")
+    assert ok is False
+    assert "sugang.inu.ac.kr" in err
+    assert "erp.inu.ac.kr:8443/nx/#menu=M002483" in err
+
+    c = BrowserController({}, BrowserCapabilities(client_actions=True), "t_sugang")
+    res = await c.run("browser_open", {"url": "https://sugang.inu.ac.kr"})
+    assert res.action is None
+    assert "erp.inu.ac.kr:8443/nx/#menu=M002483" in (res.content or "")
+
+
+def test_drip_tip_day5_uses_prefill_without_pdf_or_hardcoded_course():
+    from app.proactive.drip_tips import DRIP_TIPS
+
+    tip = DRIP_TIPS[5]
+    assert "PDF" not in tip.body
+    assert "PDF" not in tip.title
+    assert all("알고리즘" not in (a.get("prompt") or "") for a in tip.actions)
+    assert tip.actions[0]["type"] == "PREFILL"

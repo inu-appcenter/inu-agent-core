@@ -30,7 +30,7 @@ HOST_CACHE_TTL_SECONDS = 60.0
 MIN_OBSERVERS_TO_VERIFY = 2
 MAX_OBSERVERS_KEPT = 5
 FAIL_DROP_THRESHOLD = 2
-DEPRECATED_CAMPUS_HOSTS = frozenset({"cyber.inu.ac.kr"})
+DEPRECATED_CAMPUS_HOSTS = frozenset({"cyber.inu.ac.kr", "sugang.inu.ac.kr"})
 
 _SAFE_QUERY_KEYS = frozenset({"url", "menuId", "pgmId", "paramStart"})
 _FIXED_ERP_MENU_RE = re.compile(r"^menu=M\d{5,7}$")
