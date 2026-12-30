@@ -1117,3 +1117,60 @@ def test_drip_tip_day5_uses_prefill_without_pdf_or_hardcoded_course():
     assert "PDF" not in tip.title
     assert all("알고리즘" not in (a.get("prompt") or "") for a in tip.actions)
     assert tip.actions[0]["type"] == "PREFILL"
+
+
+async def test_cyber_domain_is_blocked_and_points_to_lms():
+    from app.tools.campus_web_fetch import validate_inu_url
+
+    ok, err = validate_inu_url("https://cyber.inu.ac.kr/")
+    assert ok is False
+    assert "cyber.inu.ac.kr" in err
+    assert "lms.inu.ac.kr" in err
+
+    c = BrowserController({}, BrowserCapabilities(client_actions=True), "t_cyber")
+    res = await c.run("browser_open", {"url": "https://cyber.inu.ac.kr"})
+    assert res.action is None
+    assert "lms.inu.ac.kr" in (res.content or "")
+
+
+def test_compact_lms_events_and_output_guard_and_tool_selector():
+    from app.agent.output_guard import sanitize_user_facing_text
+    from app.agent.tool_execution import _compact_action_data_for_llm
+    from app.agent.tool_selector import HIDDEN_LEGACY_TOOLS, _MEMORY_INTENT_RE
+
+    # 1. LMS compaction keeps KST due time and formative eval items while dropping bloated fields
+    raw = {
+        "events": [
+            {
+                "id": 900 + i,
+                "name": f"형성평가 {i} 마감" if i in (1, 2) else f"4대폭력 예방교육 {i}",
+                "course": {"fullname": "[한국어] 2026년 폭력예방교육", "summary": "x" * 300},
+                "timesort": 1798729140,
+                "timeduration": 9999,
+                "formattedtime": "<span>12월 31일, 목요일, 23:59</span>",
+                "overdue": False,
+                "activitystr": "제출 필요",
+                "url": "https://lms.inu.ac.kr/mod/quiz/view.php?id=1",
+                "icon": {"key": "monologo"},
+            }
+            for i in range(12)
+        ]
+    }
+    compacted = _compact_action_data_for_llm("LMS", raw)
+    assert len(compacted["events"]) == 12
+    assert compacted["events"][1]["name"] == "형성평가 1 마감"
+    assert "timeduration" not in compacted["events"][1]
+    assert "icon" not in compacted["events"][1]
+    assert "KST" in compacted["events"][1]["due_kst"]
+    assert "<span>" not in compacted["events"][1]["formatted_time"]
+
+    # 2. Internal browser ref stripped from user-facing output without eating newlines
+    assert sanitize_user_facing_text("현재 화면에서 [e48] 공결신청 버튼을 누르세요") == "현재 화면에서 공결신청 버튼을 누르세요"
+    assert sanitize_user_facing_text("항목 [e12]\n다음 줄") == "항목 \n다음 줄"
+
+    # 3. Syllabus PDF download hidden & memory intent regex precision
+    assert "action_portal_download_syllabus" in HIDDEN_LEGACY_TOOLS
+    assert _MEMORY_INTENT_RE.search("나 컴공 4학년이라고 기억해둬")
+    assert _MEMORY_INTENT_RE.search("내가 기억해두라고 한 거 뭐야?")
+    assert not _MEMORY_INTENT_RE.search("비밀번호 잊어버렸어요")
+    assert not _MEMORY_INTENT_RE.search("PDF로 저장해 줘")

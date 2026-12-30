@@ -6,6 +6,7 @@
 """
 import asyncio
 import json
+import re
 from typing import Any, Dict, List, Optional
 import weakref
 
@@ -21,7 +22,12 @@ from app.tools.registry import tool_registry
 RETRIEVE_TOP_K = 16
 MAX_DOMAIN_TOOLS = 22
 ALWAYS_AVAILABLE_TOOLS = ("lookup_campus_sites", "read_site_guide")
-HIDDEN_LEGACY_TOOLS = frozenset({"campus_web_fetch", "campus_client_browse"})
+HIDDEN_LEGACY_TOOLS = frozenset({
+    "campus_web_fetch",
+    "campus_client_browse",
+    "action_portal_download_syllabus",
+})
+_MEMORY_INTENT_RE = re.compile(r"기억해|기억하고\s*있|기억\s*지워|메모리|잊어\s*줘|저장해\s*둬|내\s*정보\s*저장")
 KNOWLEDGE_LEGACY_TOOLS = frozenset({"inuai_knowledge_search", "api_inu_ai_knowledge"})
 _INIT_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = weakref.WeakKeyDictionary()
 
@@ -109,9 +115,15 @@ async def select_tools_for_turn(task: AgentTask, rt: RunContext, *, retriever: A
             seen.add(t.name)
             selected.append(t)
 
-    # 1. 이번 대화에서 이미 쓴 도구(pinned_tools) 우선 유지
+    # 1. 이번 대화에서 이미 쓴 도구(pinned_tools) 및 명시적 의도 도구 우선 유지
     for name in reversed(task.pinned_tools):
         add(tool_registry.get_tool(name))
+    latest_msg = task.latest_user_message() or ""
+    if _MEMORY_INTENT_RE.search(latest_msg):
+        add(_exact_tool("manage_agent_memory"))
+    if SCHEDULE_INTENT_RE.search(latest_msg):
+        add(_exact_tool(SCHEDULE_AGENT_JOB))
+        add(_exact_tool("manage_agent_jobs"))
 
     # 2. 시맨틱 검색 결과
     try:
@@ -125,11 +137,8 @@ async def select_tools_for_turn(task: AgentTask, rt: RunContext, *, retriever: A
     except Exception as e:
         logger.warning(f"[AGENT_TASK] tool retrieval failed: {e}")
 
-    # 3. 상시 사용 가능 도구 및 예약 알림 의도 시 보조 도구
+    # 3. 상시 사용 가능 도구
     for name in ALWAYS_AVAILABLE_TOOLS:
         add(tool_registry.get_tool(name))
-    if SCHEDULE_INTENT_RE.search(task.latest_user_message() or ""):
-        add(_exact_tool(SCHEDULE_AGENT_JOB))
-        add(_exact_tool("manage_agent_jobs"))
 
     return selected[:MAX_DOMAIN_TOOLS]

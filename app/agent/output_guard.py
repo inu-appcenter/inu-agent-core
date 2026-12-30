@@ -22,6 +22,7 @@ INTERNAL_TOOL_RE = re.compile(
 )
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^<>|\n]{0,24}\|?>|<\|>")
+_INTERNAL_REF_TAG_RE = re.compile(r"\[e\d+\][ \t]*")
 _LEAKED_CALL_START_RE = re.compile(r"call:[A-Za-z_]")
 _LEAKED_CALL_RE = re.compile(r"call:([A-Za-z_]\w*)\s*\{(.*?)\}(?=\s*(?:call:|$))", re.S)
 _CALL_PREFIXES = ("call:", "call", "cal", "ca", "c")
@@ -158,6 +159,7 @@ def sanitize_user_facing_text(text: str) -> str:
     out = _THOUGHT_LINE_RE.sub("\n", out)
     out = _INLINE_THOUGHT_RE.sub("", out)
     out = _LEAKED_CALL_TEXT_RE.sub("", out)
+    out = _INTERNAL_REF_TAG_RE.sub("", out)
     out = re.sub(r"[ \t]{2,}", " ", out)
     return out.strip()
 
