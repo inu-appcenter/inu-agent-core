@@ -162,7 +162,10 @@ def format_results(payload: Dict[str, Any], today: Optional[date] = None) -> Dic
 
     result: Dict[str, Any] = {"count": len(evidence), "results": evidence}
     if evidence:
-        result["cite_note"] = "답에 쓴 근거마다 cite 값을 그대로 출처로 옮겨 쓴다. 조문 번호·규정 이름을 바꾸거나 합치지 않는다."
+        result["cite_note"] = (
+            "답에 쓴 근거마다 cite 값을 그대로 출처로 옮겨 쓴다. "
+            "조문 번호·규정 이름을 바꾸거나 합치지 말고, [K1], [K1, K4] 같은 내부 청크 태그는 답변에 쓰지 않는다."
+        )
         if any(r.get("source") in {"law", "admin"} for r in evidence):
             result["rule_guide"] = LAW_ADMIN_RULE_GUIDE
         if any("…(생략)" in str(r.get("text") or "") or _CROSS_REF_RE.search(str(r.get("text") or "")) for r in evidence):

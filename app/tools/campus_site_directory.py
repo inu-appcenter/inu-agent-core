@@ -213,6 +213,106 @@ class CampusSiteDirectoryTool(BaseTool):
         return merged
 
     @classmethod
+    def match_related_sites(cls, query: str, limit: int = 3, min_score: int = 10) -> List[Dict[str, Any]]:
+        """질문과 관련도가 높은 공식 사이트 메타데이터를 메모리 캐시에서 즉시 반환한다."""
+        from app.agent.skills import guide_exists
+
+        sites = cls._load_sites()
+        q_lower = (query or "").strip().lower()
+        if not sites or not q_lower:
+            return []
+        tokens = [t for t in re.findall(r"[a-z0-9가-힣]+", q_lower) if len(t) >= 2]
+        scored: List[tuple[int, Dict[str, Any]]] = []
+        for site in sites:
+            score = 0
+            sid = str(site.get("site_id") or "").lower()
+            name = str(site.get("name") or "").lower()
+            desc = str(site.get("description") or "").lower()
+            keywords = [str(k).lower() for k in site.get("keywords", [])]
+            if sid and len(sid) >= 3 and sid in q_lower:
+                score += 15
+            for kw in keywords:
+                if len(kw) < 2:
+                    continue
+                if kw in q_lower:
+                    score += 10
+                elif any(tok in kw or kw in tok for tok in tokens):
+                    score += 4
+            for tok in tokens:
+                if tok in name:
+                    score += 5
+                if tok in desc:
+                    score += 2
+            if score >= min_score:
+                scored.append((score, site))
+        scored.sort(key=lambda x: -x[0])
+        out: List[Dict[str, Any]] = []
+        for score, s in scored[:limit]:
+            sid = str(s.get("site_id") or "")
+            out.append({
+                "site_id": sid,
+                "name": str(s.get("name") or sid),
+                "base_url": str(s.get("base_url") or ""),
+                "login_required": str(s.get("auth_type", "NONE")).upper() != "NONE",
+                "entry_urls": dict(s.get("entry_urls") or {}),
+                "fast_tools": list(s.get("fast_tools") or []),
+                "has_guide": guide_exists(sid),
+                "score": score,
+            })
+        return out
+
+    @classmethod
+    def sites_for_pinned_tools(cls, pinned_tools: List[str]) -> List[Dict[str, Any]]:
+        """이미 사용한 도구(pinned_tools)가 속한 공식 사이트 목록을 반환한다."""
+        from app.agent.skills import guide_exists
+
+        pinned_set = {str(p).strip() for p in (pinned_tools or []) if p}
+        if not pinned_set:
+            return []
+        matched: List[Dict[str, Any]] = []
+        for s in cls._load_sites():
+            ft = list(s.get("fast_tools") or [])
+            if any(t in pinned_set for t in ft):
+                sid = str(s.get("site_id") or "")
+                matched.append({
+                    "site_id": sid,
+                    "name": str(s.get("name") or sid),
+                    "base_url": str(s.get("base_url") or ""),
+                    "entry_urls": dict(s.get("entry_urls") or {}),
+                    "fast_tools": ft,
+                    "has_guide": guide_exists(sid),
+                })
+        return matched
+
+    @classmethod
+    def entry_urls_for_host(cls, host: str, path: str = "/", query: str = "") -> List[Dict[str, str]]:
+        """특정 호스트에 등록된 공식 entry_urls 목록을 반환한다."""
+        norm_host = (host or "").strip().lower().rstrip(".")
+        if not norm_host:
+            return []
+        sites = cls._load_sites()
+        q_tokens = [t for t in re.findall(r"[a-z0-9가-힣]{2,}", (query or "").lower())]
+        out: List[Dict[str, str]] = []
+        seen: set[str] = set()
+        for site in sites:
+            hosts = [str(h).strip().lower().rstrip(".") for h in (site.get("allowed_hosts") or []) if h]
+            if norm_host not in hosts:
+                continue
+            for label, raw_url in (site.get("entry_urls") or {}).items():
+                u = str(raw_url or "").strip()
+                if not u or u in seen:
+                    continue
+                if norm_host == "www.inu.ac.kr" and path and "/sites/" in path:
+                    parts = [p for p in path.split("/") if p]
+                    if len(parts) >= 2 and f"/{parts[1]}/" not in u.lower():
+                        continue
+                if q_tokens and label == "메인":
+                    continue
+                seen.add(u)
+                out.append({"label": str(label), "url": u})
+        return out
+
+    @classmethod
     def _load_sites(cls) -> List[Dict[str, Any]]:
         if cls._cached_sites is not None:
             return cls._cached_sites

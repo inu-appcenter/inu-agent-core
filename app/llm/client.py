@@ -4,6 +4,7 @@ Bypasses Cloudflare / SDK-level header blocking and handles streaming natively.
 """
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Dict, Any, List, Optional
+import asyncio
 import json
 import httpx
 
@@ -13,6 +14,17 @@ from app.core.logging import logger
 import re
 
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
+_TRANSIENT_STATUS_CODES = frozenset({429, 502, 503, 504})
+_STREAM_BACKOFF_SECONDS = (1.2, 2.8, 5.0)
+_SYNC_BACKOFF_SECONDS = (1.2, 2.8)
+_TRANSIENT_TRANSPORT_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.ReadTimeout,
+    httpx.ReadError,
+    httpx.RemoteProtocolError,
+    httpx.PoolTimeout,
+)
 
 
 class StreamingThoughtExtractor:
@@ -246,115 +258,155 @@ class LLMClient:
                 "tools": tools,
                 "tool_choice": tool_choice,
             }
-            try:
-                async with httpx.AsyncClient(timeout=self._timeout) as client:
-                    async with client.stream("POST", url, json=payload, headers=headers) as response:
-                        if response.status_code == 200:
-                            accumulated_content = ""
-                            accumulated_thought = ""
-                            tool_calls_map: Dict[int, Dict[str, Any]] = {}
+            max_attempts = 1 + len(_STREAM_BACKOFF_SECONDS)
+            last_transient_err: Optional[str] = None
+            for attempt in range(max_attempts):
+                emitted_any = False
+                should_fallback = False
+                try:
+                    async with httpx.AsyncClient(timeout=self._timeout) as client:
+                        async with client.stream("POST", url, json=payload, headers=headers) as response:
+                            if response.status_code == 200:
+                                accumulated_content = ""
+                                accumulated_thought = ""
+                                tool_calls_map: Dict[int, Dict[str, Any]] = {}
 
-                            async for line in response.aiter_lines():
-                                line = line.strip()
-                                if not line or not line.startswith("data: "):
-                                    continue
-                                if line == "data: [DONE]":
-                                    break
-
-                                try:
-                                    chunk_data = json.loads(line[6:])
-                                    choices = chunk_data.get("choices", [])
-                                    if not choices:
+                                async for line in response.aiter_lines():
+                                    line = line.strip()
+                                    if not line or not line.startswith("data: "):
                                         continue
-                                    delta = choices[0].get("delta", {})
+                                    if line == "data: [DONE]":
+                                        break
 
-                                    # Check reasoning_content
-                                    reasoning = delta.get("reasoning_content")
-                                    if reasoning:
-                                        accumulated_thought += reasoning
-                                        yield ("thinking_chunk", reasoning)
+                                    try:
+                                        chunk_data = json.loads(line[6:])
+                                        choices = chunk_data.get("choices", [])
+                                        if not choices:
+                                            continue
+                                        delta = choices[0].get("delta", {})
 
-                                    # Check content
-                                    content = delta.get("content")
-                                    if content:
-                                        accumulated_content += content
-                                        yield ("content_chunk", content)
+                                        # Check reasoning_content
+                                        reasoning = delta.get("reasoning_content")
+                                        if reasoning:
+                                            emitted_any = True
+                                            accumulated_thought += reasoning
+                                            yield ("thinking_chunk", reasoning)
 
-                                    # Check tool_calls
-                                    tcs = delta.get("tool_calls", [])
-                                    for tc in tcs:
-                                        idx = tc.get("index", 0)
-                                        if idx not in tool_calls_map:
-                                            tool_calls_map[idx] = {
-                                                "id": tc.get("id") or f"call_{idx}",
-                                                "type": "function",
-                                                "function": {
-                                                    "name": tc.get("function", {}).get("name", ""),
-                                                    "arguments": tc.get("function", {}).get("arguments", ""),
+                                        # Check content
+                                        content = delta.get("content")
+                                        if content:
+                                            emitted_any = True
+                                            accumulated_content += content
+                                            yield ("content_chunk", content)
+
+                                        # Check tool_calls
+                                        tcs = delta.get("tool_calls", [])
+                                        for tc in tcs:
+                                            emitted_any = True
+                                            idx = tc.get("index", 0)
+                                            if idx not in tool_calls_map:
+                                                tool_calls_map[idx] = {
+                                                    "id": tc.get("id") or f"call_{idx}",
+                                                    "type": "function",
+                                                    "function": {
+                                                        "name": tc.get("function", {}).get("name", ""),
+                                                        "arguments": tc.get("function", {}).get("arguments", ""),
+                                                    }
                                                 }
-                                            }
-                                        else:
-                                            if tc.get("id"):
-                                                tool_calls_map[idx]["id"] = tc.get("id")
-                                            if tc.get("function", {}).get("name"):
-                                                tool_calls_map[idx]["function"]["name"] += tc["function"]["name"]
-                                            if tc.get("function", {}).get("arguments"):
-                                                tool_calls_map[idx]["function"]["arguments"] += tc["function"]["arguments"]
-                                except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-                                    logger.debug(f"[LLMClient] Skipped malformed SSE chunk: {exc}")
-                                    continue
+                                            else:
+                                                if tc.get("id"):
+                                                    tool_calls_map[idx]["id"] = tc.get("id")
+                                                if tc.get("function", {}).get("name"):
+                                                    tool_calls_map[idx]["function"]["name"] += tc["function"]["name"]
+                                                if tc.get("function", {}).get("arguments"):
+                                                    tool_calls_map[idx]["function"]["arguments"] += tc["function"]["arguments"]
+                                    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                                        logger.debug(f"[LLMClient] Skipped malformed SSE chunk: {exc}")
+                                        continue
 
-                            # Tool calls for engine execution (parsed dict arguments)
-                            parsed_tool_calls = []
-                            # Tool calls for raw_message conversation history (string arguments)
-                            serializable_tool_calls = []
-                            for idx in sorted(tool_calls_map.keys()):
-                                tc_item = tool_calls_map[idx]
-                                raw_args = tc_item["function"]["arguments"]
-                                try:
-                                    parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                                except (json.JSONDecodeError, TypeError) as exc:
-                                    logger.debug(f"[LLMClient] Raw tool args fallback: {exc}")
-                                    parsed_args = {"query": raw_args}
-                                parsed_tc = {
-                                    "id": tc_item.get("id"),
-                                    "type": "function",
-                                    "function": {
-                                        "name": tc_item["function"]["name"],
-                                        "arguments": parsed_args,
+                                # Tool calls for engine execution (parsed dict arguments)
+                                parsed_tool_calls = []
+                                # Tool calls for raw_message conversation history (string arguments)
+                                serializable_tool_calls = []
+                                for idx in sorted(tool_calls_map.keys()):
+                                    tc_item = tool_calls_map[idx]
+                                    raw_args = tc_item["function"]["arguments"]
+                                    try:
+                                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                                    except (json.JSONDecodeError, TypeError) as exc:
+                                        logger.debug(f"[LLMClient] Raw tool args fallback: {exc}")
+                                        parsed_args = {"query": raw_args}
+                                    parsed_tc = {
+                                        "id": tc_item.get("id"),
+                                        "type": "function",
+                                        "function": {
+                                            "name": tc_item["function"]["name"],
+                                            "arguments": parsed_args,
+                                        }
                                     }
-                                }
-                                serializable_tc = {
-                                    "id": tc_item.get("id"),
-                                    "type": "function",
-                                    "function": {
-                                        "name": tc_item["function"]["name"],
-                                        "arguments": raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False),
+                                    serializable_tc = {
+                                        "id": tc_item.get("id"),
+                                        "type": "function",
+                                        "function": {
+                                            "name": tc_item["function"]["name"],
+                                            "arguments": raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False),
+                                        }
                                     }
-                                }
-                                parsed_tool_calls.append(parsed_tc)
-                                serializable_tool_calls.append(serializable_tc)
+                                    parsed_tool_calls.append(parsed_tc)
+                                    serializable_tool_calls.append(serializable_tc)
 
-                            yield ("done", {
-                                "content": accumulated_content,
-                                "thought": accumulated_thought,
-                                "tool_calls": parsed_tool_calls,
-                                "raw_message": {
-                                    "role": "assistant",
-                                    "content": accumulated_content or None,
-                                    "tool_calls": serializable_tool_calls or None,
-                                },
-                            })
-                            return
-                        else:
-                            error_body = await response.aread()
-                            err_str = error_body.decode("utf-8", errors="ignore")
-                            logger.info(
-                                f"Native streaming tools API returned {response.status_code}: {err_str[:400]}. "
-                                "Falling back to streaming Prompt ReAct mode..."
+                                yield ("done", {
+                                    "content": accumulated_content,
+                                    "thought": accumulated_thought,
+                                    "tool_calls": parsed_tool_calls,
+                                    "raw_message": {
+                                        "role": "assistant",
+                                        "content": accumulated_content or None,
+                                        "tool_calls": serializable_tool_calls or None,
+                                    },
+                                })
+                                return
+                            else:
+                                error_body = await response.aread()
+                                err_str = error_body.decode("utf-8", errors="ignore")
+                                if response.status_code in _TRANSIENT_STATUS_CODES:
+                                    last_transient_err = f"HTTP {response.status_code}: {err_str[:200]}"
+                                    if attempt < len(_STREAM_BACKOFF_SECONDS):
+                                        delay = _STREAM_BACKOFF_SECONDS[attempt]
+                                        logger.warning(
+                                            f"Native streaming tools API transient {response.status_code}; "
+                                            f"retrying in {delay}s ({attempt + 1}/{len(_STREAM_BACKOFF_SECONDS)})"
+                                        )
+                                        await asyncio.sleep(delay)
+                                        continue
+                                    raise RuntimeError(f"LLM gateway unavailable after retries ({last_transient_err})")
+                                logger.info(
+                                    f"Native streaming tools API returned {response.status_code}: {err_str[:400]}. "
+                                    "Falling back to streaming Prompt ReAct mode..."
+                                )
+                                should_fallback = True
+                except RuntimeError:
+                    raise
+                except _TRANSIENT_TRANSPORT_ERRORS as ex:
+                    if not emitted_any:
+                        last_transient_err = f"{type(ex).__name__}: {ex}"
+                        if attempt < len(_STREAM_BACKOFF_SECONDS):
+                            delay = _STREAM_BACKOFF_SECONDS[attempt]
+                            logger.warning(
+                                f"Native streaming tools transport error ({type(ex).__name__}); "
+                                f"retrying in {delay}s ({attempt + 1}/{len(_STREAM_BACKOFF_SECONDS)})"
                             )
-            except Exception as ex:
-                logger.info(f"Native streaming tools request failed: {ex}. Falling back to streaming Prompt ReAct mode...")
+                            await asyncio.sleep(delay)
+                            continue
+                        raise RuntimeError(f"LLM transport error after retries ({last_transient_err})") from ex
+                    raise
+                except Exception as ex:
+                    if emitted_any:
+                        raise
+                    logger.info(f"Native streaming tools request failed: {ex}. Falling back to streaming Prompt ReAct mode...")
+                    should_fallback = True
+                if should_fallback:
+                    break
 
         # Attempt 2: Streaming Structured Prompt ReAct Mode
         async for event_type, data in self._stream_prompt_based_tool_calling(
@@ -445,33 +497,58 @@ class LLMClient:
         extractor = StreamingThoughtExtractor()
         accumulated_text = ""
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            async with client.stream("POST", url, json=payload, headers=headers) as response:
-                if response.status_code != 200:
-                    err_body = await response.aread()
-                    raise RuntimeError(f"Prompt ReAct LLM Server Error ({response.status_code}): {err_body.decode('utf-8', errors='ignore')[:200]}")
+        max_attempts = 1 + len(_STREAM_BACKOFF_SECONDS)
+        for attempt in range(max_attempts):
+            emitted_any = False
+            try:
+                async with httpx.AsyncClient(timeout=self._timeout) as client:
+                    async with client.stream("POST", url, json=payload, headers=headers) as response:
+                        if response.status_code != 200:
+                            err_body = await response.aread()
+                            err_msg = err_body.decode("utf-8", errors="ignore")[:200]
+                            if response.status_code in _TRANSIENT_STATUS_CODES and attempt < len(_STREAM_BACKOFF_SECONDS):
+                                delay = _STREAM_BACKOFF_SECONDS[attempt]
+                                logger.warning(
+                                    f"Prompt ReAct streaming transient {response.status_code}; "
+                                    f"retrying in {delay}s ({attempt + 1}/{len(_STREAM_BACKOFF_SECONDS)})"
+                                )
+                                await asyncio.sleep(delay)
+                                continue
+                            raise RuntimeError(f"Prompt ReAct LLM Server Error ({response.status_code}): {err_msg}")
 
-                async for line in response.aiter_lines():
-                    line = line.strip()
-                    if not line or not line.startswith("data: "):
-                        continue
-                    if line == "data: [DONE]":
+                        async for line in response.aiter_lines():
+                            line = line.strip()
+                            if not line or not line.startswith("data: "):
+                                continue
+                            if line == "data: [DONE]":
+                                break
+
+                            try:
+                                chunk_data = json.loads(line[6:])
+                                choices = chunk_data.get("choices", [])
+                                if not choices:
+                                    continue
+                                delta = choices[0].get("delta", {})
+                                content = delta.get("content")
+                                if content:
+                                    accumulated_text += content
+                                    thought_tokens = extractor.feed(content)
+                                    for tok in thought_tokens:
+                                        emitted_any = True
+                                        yield ("thinking_chunk", tok)
+                            except json.JSONDecodeError:
+                                continue
                         break
-
-                    try:
-                        chunk_data = json.loads(line[6:])
-                        choices = chunk_data.get("choices", [])
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta", {})
-                        content = delta.get("content")
-                        if content:
-                            accumulated_text += content
-                            thought_tokens = extractor.feed(content)
-                            for tok in thought_tokens:
-                                yield ("thinking_chunk", tok)
-                    except json.JSONDecodeError:
-                        continue
+            except _TRANSIENT_TRANSPORT_ERRORS as ex:
+                if not emitted_any and not accumulated_text and attempt < len(_STREAM_BACKOFF_SECONDS):
+                    delay = _STREAM_BACKOFF_SECONDS[attempt]
+                    logger.warning(
+                        f"Prompt ReAct streaming transport error ({type(ex).__name__}); "
+                        f"retrying in {delay}s ({attempt + 1}/{len(_STREAM_BACKOFF_SECONDS)})"
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
 
         raw_content = accumulated_text.strip()
         thought, tool_calls = self._parse_json_react_content(raw_content)
@@ -530,18 +607,45 @@ class LLMClient:
                 "tools": tools,
                 "tool_choice": tool_choice,
             }
-            try:
-                async with httpx.AsyncClient(timeout=self._timeout) as client:
-                    response = await client.post(url, json=payload, headers=headers)
-                    if response.status_code == 200:
-                        return self._parse_tool_response(response.json())
-                    else:
+            max_attempts = 1 + len(_SYNC_BACKOFF_SECONDS)
+            for attempt in range(max_attempts):
+                try:
+                    async with httpx.AsyncClient(timeout=self._timeout) as client:
+                        response = await client.post(url, json=payload, headers=headers)
+                        if response.status_code == 200:
+                            return self._parse_tool_response(response.json())
+                        if response.status_code in _TRANSIENT_STATUS_CODES:
+                            if attempt < len(_SYNC_BACKOFF_SECONDS):
+                                delay = _SYNC_BACKOFF_SECONDS[attempt]
+                                logger.warning(
+                                    f"Native tools API transient {response.status_code}; "
+                                    f"retrying in {delay}s ({attempt + 1}/{len(_SYNC_BACKOFF_SECONDS)})"
+                                )
+                                await asyncio.sleep(delay)
+                                continue
+                            raise RuntimeError(
+                                f"LLM gateway unavailable after retries (HTTP {response.status_code}: {response.text[:120]})"
+                            )
                         logger.warning(
                             f"Native tools API returned status {response.status_code}. "
                             f"Falling back to Structured Prompt ReAct mode... (Response: {response.text[:120]})"
                         )
-            except Exception as ex:
-                logger.warning(f"Native tools request error: {ex}. Falling back to Structured Prompt ReAct mode...")
+                        break
+                except RuntimeError:
+                    raise
+                except _TRANSIENT_TRANSPORT_ERRORS as ex:
+                    if attempt < len(_SYNC_BACKOFF_SECONDS):
+                        delay = _SYNC_BACKOFF_SECONDS[attempt]
+                        logger.warning(
+                            f"Native tools transport error ({type(ex).__name__}); "
+                            f"retrying in {delay}s ({attempt + 1}/{len(_SYNC_BACKOFF_SECONDS)})"
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    raise RuntimeError(f"LLM transport error after retries ({type(ex).__name__}: {ex})") from ex
+                except Exception as ex:
+                    logger.warning(f"Native tools request error: {ex}. Falling back to Structured Prompt ReAct mode...")
+                    break
 
         # Attempt 2: Structured Prompt ReAct Mode (Works universally on all vLLM/OpenAI models)
         return await self._execute_prompt_based_tool_calling(
@@ -681,27 +785,53 @@ class LLMClient:
         url = f"{self._base_url}/chat/completions"
         headers = self._get_headers()
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            resp = await client.post(url, json=payload, headers=headers)
-            if resp.status_code != 200:
-                raise RuntimeError(f"Prompt ReAct LLM Server Error ({resp.status_code}): {resp.text[:200]}")
+        max_attempts = 1 + len(_SYNC_BACKOFF_SECONDS)
+        resp = None
+        for attempt in range(max_attempts):
+            try:
+                async with httpx.AsyncClient(timeout=self._timeout) as client:
+                    resp = await client.post(url, json=payload, headers=headers)
+                    if resp.status_code == 200:
+                        break
+                    if resp.status_code in _TRANSIENT_STATUS_CODES and attempt < len(_SYNC_BACKOFF_SECONDS):
+                        delay = _SYNC_BACKOFF_SECONDS[attempt]
+                        logger.warning(
+                            f"Prompt ReAct transient {resp.status_code}; "
+                            f"retrying in {delay}s ({attempt + 1}/{len(_SYNC_BACKOFF_SECONDS)})"
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    raise RuntimeError(f"Prompt ReAct LLM Server Error ({resp.status_code}): {resp.text[:200]}")
+            except _TRANSIENT_TRANSPORT_ERRORS as ex:
+                if attempt < len(_SYNC_BACKOFF_SECONDS):
+                    delay = _SYNC_BACKOFF_SECONDS[attempt]
+                    logger.warning(
+                        f"Prompt ReAct transport error ({type(ex).__name__}); "
+                        f"retrying in {delay}s ({attempt + 1}/{len(_SYNC_BACKOFF_SECONDS)})"
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise RuntimeError(f"Prompt ReAct transport error after retries ({type(ex).__name__}: {ex})") from ex
 
-            data = resp.json()
-            choices = data.get("choices", [])
-            if not choices:
-                return {"content": "", "thought": "", "tool_calls": [], "raw_message": {}}
+        if resp is None or resp.status_code != 200:
+            raise RuntimeError("Prompt ReAct LLM Server Error: empty response")
 
-            msg = choices[0].get("message", {})
-            raw_content = (msg.get("content") or "").strip()
+        data = resp.json()
+        choices = data.get("choices", [])
+        if not choices:
+            return {"content": "", "thought": "", "tool_calls": [], "raw_message": {}}
 
-            thought, tool_calls = self._parse_json_react_content(raw_content)
+        msg = choices[0].get("message", {})
+        raw_content = (msg.get("content") or "").strip()
 
-            return {
-                "content": raw_content if not tool_calls else "",
-                "thought": thought,
-                "tool_calls": tool_calls,
-                "raw_message": msg,
-            }
+        thought, tool_calls = self._parse_json_react_content(raw_content)
+
+        return {
+            "content": raw_content if not tool_calls else "",
+            "thought": thought,
+            "tool_calls": tool_calls,
+            "raw_message": msg,
+        }
 
     def _parse_json_react_content(self, text: str) -> tuple[str, List[Dict[str, Any]]]:
         import re

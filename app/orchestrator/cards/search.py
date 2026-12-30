@@ -1,9 +1,27 @@
 """
 통합 검색 및 INUChat 지식베이스 출처 SDUI 카드 빌더
 """
+import html
+import re
 from typing import Any, Callable, Dict, List, Optional
 
 from app.llm.schemas import ListCard, ListItem
+
+_HIGHLIGHT_TAG_RE = re.compile(r"</?mark\b[^>]*>", re.IGNORECASE)
+
+
+def _strip_highlight_tags(value: Any) -> str:
+    text = str(value or "")
+    if "<" in text:
+        text = _HIGHLIGHT_TAG_RE.sub("", text)
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
+def _clean_card_text(value: Any) -> str:
+    text = _strip_highlight_tags(value)
+    if "&" in text:
+        text = html.unescape(text)
+    return re.sub(r"[ \t]+", " ", text).strip()
 
 
 def build_inuchat_citation_card(data: Optional[Any] = None) -> Optional[ListCard]:
@@ -16,8 +34,8 @@ def build_inuchat_citation_card(data: Optional[Any] = None) -> Optional[ListCard
     tag_map = {"LAW": "공식학칙", "ADMIN": "공식FAQ", "STATIC": "학교안내"}
     items = [
         ListItem(
-            title=cit.get("title") or "인천대학교 공식 공지/학칙 원문",
-            subtitle=cit.get("url", "https://www.inu.ac.kr"),
+            title=_clean_card_text(cit.get("title")) or "인천대학교 공식 공지/학칙 원문",
+            subtitle=_strip_highlight_tags(cit.get("url", "https://www.inu.ac.kr")),
             tag=tag_map.get(str(cit.get("type") or "").upper(), "공지출처"),
             link=cit.get("url", "https://www.inu.ac.kr"),
         )
@@ -136,6 +154,9 @@ def build_unified_search_card(data: Optional[Any] = None, query: Optional[str] =
     seen_search_items = set()
 
     def _append_unique(item: ListItem) -> None:
+        item.title = _clean_card_text(item.title)
+        if item.subtitle is not None:
+            item.subtitle = _clean_card_text(item.subtitle) or None
         key = (item.title.strip(), (item.subtitle or "").strip())
         if key not in seen_search_items:
             seen_search_items.add(key)
@@ -149,7 +170,8 @@ def build_unified_search_card(data: Optional[Any] = None, query: Optional[str] =
     if not items:
         return None
 
-    title_text = f"🔍 '{q}' 통합 검색 결과" if q else "🔍 인천대 통합 검색 결과"
+    clean_q = _clean_card_text(q)
+    title_text = f"🔍 '{clean_q}' 통합 검색 결과" if clean_q else "🔍 인천대 통합 검색 결과"
     if total_count > 0:
         title_text += f" (총 {total_count}건)"
     return ListCard(

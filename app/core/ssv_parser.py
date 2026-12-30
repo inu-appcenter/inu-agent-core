@@ -996,10 +996,26 @@ def normalize_action_callback_data(
             "empty": row_count == 0,
         }
         if row_count == 0:
-            result_payload["note"] = (
-                "학교 통합정보시스템 조회는 정상 완료됐지만 해당 조건으로 조회된 데이터가 없습니다. "
-                "사용자에게 조회된 내역이 없다는 사실을 먼저 명확히 안내하세요."
-            )
+            if resolved_action_id in (
+                "PORTAL_GET_PROVISIONAL_GRADES",
+                "PORTAL_GET_COURSE_EVAL_STATUS",
+                "PORTAL_GET_ATTENDANCE_APPEALS",
+            ):
+                fallback_extra = (
+                    "나 action_portal_get_grade_report"
+                    if resolved_action_id != "PORTAL_GET_ATTENDANCE_APPEALS"
+                    else ""
+                )
+                result_payload["note"] = (
+                    "학교 통합정보시스템 조회는 정상 완료됐지만 해당 조건(학기)으로 조회된 데이터가 0건입니다. "
+                    "현재 계절학기(tmGbn='30' 또는 '40')로 조회했고 학생이 계절학기를 특정하지 않았다면 "
+                    f"직전 정규학기(tmGbn='20' 또는 '10'){fallback_extra}도 이어서 조회해 확인한 뒤 안내하세요."
+                )
+            else:
+                result_payload["note"] = (
+                    "학교 통합정보시스템 조회는 정상 완료됐지만 해당 조건으로 조회된 데이터가 없습니다. "
+                    "사용자에게 조회된 내역이 없다는 사실을 먼저 명확히 안내하세요."
+                )
         return result_payload, None
 
     if domain == "GRADE":
@@ -1011,8 +1027,9 @@ def normalize_action_callback_data(
                 if not err_code or err_code in ("0", "00"):
                     datasets = generic.get("datasets") or {}
                     row_count = sum(len(rows) for rows in datasets.values() if isinstance(rows, list))
+                    resolved_grade_action_id = str(action_id or (data.get("actionId") if isinstance(data, dict) else "") or "").upper()
                     result_payload = {
-                        "actionId": str(action_id or (data.get("actionId") if isinstance(data, dict) else "") or "").upper(),
+                        "actionId": resolved_grade_action_id,
                         "errorCode": err_code or "0",
                         "errorMsg": generic.get("errorMsg") or "",
                         "datasets": datasets,
@@ -1020,10 +1037,20 @@ def normalize_action_callback_data(
                         "empty": row_count == 0,
                     }
                     if row_count == 0:
-                        result_payload["note"] = (
-                            "학교 통합정보시스템 조회는 정상 완료됐지만 해당 조건으로 조회된 데이터가 없습니다. "
-                            "사용자에게 조회된 내역이 없다는 사실을 먼저 명확히 안내하세요."
-                        )
+                        if resolved_grade_action_id in (
+                            "PORTAL_GET_PROVISIONAL_GRADES",
+                            "PORTAL_GET_COURSE_EVAL_STATUS",
+                        ):
+                            result_payload["note"] = (
+                                "학교 통합정보시스템 조회는 정상 완료됐지만 해당 조건(학기)으로 조회된 데이터가 0건입니다. "
+                                "현재 계절학기(tmGbn='30' 또는 '40')로 조회했고 학생이 계절학기를 특정하지 않았다면 "
+                                "직전 정규학기(tmGbn='20' 또는 '10')나 action_portal_get_grade_report도 이어서 조회해 확인한 뒤 안내하세요."
+                            )
+                        else:
+                            result_payload["note"] = (
+                                "학교 통합정보시스템 조회는 정상 완료됐지만 해당 조건으로 조회된 데이터가 없습니다. "
+                                "사용자에게 조회된 내역이 없다는 사실을 먼저 명확히 안내하세요."
+                            )
                     return result_payload, None
                 return (
                     None,

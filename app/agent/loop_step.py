@@ -27,7 +27,8 @@ from app.agent.output_guard import (
 from app.agent.policy import has_required_auth, is_false_completion_after_decline, tool_auth_kind
 from app.agent.state import AgentTask
 from app.agent.route_memory import resolve_goal_question
-from app.agent.tool_selector import _hidden_legacy_tools
+from app.agent.skills import match_skill_excerpts
+from app.agent.tool_selector import _hidden_legacy_tools, previous_user_message
 from app.agent.turn_context import (
     CallOutcome,
     RunContext,
@@ -124,6 +125,67 @@ def _last_tool_user_in_control(task: AgentTask) -> bool:
     return False
 
 
+def _build_ambient_site_hint(task: AgentTask) -> str:
+    """질문과 관련도가 높은 공식 사이트 URL·fast_tools·스킬 가이드 발췌를 짧게 조립한다."""
+    latest_msg = (task.latest_user_message() or "").strip()
+    prev_msg = (previous_user_message(task) or "").strip()
+    combined = f"{prev_msg} {latest_msg}".strip()
+    if not combined:
+        return ""
+    lines: List[str] = []
+    try:
+        from app.tools.campus_site_directory import CampusSiteDirectoryTool
+
+        seen_site_ids: set[str] = set()
+        sites = list(CampusSiteDirectoryTool.match_related_sites(combined, limit=3, min_score=10))
+        for s in sites:
+            seen_site_ids.add(str(s.get("site_id") or ""))
+        for ps in CampusSiteDirectoryTool.sites_for_pinned_tools(list(task.pinned_tools or [])):
+            sid = str(ps.get("site_id") or "")
+            if sid and sid not in seen_site_ids:
+                seen_site_ids.add(sid)
+                sites.append(ps)
+        for s in sites[:4]:
+            entries = [
+                f"{k}: {v}"
+                for k, v in (s.get("entry_urls") or {}).items()
+                if k != "메인" and v
+            ][:3]
+            extra = f" | 주요 경로: {', '.join(entries)}" if entries else ""
+            tools = f" | 정형 도구: {', '.join(s['fast_tools'][:6])}" if s.get("fast_tools") else ""
+            guide_tag = f" (read_site_guide('{s['site_id']}'))" if s.get("has_guide") else ""
+            lines.append(f"- {s['name']}: {s['base_url']}{guide_tag}{extra}{tools}")
+    except Exception as exc:
+        logger.debug(f"[AGENT] ambient site match skipped: {exc}")
+    try:
+        excerpts = match_skill_excerpts(combined, max_guides=2, max_lines=2)
+        for ex in excerpts:
+            snippet = " / ".join(ex["lines"])
+            lines.append(f"- [{ex['site_id']} 가이드 발췌] {snippet}")
+    except Exception as exc:
+        logger.debug(f"[AGENT] ambient skill match skipped: {exc}")
+    if not lines:
+        return ""
+    hint = (
+        "[관련 공식 사이트·가이드 자동 색인]\n"
+        + "\n".join(lines)
+        + "\n안내: 해당 화면·폼이 없다고 단정하거나 거절하기 전에 위 정형 도구·가이드·공식 URL을 확인하고, 안내 시 공식 URL을 함께 적으세요."
+    )
+    if len(hint) <= 900:
+        return hint
+    header = "[관련 공식 사이트·가이드 자동 색인]\n"
+    footer = "\n안내: 해당 화면·폼이 없다고 단정하거나 거절하기 전에 위 정형 도구·가이드·공식 URL을 확인하고, 안내 시 공식 URL을 함께 적으세요."
+    kept: List[str] = []
+    used = len(header) + len(footer)
+    for ln in lines:
+        add_len = len(ln) + (1 if kept else 0)
+        if used + add_len > 900:
+            break
+        kept.append(ln)
+        used += add_len
+    return header + "\n".join(kept) + footer if kept else ""
+
+
 async def prepare_step_inputs(
     task: AgentTask,
     rt: RunContext,
@@ -145,6 +207,10 @@ async def prepare_step_inputs(
     rt.offered_tools = {t["function"]["name"] for t in tool_schemas if t.get("function")}
 
     notes = [ls.route_hint_text]
+    if ls.steps <= 1:
+        ambient = _build_ambient_site_hint(task)
+        if ambient:
+            notes.append(ambient)
     if task.browser.get("refresh_pending"):
         goal = resolve_goal_question(task.messages)
         goal_line = f' 원래 사용자 요청 목표: "{goal}".' if goal else ""
@@ -205,6 +271,8 @@ async def stream_model_step(
         elif tail:
             yield AgentStreamEvent(event_type="TOKEN", content=tail), None, streamed_content, held
     except Exception as e:
+        if "after retries" in str(e):
+            raise RuntimeError(f"LLM 호출에 실패했습니다: {e}") from e
         logger.warning(f"[AGENT_TASK] streaming step failed: {e}; trying non-streaming")
         retry_msgs = messages
         if is_context_overflow_error(e):
