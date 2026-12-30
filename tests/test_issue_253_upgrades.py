@@ -97,9 +97,9 @@ async def test_lib_cancel_seat_rule_builds_delete_instruction():
     assert rule.requires_confirmation is True
     tool = ClientActionTool(rule)
     inst = await tool.execute({"seatCharge": 1044403}, {})
-    assert inst.request.method == "DELETE"
+    assert inst.request.method == "POST"
     assert inst.request.url == "https://lib.inu.ac.kr/pyxis-api/1/api/seat-charges/1044403"
-    assert inst.request.params == {"smufMethodCode": "MOBILE"}
+    assert inst.request.params == {"_method": "delete", "smufMethodCode": "MOBILE"}
 
 
 @pytest.mark.asyncio

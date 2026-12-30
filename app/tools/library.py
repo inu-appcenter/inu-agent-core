@@ -46,8 +46,9 @@ class LibrarySeatTool(BaseTool):
             "인천대학교 학산도서관 열람실 잔여 좌석 현황만 조회합니다(로그인 불필요). "
             "스터디룸 조회·예약에는 이 도구를 호출하지 말고 action_lib_get_study_rooms 또는 "
             "browser_open('https://lib.inu.ac.kr/library-services/smuf/rooms', use_device=true)를 사용하세요. "
-            "도서 검색·대출 가능 여부 확인은 browser_open('https://lib.inu.ac.kr', use_device=true)를 사용하세요. "
-            "실제 열람실 좌석 배정은 action_lib_* 도구를 사용하세요."
+            "개별 열람실 좌석 번호·빈자리 조회 및 배정은 smuf/rooms(스터디룸)가 아니라 "
+            "action_lib_get_room_seats -> action_lib_reserve_seat 순서로 처리하세요. "
+            "도서 검색·대출 가능 여부 확인은 browser_open('https://lib.inu.ac.kr', use_device=true)를 사용하세요."
         )
         self.category = "LIBRARY"
         self.api_url = "https://lib.inu.ac.kr/pyxis-api/1/seat-rooms"

@@ -554,7 +554,9 @@ def _domain_for_action(action_id: str, category: str) -> str:
     return cat or "PORTAL"
 
 
-def assign_call_ids(response: Dict[str, Any]) -> List[Dict[str, Any]]:
+def assign_call_ids(response: Dict[str, Any], valid_names: Optional[set] = None) -> List[Dict[str, Any]]:
+    from app.agent.output_guard import normalize_malformed_tool_call
+
     calls = []
     for tc in response.get("tool_calls") or []:
         fn = tc.get("function") or {}
@@ -562,6 +564,7 @@ def assign_call_ids(response: Dict[str, Any]) -> List[Dict[str, Any]]:
         if not name:
             continue
         args = fn.get("arguments")
+        name, args = normalize_malformed_tool_call(name, args, valid_names=valid_names)
         if isinstance(args, str):
             try:
                 args = json.loads(args) if args.strip() else {}
