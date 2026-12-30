@@ -62,7 +62,10 @@ _STREAM_TAIL_HOLD_RE = re.compile(
     r"|(?<!`)`<?(?:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^\s`\n]{0,220})?)?)?)?)?)?)?|w(?:w(?:w(?:\.[^\s`\n]{0,120})?)?)?|s(?:u(?:g(?:a(?:n(?:g(?:\.[^\s`\n]{0,120})?)?)?)?)?)?|c(?:y(?:b(?:e(?:r(?:\.[^\s`\n]{0,120})?)?)?)?)?)?"
     r"|<h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^>\s\n]{0,220})?)?)?)?)?)?)?"
     r"|(?<![A-Za-z0-9_])https?://[^\s)>`\n]{0,220}"
-    r"|(?<![A-Za-z0-9_])(?:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^\s)>`\n]{0,220})?)?)?)?)?)?)?|w(?:w(?:w(?:\.[^\s)>`\n]{0,120})?)?)?))$",
+    r"|(?<![A-Za-z0-9_])(?:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^\s)>`\n]{0,220})?)?)?)?)?)?)?|w(?:w(?:w(?:\.[^\s)>`\n]{0,120})?)?)?)"
+    r"|(?:\([ \t]*)?(?:또는[ \t]*)?(?<![mM][eE][nN][uU]=)(?<![A-Za-z0-9_])M(?:0(?:0\d{0,4})?)?"
+    r"|(?:\([ \t]*)?또(?:는[ \t]*(?:M(?:0(?:0\d{0,4})?)?)?)?"
+    r"|(?:\([ \t]*)?(?:또는[ \t]*)?메(?:뉴(?:[ \t]*(?:번(?:호)?|코(?:드)?|I(?:D)?)(?:[ \t]*[:：]?[ \t]*(?:M(?:0(?:0\d{0,4})?)?)?)?|[ \t]*[:：]?[ \t]*(?:M(?:0(?:0\d{0,4})?)?)?)?)?)$",
     re.IGNORECASE,
 )
 _LEAKED_CALL_START_RE = re.compile(r"call:[A-Za-z_]")
@@ -102,6 +105,7 @@ class _TokenSanitizer:
         self._held = ""
         self.muted = False
         self._eat_space = False
+        self._prev_tail = ""
 
     def _sanitize_complete_chunk(self, text: str) -> str:
         if _WRAPPED_REF_TAG_RE.search(text):
@@ -113,11 +117,18 @@ class _TokenSanitizer:
                 self._eat_space = True
         if _INTERNAL_KB_TAG_RE.search(text):
             text = _INTERNAL_KB_TAG_RE.sub("", text)
-        if "``" in text or "`" in text:
+        if "`" in text or "``" in text:
             text = _EMPTY_BACKTICK_PAREN_RE.sub("", text)
+        if "M00" in text:
+            prev = self._prev_tail
+            probe = prev + text
+            replaced = _INTERNAL_MENU_CODE_RE.sub("", probe)
+            text = replaced[len(prev):] if prev and replaced.startswith(prev) else _INTERNAL_MENU_CODE_RE.sub("", text)
         low = text.lower()
         if "http://" in low or "https://" in low or "sugang" in low or "cyber" in low:
             text = _unlink_forbidden_domains(text)
+        if text:
+            self._prev_tail = (self._prev_tail + text)[-6:]
         return text
 
     def feed(self, chunk: str) -> str:

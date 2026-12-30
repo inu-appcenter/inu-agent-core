@@ -173,7 +173,7 @@ def _build_ambient_site_hint(task: AgentTask) -> str:
         + "\n".join(lines)
         + "\n안내: 해당 화면·폼이 없다고 단정하거나 거절하기 전에 위 정형 도구·가이드·공식 URL을 확인하고, 안내 시 공식 URL을 함께 적으세요."
     )
-    if len(hint) <= 900:
+    if len(hint) <= 1400:
         return hint
     header = "[관련 공식 사이트·가이드 자동 색인]\n"
     footer = "\n안내: 해당 화면·폼이 없다고 단정하거나 거절하기 전에 위 정형 도구·가이드·공식 URL을 확인하고, 안내 시 공식 URL을 함께 적으세요."
@@ -181,7 +181,7 @@ def _build_ambient_site_hint(task: AgentTask) -> str:
     used = len(header) + len(footer)
     for ln in lines:
         add_len = len(ln) + (1 if kept else 0)
-        if used + add_len > 900:
+        if used + add_len > 1400:
             break
         kept.append(ln)
         used += add_len
