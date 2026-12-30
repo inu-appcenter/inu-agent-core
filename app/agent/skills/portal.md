@@ -13,7 +13,7 @@
 
 ## 정형 도구가 없는 포털 기능 (General-path: `browser_open("https://erp.inu.ac.kr:8443/nx/")`)
 정형 도구가 없는 기능은 통합정보시스템을 `browser_open`으로 열어 `[사이트 메뉴]`에서 해당 메뉴를 클릭해 진입한다(로그인은 단말기가 연동된 계정으로 자동 처리).
-- **수강신청 사이트(`sugang.inu.ac.kr`)는 에이전트가 접근·대행·이용/오류 안내 등 일체의 도움을 제공하지 않는다.** 관련 요청에는 수강신청 사이트에 대한 도움을 제공하지 않는다고 명확히 거절하고, 개설 강의·강의계획서 조회는 통합정보시스템 `강의계획서조회`(`browser_open("https://erp.inu.ac.kr:8443/nx/#menu=M002483", use_device=true)`)에서 조회한다.
+- **수강신청 정보 안내 vs 사이트(`sugang.inu.ac.kr`) 접근 제한**: 수강신청 절차·일정·장바구니·학점 제한·수강정정 등 일반 안내 질문은 `search_notices`/`search_knowledge`/`search_campus_web`으로 적극 안내한다. 단, **수강신청 사이트(`sugang.inu.ac.kr`) 직접 접속·대행·대기열 우회·새로고침 스크립트·사이트 오류 해결·클릭 링크 제공은 거절**하고, 개설 강의·강의계획서 조회는 통합정보시스템 `강의계획서조회`(`browser_open("https://erp.inu.ac.kr:8443/nx/#menu=M002483", use_device=true)`)에서 조회한다.
 - `browser_open("https://erp.inu.ac.kr:8443/nx/#menu=M003440")`처럼 해시 `#menu=<menuId>`를 붙여 호출하면 해당 업무 화면이 바로 열린다. (`M00xxxx` 코드는 에이전트 내부 이동용 ID이므로 학생 답변에 "메뉴 번호 M00xxxx"처럼 노출하지 말고 메뉴 이름만 안내한다.)
 - **확정전 성적조회(`M001410`)**와 **강의평가(`M001530`, `M001531`)**는 먼저 `action_portal_get_provisional_grades` / `action_portal_get_course_eval_status` 정형 도구로 확인하고, 실제 평가 작성·제출이나 서약서·동의 팝업, 화면 내 조회 가능 기간 안내 문구를 읽어야 할 때에만 해당 메뉴를 `browser_open`으로 연다.
 - **공인영어(TOEIC/OPIc/TOEFL 등)·외국어인증·자격증·졸업인증 취득일 및 내역**은 정형 학적 조회 도구에 포함되지 않는다. 반드시 `browser_open("https://erp.inu.ac.kr:8443/nx/#menu=M002043")`으로 `개인학적조회(학생)` 화면을 직접 연 뒤 화면 내 관련 탭(`탭: ...` 버튼)을 클릭해 확인한다.

@@ -163,7 +163,25 @@ async def select_tools_for_turn(task: AgentTask, rt: RunContext, *, retriever: A
     for name in ALWAYS_AVAILABLE_TOOLS:
         add(tool_registry.get_tool(name))
 
-    # 4. 활성 pinned 도구와 같은 사이트의 정형 도구 연속성 확보 (단말기 연동 시 사이트당 최대 3개, 총 최대 6개)
+    # 4. 단말기 연동 시 1순위 매칭 사이트의 정형 도구 우선 확보 (최대 2개) 및 활성 pinned 사이트 연속성 확보
+    if rt.has_action_runner and len(selected) < MAX_DOMAIN_TOOLS:
+        try:
+            from app.tools.campus_site_directory import CampusSiteDirectoryTool
+
+            top_sites = CampusSiteDirectoryTool.match_related_sites(latest_msg, limit=1, min_score=10)
+            for top_site in top_sites:
+                added_top = 0
+                for tool_name in top_site.get("fast_tools") or []:
+                    if added_top >= 2 or len(selected) >= MAX_DOMAIN_TOOLS:
+                        break
+                    if tool_name in seen:
+                        continue
+                    add(_exact_tool(tool_name))
+                    if tool_name in seen:
+                        added_top += 1
+        except Exception as exc:
+            logger.debug(f"[AGENT_TASK] top-site fast_tools skipped: {exc}")
+
     if rt.has_action_runner and task.pinned_tools and len(selected) < MAX_DOMAIN_TOOLS:
         try:
             from app.tools.campus_site_directory import CampusSiteDirectoryTool

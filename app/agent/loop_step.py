@@ -157,8 +157,9 @@ def _build_ambient_site_hint(task: AgentTask) -> str:
             lines.append(f"- {s['name']}: {s['base_url']}{guide_tag}{extra}{tools}")
     except Exception as exc:
         logger.debug(f"[AGENT] ambient site match skipped: {exc}")
+        seen_site_ids = set()
     try:
-        excerpts = match_skill_excerpts(combined, max_guides=2, max_lines=2)
+        excerpts = match_skill_excerpts(combined, max_guides=2, max_lines=2, boost_site_ids=seen_site_ids)
         for ex in excerpts:
             snippet = " / ".join(ex["lines"])
             if ex.get("site_id") == "portal" and re.search(r"M00\d{4}", snippet):
