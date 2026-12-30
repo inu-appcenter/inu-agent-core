@@ -163,7 +163,7 @@ def _build_ambient_site_hint(task: AgentTask) -> str:
         for ex in excerpts:
             snippet = " / ".join(ex["lines"])
             if ex.get("site_id") == "portal" and re.search(r"M00\d{4}", snippet):
-                snippet += ' | 온라인 열기: browser_open("https://erp.inu.ac.kr:8443/nx/#menu=<메뉴ID>", use_device=true) (답변에는 메뉴명과 https://erp.inu.ac.kr:8443/nx/ 안내)'
+                snippet += ' | 온라인 열기: browser_open("https://erp.inu.ac.kr:8443/nx/#menu=<메뉴ID>", use_device=true) (답변에는 메뉴 코드·메뉴 ID 줄을 적지 말고 메뉴명과 링크만 안내)'
             lines.append(f"- [{ex['site_id']} 가이드 발췌] {snippet}")
     except Exception as exc:
         logger.debug(f"[AGENT] ambient skill match skipped: {exc}")
