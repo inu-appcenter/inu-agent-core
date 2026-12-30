@@ -26,8 +26,14 @@ _WRAPPED_REF_TAG_RE = re.compile(r"\(\s*`?\[e\d+\]`?\s*\)|`\[e\d+\]`")
 _INTERNAL_REF_TAG_RE = re.compile(r"\[e\d+\](?!\()[ \t]*")
 _INTERNAL_KB_TAG_RE = re.compile(r"[ \t]*\[K\d+(?:\s*,\s*K\d+)*\](?!\()")
 _EMPTY_BACKTICK_PAREN_RE = re.compile(r"\(\s*`{1,3}\s*`{1,3}\s*\)")
+_INTERNAL_MENU_CODE_LINE_RE = re.compile(
+    r"(?m)^[ \t]{0,4}(?:[-*•][ \t]{1,2})?\*{0,2}(?:(?:포털|통합정보시스템|ERP|내부)[ \t]{1,2})?메뉴[ \t]{0,2}(?:번호|코드|ID)\*{0,2}[ \t]{0,2}[:：]\*{0,2}[ \t]{0,2}\*{0,2}`?(?<![mM][eE][nN][uU]=)M00\d{4}(?![A-Za-z0-9_])`?\*{0,2}[ \t]{0,2}(?:\r?\n|$)"
+)
+_EMPTY_MENU_CODE_LINE_RE = re.compile(
+    r"(?m)^[ \t]{0,4}(?:[-*•][ \t]{1,2})?\*{0,2}(?:(?:포털|통합정보시스템|ERP|내부)[ \t]{1,2})?메뉴[ \t]{0,2}(?:번호|코드|ID)\*{0,2}[ \t]{0,2}[:：]\*{0,2}[ \t]{0,2}(?:`{1,2})?[ \t]{0,2}(?:\r?\n|$)"
+)
 _INTERNAL_MENU_CODE_RE = re.compile(
-    r"(?:\(\s*)?(?:또는\s*)?(?:메뉴\s*(?:번호|코드|ID)\s*[:：]?\s*)?`?(?<![mM][eE][nN][uU]=)(?<![A-Za-z0-9_])M00\d{4}(?![A-Za-z0-9_])`?(?:\s*(?:로|으로)\s*바로\s*이동\s*가능합니다\.?)?(?:\s*\))?"
+    r"(?:\([ \t]{0,2})?(?:또는[ \t]{1,2})?(?:\*{0,2}(?:(?:포털|통합정보시스템|ERP|내부)[ \t]{1,2})?메뉴[ \t]{0,2}(?:번호|코드|ID)\*{0,2}[ \t]{0,2}[:：]?\*{0,2}[ \t]{0,2})?`?(?<![mM][eE][nN][uU]=)(?<![A-Za-z0-9_])M00\d{4}(?![A-Za-z0-9_])`?(?:[ \t]{0,2}(?:로|으로)[ \t]{1,2}바로[ \t]{1,2}이동[ \t]{1,2}가능합니다\.?)?(?:[ \t]{0,2}\))?"
 )
 _FORBIDDEN_MD_LINK_RE = re.compile(
     r"\[([^\]]+)\]\(\s*<?https?://(?:www\.)?((?:sugang|cyber)\.inu\.ac\.kr)(?=[/?#:\s)`>,;]|$|\.(?:[\s)`>,;]|$))(?:[^\s)>`]*[^\s)>`,.;])?>?\s*\)",
@@ -63,9 +69,11 @@ _STREAM_TAIL_HOLD_RE = re.compile(
     r"|<h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^>\s\n]{0,220})?)?)?)?)?)?)?"
     r"|(?<![A-Za-z0-9_])https?://[^\s)>`\n]{0,220}"
     r"|(?<![A-Za-z0-9_])(?:h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^\s)>`\n]{0,220})?)?)?)?)?)?)?|w(?:w(?:w(?:\.[^\s)>`\n]{0,120})?)?)?)"
-    r"|(?:\([ \t]*)?(?:또는[ \t]*)?`?(?<![mM][eE][nN][uU]=)(?<![A-Za-z0-9_])M(?:0(?:0\d{0,4})?)?`?"
-    r"|(?:\([ \t]*)?또(?:는[ \t]*`?(?:M(?:0(?:0\d{0,4})?)?)?`?)?"
-    r"|(?:\([ \t]*)?(?:또는[ \t]*)?메(?:뉴(?:[ \t]*(?:번(?:호)?|코(?:드)?|I(?:D)?)(?:[ \t]*[:：]?[ \t]*`?(?:M(?:0(?:0\d{0,4})?)?)?`?)?|[ \t]*[:：]?[ \t]*`?(?:M(?:0(?:0\d{0,4})?)?)?`?)?)?)$",
+    r"|(?:[-*•][ \t]{0,2})?\*{0,2}(?:(?:포털|통합정보시스템|ERP|내부)[ \t]{0,2})?(?:\([ \t]{0,2})?(?:또는[ \t]{0,2})?`?(?<![mM][eE][nN][uU]=)(?<![A-Za-z0-9_])M(?:0(?:0\d{0,4})?)?`?"
+    r"|(?:\([ \t]{0,2})?또(?:는(?:[ \t]{1,2}`?(?:M(?:0(?:0\d{0,4})?)?)?`?)?)?"
+    r"|(?:[-*•][ \t]{0,2})?(?:\([ \t]{0,2})?\*{0,2}(?:포(?:털)?|통(?:합(?:정(?:보(?:시(?:스(?:템)?)?)?)?)?)?|E(?:R(?:P)?)?|내(?:부)?)(?:[ \t]{0,2}(?:메(?:뉴(?:[ \t]{0,2}(?:(?:번(?:호)?|코(?:드)?|I(?:D)?)\*{0,2}(?:[ \t]{0,2}(?:[:：]\*{0,2}(?:[ \t]{0,2}\*{0,2}`{0,2}(?:M(?:0(?:0\d{0,4})?)?)?`{0,2}\*{0,2})?)?)?)?)?)?)?)?"
+    r"|(?:[-*•][ \t]{0,2})?(?:\([ \t]{0,2})?(?:또는[ \t]{0,2})?\*{0,2}메(?:뉴(?:[ \t]{0,2}(?:(?:번(?:호)?|코(?:드)?|I(?:D)?)\*{0,2}(?:[ \t]{0,2}(?:[:：]\*{0,2}(?:[ \t]{0,2}\*{0,2}`{0,2}(?:M(?:0(?:0\d{0,4})?)?)?`{0,2}\*{0,2})?)?)?|[:：]\*{0,2}(?:[ \t]{0,2}`{0,2}(?:M(?:0(?:0\d{0,4})?)?)?`{0,2})?)?)?)?"
+    r"|[-*•][ \t]{0,2}\*{0,2}|\*{1,2})$",
     re.IGNORECASE,
 )
 _LEAKED_CALL_START_RE = re.compile(r"call:[A-Za-z_]")
@@ -121,9 +129,13 @@ class _TokenSanitizer:
             text = _EMPTY_BACKTICK_PAREN_RE.sub("", text)
         if "M00" in text:
             prev = self._prev_tail
+            if "메뉴" in text:
+                text = _INTERNAL_MENU_CODE_LINE_RE.sub("", text)
             probe = prev + text
             replaced = _INTERNAL_MENU_CODE_RE.sub("", probe)
             text = replaced[len(prev):] if prev and replaced.startswith(prev) else _INTERNAL_MENU_CODE_RE.sub("", text)
+        if "메뉴" in text and (":" in text or "：" in text):
+            text = _EMPTY_MENU_CODE_LINE_RE.sub("", text)
         low = text.lower()
         if "http://" in low or "https://" in low or "sugang" in low or "cyber" in low:
             text = _unlink_forbidden_domains(text)
@@ -331,7 +343,9 @@ def sanitize_user_facing_text(text: str) -> str:
     out = _WRAPPED_REF_TAG_RE.sub("", out)
     out = _INTERNAL_REF_TAG_RE.sub("", out)
     out = _INTERNAL_KB_TAG_RE.sub("", out)
+    out = _INTERNAL_MENU_CODE_LINE_RE.sub("", out)
     out = _INTERNAL_MENU_CODE_RE.sub("", out)
+    out = _EMPTY_MENU_CODE_LINE_RE.sub("", out)
     out = _EMPTY_BACKTICK_PAREN_RE.sub("", out)
     out = _unlink_forbidden_domains(out)
     out = re.sub(r"[ \t]{2,}", " ", out)
