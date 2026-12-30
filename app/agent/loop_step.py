@@ -161,6 +161,8 @@ def _build_ambient_site_hint(task: AgentTask) -> str:
         excerpts = match_skill_excerpts(combined, max_guides=2, max_lines=2)
         for ex in excerpts:
             snippet = " / ".join(ex["lines"])
+            if ex.get("site_id") == "portal" and re.search(r"M00\d{4}", snippet):
+                snippet += ' | 온라인 열기: browser_open("https://erp.inu.ac.kr:8443/nx/#menu=<메뉴ID>", use_device=true) (답변에는 메뉴명과 https://erp.inu.ac.kr:8443/nx/ 안내)'
             lines.append(f"- [{ex['site_id']} 가이드 발췌] {snippet}")
     except Exception as exc:
         logger.debug(f"[AGENT] ambient skill match skipped: {exc}")
@@ -271,16 +273,16 @@ async def stream_model_step(
         elif tail:
             yield AgentStreamEvent(event_type="TOKEN", content=tail), None, streamed_content, held
     except Exception as e:
-        if "after retries" in str(e):
+        if (streamed_content and not hold) or "after retries" in str(e):
             raise RuntimeError(f"LLM 호출에 실패했습니다: {e}") from e
         logger.warning(f"[AGENT_TASK] streaming step failed: {e}; trying non-streaming")
         retry_msgs = messages
+        streamed_content = False
+        held = []
         if is_context_overflow_error(e):
             retry_msgs = compact_messages_to_budget(
                 messages, tool_schemas, max_context_tokens=max(8192, int(settings.LLM_CONTEXT_WINDOW * 0.65))
             )
-            streamed_content = False
-            held = []
         try:
             response = await chat_with_tools_fn(
                 messages=retry_msgs, tools=tool_schemas, tool_choice="auto", temperature=0.1,
