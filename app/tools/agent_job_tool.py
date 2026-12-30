@@ -30,8 +30,16 @@ _CONTINUOUS_WATCH_RE = re.compile(r"계속|매번|반복해서|여러\s*번")
 SCHEDULE_INTENT_RE = re.compile(
     r"(매일|매주|평일|주말마다|아침마다|저녁마다|날마다|\d+\s*(시|분)(에|마다)|정기적으로|주기적으로).{0,40}(알려|확인|체크|챙겨|보내)"
     r"|(새\s*(글|공지|과제|성적)|올라오면|생기면|있으면|나오면|바뀌면|뜨면|나면).{0,15}알려"
+    r"|(공지|과제|성적|빈자리).{0,12}(알림|감시).{0,6}(설정|등록|걸어|켜|맞춰|해\s*줘|받아)"
     r"|(빈자리|취소표).{0,15}(알림|감시|알려)"
 )
+
+
+def resolve_default_repeat(execution_side: str, fast_seat_watch: bool, raw_target_time: str) -> str:
+    """실행 위치·좌석 감시 여부·시각 지정 여부에 따라 기본 반복 주기를 결정한다."""
+    if execution_side == "DEVICE" or fast_seat_watch or not str(raw_target_time or "").strip():
+        return "INTERVAL"
+    return "EVERYDAY"
 
 
 async def _seed_seen(saved: Any, recipe: Any, keys: Any) -> None:
@@ -61,7 +69,8 @@ class ScheduleAgentJobTool(BaseTool):
             "개인 기기 감시(DEVICE, Zero-Credential, 최소 주기 30분·유저당 활성 최대 5개): executionSide='DEVICE'와 deviceActionId("
             + ", ".join(sorted(DEVICE_SAFE_ACTIONS))
             + ")를 지정해 단말기에서 감시할 수 있습니다. 성적 공개 감시 기본 규칙은 PORTAL_GET_PROVISIONAL_GRADES(확정전 성적조회)입니다. "
-            "주의: 스터디룸·좌석의 실제 예약/배정 신청은 이 도구가 아니라 도서관 액션 또는 브라우저(browser_open)로 진행하세요. "
+            "주의: '~올라오면/생기면/나오면 알려줘' 같은 감시 요청은 말로만 약속하지 말고, 공개 감시(SERVER)는 먼저 조회 도구(search_notices, library_reading_rooms_status 등)를 1회 실행한 뒤 이 도구를 호출하세요(특정 시각이 없으면 repeatType='INTERVAL'). "
+            "스터디룸·좌석의 실제 예약/배정 신청은 이 도구가 아니라 도서관 액션 또는 브라우저(browser_open)로 진행하세요. "
             "읽기 전용(QUERY) 작업만 등록할 수 있습니다."
         )
         self.parameters_schema = {
@@ -141,7 +150,7 @@ class ScheduleAgentJobTool(BaseTool):
 
         execution_side = recipe.execution_side
         fast_seat_watch = is_fast_seat_watch_recipe(recipe)
-        default_repeat = "INTERVAL" if (execution_side == "DEVICE" or fast_seat_watch) else "EVERYDAY"
+        default_repeat = resolve_default_repeat(execution_side, fast_seat_watch, str(arguments.get("targetTime") or ""))
         repeat = str(arguments.get("repeatType") or default_repeat).upper()
         if repeat not in ("EVERYDAY", "WEEKDAYS", "WEEKLY", "INTERVAL", "ONCE"):
             return {"error": f"예약 작업의 반복 주기 '{repeat}'는 지원되지 않습니다."}

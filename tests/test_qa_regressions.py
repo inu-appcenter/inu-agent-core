@@ -327,3 +327,111 @@ def test_catalog_advisor_and_lms_assignment_metadata_and_unlinked_prompt():
 
     prompt = build_agent_system_prompt(client="INTIP", has_action_runner=False)
     assert "포털 계정을 연동하면" in prompt
+
+
+def test_portal_tuition_does_not_synthesize_empty_academic_card():
+    tuition_card = CardSynthesizer.synthesize_for_domain(
+        domain="PORTAL",
+        tool_name="action_portal_get_tuition",
+        data={"reportType": "TUITION", "tuitions": [{"year": "2026", "semesterName": "2026년 2학기"}], "count": 1},
+    )
+    assert tuition_card is None
+
+    valid_card = CardSynthesizer.synthesize_for_domain(
+        domain="PORTAL",
+        tool_name="action_portal_get_academic_record",
+        data={"koreanName": "홍길동", "departmentName": "컴퓨터공학부", "acquiredCredits": "100"},
+    )
+    assert valid_card is not None
+    assert valid_card.type == "ACADEMIC_INFO"
+
+
+def test_schedule_intent_and_timeless_job_confirmation_defaults_to_interval():
+    import json
+    from app.agent.confirmation import build_job_confirmation
+    from app.agent.state import AgentTask
+    from app.agent.turn_context import CallOutcome
+    from app.tools.agent_job_tool import SCHEDULE_INTENT_RE, ScheduleAgentJobTool
+
+    assert SCHEDULE_INTENT_RE.search("컴공 공지 올라오면 알려줘")
+    assert SCHEDULE_INTENT_RE.search("컴공 공지 알림 설정해줘")
+    assert not SCHEDULE_INTENT_RE.search("공지 알림이 뭐야?")
+    assert not SCHEDULE_INTENT_RE.search("성적 공개 알림 오는지 궁금해")
+    assert not SCHEDULE_INTENT_RE.search("주차자리 알림 기능 있어?")
+
+    task = AgentTask(
+        task_id="t-watch",
+        messages=[
+            {"role": "user", "content": "컴공 공지 올라오면 알려줘"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "search_notices", "arguments": json.dumps({"keywords": "컴퓨터공학부"})},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "name": "search_notices",
+                "content": json.dumps({"items": [{"title": "공지1", "url": "https://www.inu.ac.kr/1"}]}),
+            },
+        ],
+    )
+    outcome = CallOutcome()
+    build_job_confirmation(
+        task,
+        outcome,
+        "call_2",
+        ScheduleAgentJobTool(),
+        {"goal": "컴퓨터공학부 새 공지 알림", "condition": "new_items"},
+    )
+    assert outcome.pending is not None
+    bound = outcome.pending.payload["bound_args"]
+    assert bound["repeatType"] == "INTERVAL"
+    assert bound["intervalMinutes"] == 60
+    details = outcome.pending.payload["confirmation"]["details"]
+    assert details[0]["label"] == "일정"
+    assert details[0]["value"].startswith("60분마다")
+    assert any(ev.event_type == "CONFIRM_REQUIRED" for ev in outcome.pause_events)
+
+    # targetTime provided still defaults to EVERYDAY
+    outcome_timed = CallOutcome()
+    build_job_confirmation(
+        task,
+        outcome_timed,
+        "call_3",
+        ScheduleAgentJobTool(),
+        {"goal": "컴공 공지 매일 아침 알림", "condition": "new_items", "targetTime": "09:00"},
+    )
+    assert outcome_timed.pending is not None
+    assert outcome_timed.pending.payload["bound_args"]["repeatType"] == "EVERYDAY"
+
+    # explicit EVERYDAY without targetTime still errors
+    outcome_bad = CallOutcome()
+    build_job_confirmation(
+        task,
+        outcome_bad,
+        "call_4",
+        ScheduleAgentJobTool(),
+        {"goal": "컴공 공지", "condition": "new_items", "repeatType": "EVERYDAY"},
+    )
+    assert outcome_bad.pending is None
+    assert "HH:mm" in (outcome_bad.content or "")
+
+
+def test_round3_prompt_discipline_rules():
+    from app.agent.prompts import build_agent_system_prompt
+
+    prompt = build_agent_system_prompt(client="WEB", has_action_runner=True)
+    assert "React" in prompt and "HTML/CSS" in prompt
+    assert "과거 학년도 공지" in prompt
+    assert "다음 학기·다음 연도 일정" in prompt
+    assert "schedule_agent_job" in prompt
+    assert "후속 턴에서도" in prompt
+    assert "sugang.inu.ac.kr" in prompt
+    assert "cyber.inu.ac.kr" in prompt

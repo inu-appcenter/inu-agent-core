@@ -217,8 +217,24 @@ def build_lms_card(data: Optional[Any] = None) -> Optional[GenerativeCard]:
     )
 
 
+_ACADEMIC_RECORD_KEYS = (
+    "koreanName", "name", "studentName", "korNm",
+    "studentId", "stdNo", "entryYear",
+    "departmentName", "department", "dept", "major", "deptName",
+    "collegeName", "colgNm",
+    "acquiredCredits", "totalCredits", "credits",
+    "gradeAverage", "gpa", "mrksAvg",
+    "enrollmentStatus", "academicStatus",
+    "latestEnrollmentChange", "flSchregModGbn",
+    "completedSemesterCount", "completedSemesterName", "grade",
+    "advisorProfessorName", "advisor", "profNm",
+)
+
+
 def build_academic_card(data: Optional[Any] = None) -> Optional[GenerativeCard]:
     if not data or not isinstance(data, dict):
+        return None
+    if not any(data.get(k) not in (None, "") for k in _ACADEMIC_RECORD_KEYS):
         return None
     name = data.get("koreanName") or data.get("name") or data.get("studentName") or data.get("korNm") or "학우님"
     student_id = data.get("studentId") or data.get("id") or data.get("stdNo") or (f"{data.get('entryYear')}학번" if data.get("entryYear") else "")
