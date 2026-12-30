@@ -206,7 +206,9 @@ def build_job_confirmation(
         if not _CONTINUOUS_WATCH_RE.search(goal):
             bound["oneShot"] = True
 
-    default_repeat = "INTERVAL" if (execution_side == "DEVICE" or fast_seat_watch) else "EVERYDAY"
+    from app.tools.agent_job_tool import resolve_default_repeat
+
+    default_repeat = resolve_default_repeat(execution_side, fast_seat_watch, str(bound.get("targetTime") or ""))
     raw_repeat = str(bound.get("repeatType") or default_repeat).upper()
     if raw_repeat not in ("EVERYDAY", "WEEKDAYS", "WEEKLY", "INTERVAL", "ONCE"):
         outcome.content = json.dumps({
@@ -214,6 +216,7 @@ def build_job_confirmation(
             "note": "지원하는 반복 주기는 EVERYDAY, WEEKDAYS, WEEKLY, INTERVAL, ONCE입니다.",
         }, ensure_ascii=False)
         return
+    bound["repeatType"] = raw_repeat
 
     raw_time = str(bound.get("targetTime") or "").strip()
     if raw_repeat != "INTERVAL":
