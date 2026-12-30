@@ -134,6 +134,12 @@ def validate_inu_url(url: str) -> Tuple[bool, str]:
         pass
 
     if hostname in _BLOCKED_CAMPUS_HOSTS or any(hostname.endswith(f".{h}") for h in _BLOCKED_CAMPUS_HOSTS):
+        if hostname == "cyber.inu.ac.kr" or hostname.endswith(".cyber.inu.ac.kr"):
+            return (
+                False,
+                "구 이러닝 사이트(cyber.inu.ac.kr)는 종료되었습니다. "
+                "현재 이러닝은 https://lms.inu.ac.kr 을 이용하세요.",
+            )
         return (
             False,
             "수강신청 사이트(sugang.inu.ac.kr)는 에이전트가 접근할 수 없습니다. "
@@ -152,6 +158,7 @@ def validate_inu_url(url: str) -> Tuple[bool, str]:
 
 _BLOCKED_CAMPUS_HOSTS = frozenset({
     "sugang.inu.ac.kr",
+    "cyber.inu.ac.kr",
 })
 
 _EXTRA_CAMPUS_HOSTS = frozenset({

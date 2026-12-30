@@ -1,9 +1,11 @@
 """
 에이전트 도구(내장 검색, 브라우저, 도메인 도구) 실행 및 단말기 액션 결과 반영
 """
+import html
 import inspect
 import json
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Tuple
 from uuid import uuid4
 
@@ -574,6 +576,55 @@ def _failure_fallback_hint(action_id: str, domain: str) -> str:
     return "이 조회가 실패했더라도 이미 성공한 다른 조회 결과가 있다면 먼저 정리해 답하고, 실패한 항목만 따로 안내하세요."
 
 
+_KST = timezone(timedelta(hours=9))
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _epoch_to_kst_str(value: Any) -> str:
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if ts > 1_000_000_000:
+        try:
+            return datetime.fromtimestamp(ts, tz=_KST).strftime("%Y-%m-%d %H:%M KST")
+        except (OverflowError, OSError, ValueError):
+            return ""
+    return ""
+
+
+def _compact_action_data_for_llm(domain: str, data: Any) -> Any:
+    """카드 합성 이후 LLM에 전달할 때만 LMS 이벤트의 비대한 메타데이터를 핵심 필드로 압축한다."""
+    if domain == "LMS" and isinstance(data, dict) and isinstance(data.get("events"), list):
+        compact_events: List[Dict[str, Any]] = []
+        for ev in data["events"]:
+            if not isinstance(ev, dict):
+                continue
+            course_obj = ev.get("course") if isinstance(ev.get("course"), dict) else {}
+            course_name = str(
+                course_obj.get("fullname")
+                or course_obj.get("fullnamedisplay")
+                or ev.get("coursename")
+                or ""
+            ).strip()
+            formatted_raw = html.unescape(str(ev.get("formattedtime") or ""))
+            formatted_time = re.sub(r"\s+", " ", _HTML_TAG_RE.sub(" ", formatted_raw)).strip()
+            due_kst = _epoch_to_kst_str(ev.get("timesort")) or _epoch_to_kst_str(ev.get("timestart"))
+            compact_events.append({
+                "name": str(ev.get("name") or ev.get("activityname") or "").strip(),
+                "course": course_name,
+                "modulename": str(ev.get("modulename") or "").strip(),
+                "eventtype": str(ev.get("eventtype") or "").strip(),
+                "due_kst": due_kst,
+                "formatted_time": formatted_time,
+                "overdue": bool(ev.get("overdue")),
+                "activity_str": str(ev.get("activitystr") or "").strip(),
+                "url": str(ev.get("url") or "").strip(),
+            })
+        return {**{k: v for k, v in data.items() if k != "events"}, "events": compact_events}
+    return data
+
+
 def resolve_action_result(
     task: AgentTask,
     rt: RunContext,
@@ -661,5 +712,6 @@ def resolve_action_result(
     except Exception as e:
         logger.warning(f"[AGENT_TASK] card synthesis failed for {domain}: {e}")
     limit = GRADE_RESULT_CHARS if domain == "GRADE" else MAX_TOOL_RESULT_CHARS
-    content = _truncate(_mask(json.dumps({"success": True, "data": normalized}, ensure_ascii=False, default=str)), limit)
+    llm_data = _compact_action_data_for_llm(domain, normalized)
+    content = _truncate(_mask(json.dumps({"success": True, "data": llm_data}, ensure_ascii=False, default=str)), limit)
     return events, content
