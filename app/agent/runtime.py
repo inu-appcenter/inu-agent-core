@@ -411,13 +411,13 @@ class AgentRuntime:
             ls.steps += 1
             task.step_count += 1
             content = str(response.get("content") or "")
-            tool_calls = assign_call_ids(response)
+            valid = {t["function"]["name"] for t in tool_schemas if t.get("function")}
+            tool_calls = assign_call_ids(response, valid_names=valid)
             if not tool_calls and "call:" in content:
-                valid = {t["function"]["name"] for t in tool_schemas if t.get("function")}
                 leaked, prefix = parse_leaked_calls(content, valid)
                 if leaked:
                     logger.warning(f"[AGENT_TASK] recovered {len(leaked)} tool call(s) written as text in task={task.task_id}")
-                    tool_calls = assign_call_ids({"tool_calls": leaked})
+                    tool_calls = assign_call_ids({"tool_calls": leaked}, valid_names=valid)
                     content = prefix
 
             logger.info(

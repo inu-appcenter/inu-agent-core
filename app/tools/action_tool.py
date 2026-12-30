@@ -22,7 +22,10 @@ BODY_COLUMN_HINTS = {
 }
 
 # 단말기가 직접 채우거나 고정값인 인자: 모델에게 보이지 않고, 모델이 넣어도 버린다
-INTERNAL_ARG_KEYS = {"menuId", "pgmId", "stuno", "korNm", "gbn", "colgGrscCd", "colgCd", "earnMintStom"}
+INTERNAL_ARG_KEYS = {
+    "menuId", "pgmId", "stuno", "korNm", "gbn", "colgGrscCd", "colgCd", "earnMintStom",
+    "_method", "smufMethodCode",
+}
 
 _TERM_CODES = {
     "1": "10", "10": "10", "1학기": "10",

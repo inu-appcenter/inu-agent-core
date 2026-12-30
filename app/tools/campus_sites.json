@@ -60,6 +60,11 @@
       "action_portal_get_student_timetable",
       "action_portal_get_grade_report",
       "action_portal_get_semester_grades",
+      "action_portal_get_provisional_grades",
+      "action_portal_get_course_eval_status",
+      "action_portal_get_graduation_progress",
+      "action_portal_get_attendance_appeals",
+      "action_portal_get_dorm_application",
       "action_portal_get_scholarship",
       "action_portal_get_tuition",
       "action_portal_get_dormitory_student_info"
@@ -95,7 +100,19 @@
       "좌석현황": "https://lib.inu.ac.kr/relation/seat",
       "스터디룸 예약": "https://lib.inu.ac.kr/library-services/smuf/rooms"
     },
-    "fast_tools": ["library_reading_rooms_status", "action_lib_get_my_seat", "action_lib_renew_seat"]
+    "fast_tools": [
+      "library_reading_rooms_status",
+      "action_lib_get_my_seat",
+      "action_lib_get_room_seats",
+      "action_lib_reserve_seat",
+      "action_lib_renew_seat",
+      "action_lib_cancel_seat",
+      "action_lib_return_seat",
+      "action_lib_get_study_rooms",
+      "action_lib_get_study_room_timeline",
+      "action_lib_get_my_study_rooms",
+      "action_lib_cancel_study_room"
+    ]
   },
   {
     "site_id": "dorm",

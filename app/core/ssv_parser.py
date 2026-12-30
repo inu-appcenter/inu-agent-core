@@ -287,7 +287,6 @@ def parse_academic_basic_info(data: Any) -> Optional[Dict[str, Any]]:
     return {
         "studentId": student_id,
         "entryYear": entry_year,
-        "koreanName": row.get("korNm", "").strip(),
         "departmentCode": dept_code,
         "departmentName": department_name,
         "collegeName": college_name,
@@ -694,10 +693,86 @@ def is_internal_do_url(value: Any) -> bool:
     )
 
 
+_PERSON_CONTAINER_KEYS_LOWER = frozenset({"patron", "companions", "companionpatrons"})
+_PERSON_NON_PII_SUBCONTAINERS_LOWER = frozenset({"branch", "branchgroup", "patrontype"})
+_PERSON_PII_KEYS_LOWER = frozenset({
+    "name", "loginid", "printmemberno", "handphone", "phone", "telno", "email", "memberno",
+})
+
+
+def _strip_person_container_pii(
+    value: Any,
+    inside_person: bool = False,
+    seen_outside: Optional[Dict[int, Any]] = None,
+    seen_inside: Optional[Dict[int, Any]] = None,
+) -> Any:
+    if seen_outside is None:
+        seen_outside = {}
+    if seen_inside is None:
+        seen_inside = {}
+    if isinstance(value, (dict, list)):
+        active_map = seen_inside if inside_person else seen_outside
+        obj_id = id(value)
+        if obj_id in active_map:
+            return active_map[obj_id]
+        if isinstance(value, list):
+            out_list: List[Any] = []
+            active_map[obj_id] = out_list
+            for item in value:
+                out_list.append(
+                    _strip_person_container_pii(item, inside_person, seen_outside, seen_inside)
+                )
+            return out_list
+        out_dict: Dict[str, Any] = {}
+        active_map[obj_id] = out_dict
+        for k, v in value.items():
+            lk = str(k).lower()
+            if inside_person and lk in _PERSON_PII_KEYS_LOWER:
+                continue
+            if lk in _PERSON_CONTAINER_KEYS_LOWER:
+                next_inside = True
+            elif lk in _PERSON_NON_PII_SUBCONTAINERS_LOWER:
+                next_inside = False
+            else:
+                next_inside = inside_person
+            out_dict[k] = _strip_person_container_pii(v, next_inside, seen_outside, seen_inside)
+        return out_dict
+    return value
+
+
 def strip_internal_do_url(data: Any) -> Any:
-    if isinstance(data, dict) and is_internal_do_url(data.get("url")):
-        return {k: v for k, v in data.items() if k != "url"}
-    return data
+    seen_outside: Dict[int, Any] = {}
+    seen_inside: Dict[int, Any] = {}
+    if isinstance(data, dict):
+        cleaned: Dict[str, Any] = {}
+        seen_outside[id(data)] = cleaned
+        for k, v in data.items():
+            if k == "url" and is_internal_do_url(v):
+                continue
+            if k == "failedEndpoints" and isinstance(v, list):
+                ep_out: List[Any] = []
+                seen_outside[id(v)] = ep_out
+                for item in v:
+                    if isinstance(item, dict):
+                        ep_item = {
+                            ek: ev
+                            for ek, ev in item.items()
+                            if not (ek == "url" and is_internal_do_url(ev))
+                        }
+                        ep_out.append(
+                            _strip_person_container_pii(ep_item, False, seen_outside, seen_inside)
+                        )
+                    else:
+                        ep_out.append(
+                            _strip_person_container_pii(item, False, seen_outside, seen_inside)
+                        )
+                cleaned[k] = ep_out
+                continue
+            lk = str(k).lower()
+            next_inside = lk in _PERSON_CONTAINER_KEYS_LOWER
+            cleaned[k] = _strip_person_container_pii(v, next_inside, seen_outside, seen_inside)
+        return cleaned
+    return _strip_person_container_pii(data, False, seen_outside, seen_inside)
 
 
 def parse_graduation_progress(data: Any) -> Optional[Dict[str, Any]]:

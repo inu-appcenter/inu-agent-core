@@ -7,7 +7,7 @@
 """
 import json
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Tuple
 
 INTERNAL_TOOL_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:"
@@ -103,6 +103,83 @@ class _TokenSanitizer:
         return held if held == "<" or held in _CALL_PREFIXES else held.replace("<|", "")
 
 
+_TOOL_NAME_CTRL_RE = re.compile(r"<\|[^<>|\n]{0,24}\|?>|<\|>|<[A-Za-z_][^<>|\n]{0,24}\|>")
+_MALFORMED_CALL_NAME_RE = re.compile(
+    r"^(?:[A-Za-z_]\w*:)?([A-Za-z_]\w*)(?:\s*(?:\((.*)\)|\{(.*)\}))?\s*$",
+    re.S,
+)
+
+
+def _parse_loose_kv_args(body: str) -> Dict[str, Any]:
+    """Gemma 템플릿 형식 인자 본문(key:val, ... 또는 JSON 객체)을 딕셔너리로 복구한다."""
+    body = (body or "").strip()
+    if not body:
+        return {}
+    if body.startswith("{") and body.endswith("}"):
+        try:
+            parsed_obj = json.loads(body)
+            return parsed_obj if isinstance(parsed_obj, dict) else {}
+        except ValueError:
+            pass
+    js = "{" + _BARE_KEY_RE.sub(lambda k: f'{k.group(1)}"{k.group(2)}":', body) + "}"
+    js = _BARE_VALUE_RE.sub(lambda v: f':{v.group(1)}"{v.group(2).strip()}"', js)
+    try:
+        parsed = json.loads(js)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        args: Dict[str, Any] = {}
+        for part in re.split(r",(?=\s*[A-Za-z_]\w*\s*:)", body):
+            if ":" in part:
+                k, v = part.split(":", 1)
+                args[k.strip()] = v.strip().strip('"')
+        return args
+
+
+def normalize_malformed_tool_call(
+    name: str,
+    args: Any,
+    valid_names: Optional[set] = None,
+) -> Tuple[str, Any]:
+    """vLLM이 function.name 안에 네임스페이스·인자·특수 토큰을 섞어 내보낸 경우 복구한다."""
+    raw_name = str(name or "").strip()
+    if not raw_name:
+        return raw_name, args
+    if valid_names is not None and raw_name in valid_names:
+        return raw_name, args
+
+    cleaned = _TOOL_NAME_CTRL_RE.sub("", raw_name.replace('<|"|>', '"')).strip()
+    has_ctrl_token = cleaned != raw_name
+    has_wrapper = (
+        has_ctrl_token
+        or ":" in cleaned
+        or "(" in cleaned
+        or "{" in cleaned
+    )
+    if not has_wrapper:
+        return raw_name, args
+    if valid_names is None and not has_ctrl_token:
+        return raw_name, args
+
+    m = _MALFORMED_CALL_NAME_RE.match(cleaned)
+    if not m:
+        return raw_name, args
+    base_name = m.group(1)
+    body = (m.group(2) if m.group(2) is not None else (m.group(3) or "")).strip()
+    if valid_names is not None and base_name not in valid_names:
+        return raw_name, args
+
+    is_empty_args = (
+        args is None
+        or (isinstance(args, dict) and not args)
+        or (isinstance(args, str) and re.sub(r"\s+", "", args) in ("", "{}"))
+    )
+    if is_empty_args and body:
+        recovered_args = _parse_loose_kv_args(body)
+        if recovered_args:
+            return base_name, recovered_args
+    return base_name, args
+
+
 def parse_leaked_calls(content: str, valid_names: set) -> tuple:
     """Gemma 템플릿 형식 'call:name{...}'이 텍스트로 나온 경우 실제 도구 호출로 복구한다."""
     text = (content or "").replace('<|"|>', '"')
@@ -112,18 +189,7 @@ def parse_leaked_calls(content: str, valid_names: set) -> tuple:
         name, body = m.group(1), m.group(2).strip()
         if name not in valid_names:
             continue
-        args: Dict[str, Any] = {}
-        if body:
-            js = "{" + _BARE_KEY_RE.sub(lambda k: f'{k.group(1)}"{k.group(2)}":', body) + "}"
-            js = _BARE_VALUE_RE.sub(lambda v: f':{v.group(1)}"{v.group(2).strip()}"', js)
-            try:
-                parsed = json.loads(js)
-                args = parsed if isinstance(parsed, dict) else {}
-            except ValueError:
-                for part in re.split(r",(?=\s*[A-Za-z_]\w*\s*:)", body):
-                    if ":" in part:
-                        k, v = part.split(":", 1)
-                        args[k.strip()] = v.strip().strip('"')
+        args = _parse_loose_kv_args(body)
         calls.append({"type": "function", "function": {"name": name, "arguments": args}})
         if first is None:
             first = m.start()

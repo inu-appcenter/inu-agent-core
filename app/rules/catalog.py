@@ -115,7 +115,7 @@ DEFAULT_ACTION_RULES: Dict[str, ActionRule] = {
         requires_confirmation=True,
         confirmation_message="선택한 열람실 좌석을 학생 계정으로 배정 신청해요.",
         title="열람실 좌석 배정 신청",
-        description="열람실의 특정 빈 좌석(seatId)을 배정 신청합니다. 반드시 LIB_GET_ROOM_SEATS로 빈 좌석의 seatId를 먼저 확인한 뒤 호출하세요.",
+        description="열람실의 특정 빈 좌석(seatId)을 배정 신청합니다. 반드시 LIB_GET_ROOM_SEATS로 빈 좌석의 seatId를 먼저 확인한 뒤 호출하세요. 배정 완료 후 답변에는 일반 최대 이용시간(예: 5시간)을 가정하지 말고 응답에 담긴 실제 beginTime~endTime과 checkinExpiryDate를 그대로 안내하세요.",
         version="1.0.0",
         target=RuleTarget(
             url="https://lib.inu.ac.kr/pyxis-api/1/api/seat-charges",
@@ -161,8 +161,8 @@ DEFAULT_ACTION_RULES: Dict[str, ActionRule] = {
         version="1.0.0",
         target=RuleTarget(
             url="https://lib.inu.ac.kr/pyxis-api/1/api/seat-charges/{seatCharge}",
-            method="DELETE",
-            params={"smufMethodCode": "MOBILE"},
+            method="POST",
+            params={"_method": "delete", "smufMethodCode": "MOBILE"},
         ),
         default_card_type="ACTION_CARD",
     ),
@@ -220,7 +220,8 @@ DEFAULT_ACTION_RULES: Dict[str, ActionRule] = {
         version="1.0.0",
         target=RuleTarget(
             url="https://lib.inu.ac.kr/pyxis-api/1/api/room-charges/{chargeId}",
-            method="DELETE",
+            method="POST",
+            params={"_method": "delete"},
         ),
         default_card_type="ACTION_CARD",
     ),
