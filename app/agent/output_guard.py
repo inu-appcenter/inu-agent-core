@@ -22,7 +22,8 @@ INTERNAL_TOOL_RE = re.compile(
 )
 
 _SPECIAL_TOKEN_RE = re.compile(r"<\|[^<>|\n]{0,24}\|?>|<\|>")
-_INTERNAL_REF_TAG_RE = re.compile(r"\[e\d+\][ \t]*")
+_INTERNAL_REF_TAG_RE = re.compile(r"\[e\d+\](?!\()[ \t]*")
+_PARTIAL_REF_TAIL_RE = re.compile(r"\[(?:e\d{0,6})?$")
 _LEAKED_CALL_START_RE = re.compile(r"call:[A-Za-z_]")
 _LEAKED_CALL_RE = re.compile(r"call:([A-Za-z_]\w*)\s*\{(.*?)\}(?=\s*(?:call:|$))", re.S)
 _CALL_PREFIXES = ("call:", "call", "cal", "ca", "c")
@@ -59,12 +60,22 @@ class _TokenSanitizer:
     def __init__(self) -> None:
         self._held = ""
         self.muted = False
+        self._eat_space = False
 
     def feed(self, chunk: str) -> str:
         if self.muted or not chunk:
             return ""
         text = _SPECIAL_TOKEN_RE.sub("", self._held + chunk)
         self._held = ""
+        if self._eat_space:
+            text = text.lstrip(" \t")
+            if text:
+                self._eat_space = False
+        if _INTERNAL_REF_TAG_RE.search(text):
+            ends_with_ref = bool(re.search(r"\[e\d+\](?!\()$", text))
+            text = _INTERNAL_REF_TAG_RE.sub("", text)
+            if ends_with_ref:
+                self._eat_space = True
         m = _LEAKED_CALL_START_RE.search(text)
         if m:
             self.muted = True
@@ -74,6 +85,9 @@ class _TokenSanitizer:
             self._held, text = text[idx:], text[:idx]
         elif text.endswith("<"):
             self._held, text = "<", text[:-1]
+        elif (rm := _PARTIAL_REF_TAIL_RE.search(text)) is not None:
+            idx = rm.start()
+            self._held, text = text[idx:], text[:idx]
         else:
             for pre in _CALL_PREFIXES:
                 if text.endswith(pre):
@@ -85,6 +99,7 @@ class _TokenSanitizer:
         held, self._held = self._held, ""
         if self.muted:
             return ""
+        held = _INTERNAL_REF_TAG_RE.sub("", held)
         return held if held == "<" or held in _CALL_PREFIXES else held.replace("<|", "")
 
 
