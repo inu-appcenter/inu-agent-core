@@ -38,7 +38,8 @@ def build_agent_system_prompt(
         for i in range(7)
     )
     runner_line = (
-        "사용자 단말기(앱/확장 프로그램)가 연결되어 있어 포털·LMS·도서관 등 로그인이 필요한 작업도 사용자 세션으로 수행할 수 있습니다."
+        "사용자 단말기(앱/확장 프로그램)가 연결되어 있어 포털·LMS·도서관·STARinU 등 로그인이 필요한 작업도 사용자 세션으로 수행할 수 있습니다. "
+        "정형 API가 없는 개인 기록·신청 내역 조회 요청에는 '대신 로그인할 수 없다'고 거절하지 말고 먼저 `browser_open(..., use_device=true)`로 해당 사이트를 열어 확인하세요."
         if has_action_runner
         else (
             "현재 사용자 단말기(포털 계정 연동)가 연결되어 있지 않습니다. "

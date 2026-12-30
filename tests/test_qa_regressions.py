@@ -479,3 +479,5 @@ def test_browser_controller_preserves_selected_state_and_prompt_rule():
     prompt = build_agent_system_prompt(client="WEB", has_action_runner=True)
     assert "[사이트 메뉴]" in prompt
     assert "(선택됨)" in prompt
+    assert "대신 로그인할 수 없다" in prompt
+    assert "use_device=true" in prompt
