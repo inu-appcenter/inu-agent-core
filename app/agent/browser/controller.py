@@ -457,6 +457,12 @@ class BrowserController:
         ok, err = validate_inu_url(url)
         if not ok:
             return BrowserResult(content=_err(err, url=url))
+        if _host(url) == "erp.inu.ac.kr" and urlparse(url).path.lower().endswith(".do"):
+            return BrowserResult(content=_err(
+                "통합정보시스템(erp.inu.ac.kr)의 .do 경로는 내부 데이터 통신 주소라 브라우저 화면으로 열 수 없습니다. "
+                "browser_open('https://erp.inu.ac.kr:8443/nx/', use_device=true) 또는 '#menu=M00xxxx' 주소로 업무 화면을 여세요.",
+                url=url,
+            ))
 
         if force_client or requires_login(url):
             if self.caps.client_actions:

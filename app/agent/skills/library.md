@@ -5,7 +5,7 @@
 
 ## 정형 도구를 먼저 쓴다
 - 열람실 전체 좌석 현황: `library_reading_rooms_status` (로그인 불필요)
-- 내가 쓰는 좌석 조회 / 좌석 연장 / 반납 / 특정 좌석 배정: `action_lib_get_my_seat`, `action_lib_renew_seat`, `action_lib_return_seat`, `action_lib_get_room_seats`, `action_lib_reserve_seat` (변경은 승인 후 실행)
+- 내가 쓰는 좌석 조회 / 좌석 연장 / 반납 / 임시배정 취소 / 특정 좌석 배정: `action_lib_get_my_seat`, `action_lib_renew_seat`, `action_lib_return_seat`, `action_lib_cancel_seat`, `action_lib_get_room_seats`, `action_lib_reserve_seat` (변경은 승인 후 실행; `임시배정(TEMP_CHARGE)`은 `action_lib_cancel_seat`, `사용중(IN_USE)`은 `action_lib_return_seat` 사용)
 - 스터디룸 목록·예약 가능 시간·정원·동반자 필수 여부·내 예약 내역·취소: `action_lib_get_study_rooms`, `action_lib_get_study_room_timeline`, `action_lib_get_my_study_rooms`, `action_lib_cancel_study_room`
 
 ## 스터디룸 예약 (브라우저로 실제 폼을 보고 진행)

@@ -674,7 +674,30 @@ def parse_tuition_records(data: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-_PII_FIELDS = frozenset({"_RowType_", "stuno", "korNm", "rrn", "tel", "hpNo", "email", "addr", "birthDate"})
+_PII_FIELDS = frozenset({
+    "_RowType_", "stuno", "stdNo", "studentId", "korNm", "rrn", "resNo", "resno", "jumin",
+    "tel", "telNo", "hpNo", "handpNo", "mobile", "moblphon", "cellNo", "phone", "email", "addr",
+    "birthDate", "birthDt",
+})
+_PII_FIELDS_LOWER = frozenset(k.lower() for k in _PII_FIELDS)
+_ERROR_CODE_REC_RE = re.compile(r"^ErrorCode(?::[^=]+)?=(.*)$")
+_ERROR_MSG_REC_RE = re.compile(r"^ErrorMsg(?::[^=]+)?=([\s\S]*)$")
+
+
+def is_internal_do_url(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    trimmed = value.strip()
+    return bool(
+        re.match(r"^/(?!/).*\.do(?:\?|#|$)", trimmed, re.I)
+        or re.match(r"^https?://erp\.inu\.ac\.kr(?::\d+)?/.*\.do(?:\?|#|$)", trimmed, re.I)
+    )
+
+
+def strip_internal_do_url(data: Any) -> Any:
+    if isinstance(data, dict) and is_internal_do_url(data.get("url")):
+        return {k: v for k, v in data.items() if k != "url"}
+    return data
 
 
 def parse_graduation_progress(data: Any) -> Optional[Dict[str, Any]]:
@@ -771,25 +794,49 @@ def parse_ssv_envelope_generic(data: Any) -> Optional[Dict[str, Any]]:
     Returns {"errorCode", "errorMsg", "datasets": {name: [rows...]}}.
     """
     ssv, _common_codes, _departments = _extract_ssv_envelope(data)
-    if not ssv:
+    if not ssv or ("SSV:" not in ssv and "Dataset:" not in ssv and "ErrorCode" not in ssv):
         return None
 
+    has_error_code = False
     error_code = ""
     error_msg = ""
     dataset_names: List[str] = []
+    in_dataset = False
     for rec in ssv.split(RECORD_SEPARATOR):
-        if rec.startswith("ErrorCode"):
-            if "=" in rec:
-                error_code = rec.split("=", 1)[1].strip()
-        elif rec.startswith("ErrorMsg"):
-            if "=" in rec:
-                error_msg = rec.split("=", 1)[1].strip()
-        elif rec.startswith("Dataset:"):
+        if rec.startswith("Dataset:"):
+            in_dataset = True
             ds_name = rec[len("Dataset:") :].strip()
             if ds_name and ds_name not in dataset_names:
                 dataset_names.append(ds_name)
+            continue
+        if in_dataset:
+            continue
+        code_m = _ERROR_CODE_REC_RE.match(rec)
+        if code_m:
+            has_error_code = True
+            error_code = code_m.group(1).strip()
+            continue
+        msg_m = _ERROR_MSG_REC_RE.match(rec)
+        if msg_m:
+            error_msg = msg_m.group(1).strip()
 
-    datasets = {name: parse_ssv_rows(ssv, name) for name in dataset_names}
+    if not has_error_code and not dataset_names:
+        return None
+    if has_error_code and not error_code:
+        return None
+
+    datasets: Dict[str, List[Dict[str, str]]] = {}
+    for name in dataset_names:
+        cleaned_rows: List[Dict[str, str]] = []
+        for row in parse_ssv_rows(ssv, name):
+            clean_row = {
+                k: v.strip()
+                for k, v in row.items()
+                if k.lower() not in _PII_FIELDS_LOWER and v and v.strip()
+            }
+            if clean_row:
+                cleaned_rows.append(clean_row)
+        datasets[name] = cleaned_rows
     return {
         "errorCode": error_code,
         "errorMsg": error_msg,
@@ -805,12 +852,12 @@ def normalize_action_callback_data(
 ) -> Tuple[Any, Optional[str]]:
     """
     Tolerant Reader for action callback payloads.
-    - Passes through already-parsed structured JSON objects untouched.
+    - Passes through already-parsed structured JSON objects untouched (stripping internal relative .do URLs).
     - Parses raw Nexacro SSV strings or SSV envelopes for PORTAL, DORM, GRADE, and TIMETABLE.
     - Returns (normalized_data, error_message_if_invalid).
     """
     if not _has_ssv_payload(data):
-        return data, None
+        return strip_internal_do_url(data), None
 
     if domain in ("PORTAL", "DORM"):
         resolved_action_id = str(
@@ -883,6 +930,30 @@ def normalize_action_callback_data(
     if domain == "GRADE":
         parsed = parse_grade_report(data)
         if parsed is None:
+            generic = parse_ssv_envelope_generic(data)
+            if generic is not None:
+                err_code = str(generic.get("errorCode") or "").strip()
+                if not err_code or err_code in ("0", "00"):
+                    datasets = generic.get("datasets") or {}
+                    row_count = sum(len(rows) for rows in datasets.values() if isinstance(rows, list))
+                    result_payload = {
+                        "actionId": str(action_id or (data.get("actionId") if isinstance(data, dict) else "") or "").upper(),
+                        "errorCode": err_code or "0",
+                        "errorMsg": generic.get("errorMsg") or "",
+                        "datasets": datasets,
+                        "rowCount": row_count,
+                        "empty": row_count == 0,
+                    }
+                    if row_count == 0:
+                        result_payload["note"] = (
+                            "학교 통합정보시스템 조회는 정상 완료됐지만 해당 조건으로 조회된 데이터가 없습니다. "
+                            "사용자에게 조회된 내역이 없다는 사실을 먼저 명확히 안내하세요."
+                        )
+                    return result_payload, None
+                return (
+                    None,
+                    generic.get("errorMsg") or f"포털 ERP 요청 처리에 실패했습니다. (ErrorCode: {err_code})",
+                )
             return (
                 None,
                 "포털 ERP 세션이 만료되었거나 성적 데이터를 불러오지 못했습니다. 포털 연동을 다시 확인해 주세요.",

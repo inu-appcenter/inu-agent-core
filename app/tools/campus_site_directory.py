@@ -26,6 +26,193 @@ class CampusSiteDirectoryTool(BaseTool):
     _cached_sites: Optional[List[Dict[str, Any]]] = None
 
     @classmethod
+    def _build_unified_sites(cls, core_sites: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """핵심 10개 사이트 + 패밀리/대학원 시드 + 학과 64곳(약칭 포함) + 학칙/공간예약 시스템을 통합한다."""
+        from urllib.parse import urlparse
+
+        from app.agent.campus_sites import DEPT_SITES, _SHORT_NAMES, _aliases
+        from app.crawler.seeds import _FAMILY_AND_GRAD_SEEDS
+
+        merged: List[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        seen_host_prefix: set[tuple[str, str]] = set()
+
+        def _register_entry(entry: Dict[str, Any], host_override: str = "", path_prefix: str = "") -> None:
+            sid = str(entry.get("site_id") or "").strip().lower()
+            if not sid or sid in seen_ids:
+                return
+            hosts = [str(h).strip().lower().rstrip(".") for h in (entry.get("allowed_hosts") or []) if h]
+            if host_override:
+                key = (host_override.lower().rstrip("."), path_prefix.rstrip("/"))
+                if key in seen_host_prefix:
+                    return
+                seen_host_prefix.add(key)
+            else:
+                base_p = urlparse(str(entry.get("base_url") or ""))
+                base_host = (base_p.hostname or (hosts[0] if hosts else "")).lower().rstrip(".")
+                base_pref = ""
+                if base_host == "www.inu.ac.kr" and "/sites/" in (base_p.path or ""):
+                    parts = [p for p in base_p.path.split("/") if p]
+                    if len(parts) >= 2:
+                        base_pref = f"/{parts[0]}/{parts[1]}"
+                if base_host:
+                    seen_host_prefix.add((base_host, base_pref))
+            seen_ids.add(sid)
+            merged.append(entry)
+
+        for site in core_sites:
+            _register_entry(dict(site))
+
+        extra_meta: Dict[str, Dict[str, Any]] = {
+            "family_ctl": {
+                "auth_type": "PORTAL_SSO",
+                "description": "교수학습개발, 비교과 학습지원, 튜터링, AI/SW 교육 프로그램 안내 (일부 환경에서 단말기 브라우저 우선)",
+                "keywords": ["교육혁신본부", "ctl", "교수학습", "튜터링", "학습지원", "mooc", "k-mooc"],
+            },
+            "family_intern": {
+                "auth_type": "PORTAL_SSO",
+                "description": "인천대학교 표준 현장실습학기제, 기업 모집공고, 실습 신청 및 관리 온라인 시스템",
+                "keywords": ["현장실습", "현장실습지원센터", "intern", "표준현장실습", "인턴십", "실습학기"],
+            },
+            "family_service": {
+                "description": "대학생활지원과(대학생활상담센터, 인권센터, 장애학생지원, 성희롱·성폭력 상담, 학생복지 지원 안내)",
+                "keywords": ["대학생활지원과", "대학생활상담센터", "상담센터", "인권센터", "심리상담", "장애학생", "service"],
+            },
+            "family_isc": {
+                "description": "국제지원과 (외국인 유학생 입학·비자·체류·장학·학사 지원)",
+                "keywords": ["국제지원과", "isc", "유학생", "외국인학생", "비자", "체류", "어학당"],
+            },
+            "family_icee": {
+                "description": "공학교육혁신센터 (캡스톤디자인, 공학인증 ABEEK, 창의융합 교육 프로그램)",
+                "keywords": ["공학교육혁신센터", "icee", "공학교육", "캡스톤", "abeek", "공학인증"],
+            },
+            "family_safetylabs": {
+                "auth_type": "PORTAL_SSO",
+                "description": "연구실안전관리시스템 (연구실 안전교육 이수, 정기점검, 사고 신고, 법정교육)",
+                "keywords": ["연구실안전", "안전교육", "안전관리시스템", "safetylabs", "실험실안전", "법정교육"],
+            },
+            "family_liberaledu": {
+                "description": "기초교육원 (교양 교육과정, 기초학력 진단, 글쓰기·의사소통 클리닉, 핵심교양 안내)",
+                "keywords": ["기초교육원", "liberaledu", "교양", "글쓰기", "기초학력", "핵심교양", "교양교육"],
+            },
+            "family_lang": {
+                "description": "외국어교육센터 (토익·오픽·토스·제2외국어 특강, 모의토익, 어학강좌 신청 및 환급)",
+                "keywords": ["외국어교육센터", "lang", "모의토익", "토익특강", "오픽", "토스", "어학강좌", "외국어"],
+            },
+            "family_itcenter": {
+                "description": "정보전산원 (캠퍼스 와이파이 eduroam, 정품 소프트웨어·Office 365·MATLAB, 웹메일, IT 지원)",
+                "keywords": ["정보전산원", "itcenter", "와이파이", "wifi", "eduroam", "오피스", "office365", "소프트웨어", "matlab", "웹메일", "전산"],
+            },
+            "family_startup": {
+                "description": "창업지원단 (창업동아리, 창업강좌, 예비창업·학생창업 지원사업, 창업보육)",
+                "keywords": ["창업지원단", "startup", "창업", "창업동아리", "창업강좌", "예비창업", "스타트업"],
+            },
+            "family_serve": {
+                "description": "사회봉사센터 (교내·외 봉사활동 모집, 사회봉사 교과목, 봉사시간 인정 및 확인서)",
+                "keywords": ["사회봉사센터", "serve", "사회봉사", "봉사활동", "자원봉사", "봉사시간", "헌혈"],
+            },
+            "family_inusports": {
+                "description": "체육진흥원 (체육관·수영장·헬스장·운동장 등 학내 체육시설 이용 및 스포츠 강좌 안내)",
+                "keywords": ["체육진흥원", "inusports", "체육관", "수영장", "헬스장", "운동장", "체육시설", "스포츠센터"],
+            },
+            "family_inucoop": {
+                "description": "인천대학교 소비자생활협동조합(생협) — 학내 식당, 카페, 편의점, 서점, 복지매장 운영 안내",
+                "keywords": ["생협", "소비자생활협동조합", "inucoop", "매점", "서점", "카페", "편의점", "조합원"],
+            },
+            "family_inugbcenter": {
+                "description": "INU그레이트북스센터 (고전읽기, 그레이트북스 세미나, 인문 교양 프로그램 안내)",
+                "keywords": ["그레이트북스", "inugbcenter", "고전", "세미나", "독서"],
+            },
+        }
+
+        for seed in _FAMILY_AND_GRAD_SEEDS:
+            sid = str(seed.get("site_id") or "")
+            host = str(seed.get("host") or "").strip().lower().rstrip(".")
+            path_prefix = str(seed.get("path_prefix") or "").rstrip("/")
+            if not host or (host, path_prefix) in seen_host_prefix:
+                continue
+            meta = extra_meta.get(sid, {})
+            _register_entry({
+                "site_id": sid,
+                "name": str(seed.get("site_name") or sid),
+                "base_url": str(seed.get("seed_url") or f"https://{host}{path_prefix}"),
+                "allowed_hosts": [host],
+                "auth_type": str(meta.get("auth_type") or "NONE"),
+                "description": str(meta.get("description") or f"인천대학교 {seed.get('site_name')} 공식 홈페이지"),
+                "keywords": list(meta.get("keywords") or [str(seed.get("site_name") or "").lower(), sid]),
+                "entry_urls": {"메인": str(seed.get("seed_url") or f"https://{host}{path_prefix}")},
+                "fast_tools": [],
+            }, host_override=host, path_prefix=path_prefix)
+
+        short_by_url: Dict[str, List[str]] = {}
+        for short_name, short_url in _SHORT_NAMES.items():
+            short_host = (urlparse(short_url).hostname or "").strip().lower().rstrip(".")
+            short_by_url.setdefault(short_host, []).append(short_name)
+
+        for idx, (dept_name, raw_url) in enumerate(DEPT_SITES):
+            norm_url = raw_url
+            if norm_url.startswith("http://sports.inu.ac.kr"):
+                norm_url = norm_url.replace("http://", "https://", 1)
+            parsed = urlparse(norm_url)
+            host = (parsed.hostname or "").strip().lower().rstrip(".")
+            if not host:
+                continue
+            path_prefix = ""
+            if host == "www.inu.ac.kr":
+                parts = [p for p in (parsed.path or "").split("/") if p]
+                path_prefix = f"/{parts[0]}" if parts else ""
+            if (host, path_prefix) in seen_host_prefix:
+                continue
+            slug = re.sub(r"[^a-z0-9]+", "_", host.replace(".inu.ac.kr", "")).strip("_") or f"dept_{idx}"
+            sid = f"dept_{path_prefix.strip('/').lower()}" if host == "www.inu.ac.kr" and path_prefix else f"dept_{slug}"
+            if sid in seen_ids:
+                sid = f"{sid}_{idx}"
+            kws = list(dict.fromkeys([
+                dept_name.lower(),
+                *[a.lower() for a in _aliases(dept_name) if len(a) >= 2],
+                *[s.lower() for s in short_by_url.get(host, [])],
+            ]))
+            _register_entry({
+                "site_id": sid,
+                "name": f"인천대학교 {dept_name}",
+                "base_url": norm_url,
+                "allowed_hosts": [host],
+                "auth_type": "NONE",
+                "description": f"{dept_name} 공식 홈페이지 (학과 공지사항, 교과과정, 졸업요건, 교수진 및 학과사무실 안내)",
+                "keywords": kws,
+                "entry_urls": {"메인": norm_url},
+                "fast_tools": [],
+            }, host_override=host, path_prefix=path_prefix)
+
+        for special in (
+            {
+                "site_id": "rule",
+                "name": "인천대학교 학칙 및 규정집",
+                "base_url": "https://rule.inu.ac.kr/rule/index.do",
+                "allowed_hosts": ["rule.inu.ac.kr"],
+                "auth_type": "NONE",
+                "description": "인천대학교 학칙, 학사운영규정, 장학·징계·졸업·대학원 등 공식 규정 원문 검색",
+                "keywords": ["학칙", "규정", "규정집", "rule", "세칙", "시행세칙"],
+                "entry_urls": {"메인": "https://rule.inu.ac.kr/rule/index.do"},
+                "fast_tools": [],
+            },
+            {
+                "site_id": "fm",
+                "name": "인천대학교 공간예약 시스템",
+                "base_url": "https://fm.inu.ac.kr/icu/reserve_guest.jsp",
+                "allowed_hosts": ["fm.inu.ac.kr"],
+                "auth_type": "NONE",
+                "description": "학내 강의실, 세미나실, 강당, 회의실 등 공간 예약 현황 조회 및 신청",
+                "keywords": ["공간예약", "시설예약", "강의실대관", "강당", "fm", "대관"],
+                "entry_urls": {"메인": "https://fm.inu.ac.kr/icu/reserve_guest.jsp"},
+                "fast_tools": [],
+            },
+        ):
+            _register_entry(special)
+
+        return merged
+
+    @classmethod
     def _load_sites(cls) -> List[Dict[str, Any]]:
         if cls._cached_sites is not None:
             return cls._cached_sites
@@ -33,8 +220,8 @@ class CampusSiteDirectoryTool(BaseTool):
             with open(_SITES_JSON_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, list):
-                cls._cached_sites = data
-                return data
+                cls._cached_sites = cls._build_unified_sites(data)
+                return cls._cached_sites
         except Exception as e:
             logger.error(f"Failed to load campus_sites.json: {e}")
         return []
@@ -103,7 +290,7 @@ class CampusSiteDirectoryTool(BaseTool):
                 scored.append((score, site))
 
         scored.sort(key=lambda x: x[0], reverse=True)
-        matched_sites = [s for _, s in scored[:5]] if scored else sites[:5]
+        matched_sites = [s for _, s in scored[:6]] if scored else sites[:6]
 
         return await self._format_response_async(
             matched_sites, query, fallback_all=not bool(scored), agent_browser=bool((context or {}).get("agent_browser")),
