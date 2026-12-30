@@ -133,6 +133,13 @@ def validate_inu_url(url: str) -> Tuple[bool, str]:
     except ValueError:
         pass
 
+    if hostname in _BLOCKED_CAMPUS_HOSTS or any(hostname.endswith(f".{h}") for h in _BLOCKED_CAMPUS_HOSTS):
+        return (
+            False,
+            "수강신청 사이트(sugang.inu.ac.kr)는 에이전트가 접근할 수 없습니다. "
+            "개설 강의·강의계획서 조회는 포털 통합정보시스템(https://erp.inu.ac.kr:8443/nx/#menu=M002483)을 이용하세요.",
+        )
+
     if hostname == "inu.ac.kr" or hostname.endswith(".inu.ac.kr"):
         return True, ""
 
@@ -142,6 +149,10 @@ def validate_inu_url(url: str) -> Tuple[bool, str]:
 
     return False, f"인천대학교 공식 도메인(*.inu.ac.kr, 생협 inucoop.com, inugbcenter.org)만 탐색할 수 있습니다: {hostname}"
 
+
+_BLOCKED_CAMPUS_HOSTS = frozenset({
+    "sugang.inu.ac.kr",
+})
 
 _EXTRA_CAMPUS_HOSTS = frozenset({
     "inucoop.com",

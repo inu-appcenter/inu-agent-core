@@ -62,10 +62,10 @@ DRIP_TIPS: Dict[int, DripTip] = {
     ),
     5: DripTip(
         day=5,
-        title="강의계획서 빠르게 찾기",
-        body="과목명이나 학과 분반으로 개설 강의를 찾고 강의계획서 PDF까지 바로 받아볼 수 있어요.",
+        title="개설 강의·강의계획서 조회",
+        body="통합정보시스템에 따로 들어가지 않고도 과목명이나 학과로 개설 강의와 강의계획서를 조회할 수 있어요.",
         actions=(
-            {"type": "PROMPT", "label": "개설 강의 검색", "prompt": "알고리즘 개설 강의 찾아줘"},
+            {"type": "PREFILL", "label": "강의계획서 찾아보기", "prompt": "통합정보시스템에서 강의계획서 찾아줘: "},
             {"type": "PROMPT", "label": "오늘 학식 확인", "prompt": "오늘 학식 메뉴 알려줘"},
         ),
     ),
