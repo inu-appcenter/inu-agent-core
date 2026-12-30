@@ -1174,3 +1174,20 @@ def test_compact_lms_events_and_output_guard_and_tool_selector():
     assert _MEMORY_INTENT_RE.search("내가 기억해두라고 한 거 뭐야?")
     assert not _MEMORY_INTENT_RE.search("비밀번호 잊어버렸어요")
     assert not _MEMORY_INTENT_RE.search("PDF로 저장해 줘")
+
+
+def test_token_sanitizer_strips_internal_refs_across_chunks():
+    from app.agent.output_guard import _TokenSanitizer
+
+    def run_chunks(chunks):
+        s = _TokenSanitizer()
+        out = [s.feed(c) for c in chunks]
+        out.append(s.flush())
+        return "".join(out)
+
+    assert run_chunks(["화면에서 [e", "48] 공결신청", " 버튼"]) == "화면에서 공결신청 버튼"
+    assert run_chunks(["화면에서 [e12", "]", " 공결신청"]) == "화면에서 공결신청"
+    assert run_chunks(["항목 [e12]", "\n다음 줄"]) == "항목 \n다음 줄"
+    assert run_chunks(["[바로가기](https://www.inu.ac.kr)"]) == "[바로가기](https://www.inu.ac.kr)"
+    assert run_chunks(["[e1](https://example.com)"]) == "[e1](https://example.com)"
+    assert run_chunks(["확인 [e12"]) == "확인 [e12"
