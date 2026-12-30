@@ -927,7 +927,7 @@ class BrowserController:
             if isinstance(el, dict) and el.get("ref"):
                 elements.append({k: el[k] for k in (
                     "ref", "kind", "name", "href", "value", "options", "checked", "submit",
-                    "formMethod", "field", "disabled", "js", "form", "nav", "context", "role",
+                    "formMethod", "field", "disabled", "js", "form", "nav", "selected", "context", "role",
                 ) if k in el})
         page_url = str(data.get("url") or self.state.get("url") or "")
         self._set_page({
