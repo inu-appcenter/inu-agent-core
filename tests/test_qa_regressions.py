@@ -432,6 +432,24 @@ def test_round3_prompt_discipline_rules():
     assert "과거 학년도 공지" in prompt
     assert "다음 학기·다음 연도 일정" in prompt
     assert "schedule_agent_job" in prompt
-    assert "후속 턴에서도" in prompt
+    assert "후속 턴 모두에서" in prompt
     assert "sugang.inu.ac.kr" in prompt
     assert "cyber.inu.ac.kr" in prompt
+
+
+def test_sugang_no_assist_policy_across_prompt_guard_and_guide():
+    from app.agent.prompts import build_agent_system_prompt
+    from app.agent.skills import get_guide_body
+    from app.tools.campus_web_fetch import validate_inu_url
+
+    prompt = build_agent_system_prompt(client="WEB", has_action_runner=True)
+    assert "일체의 도움을 제공하지 않" in prompt
+    assert "sugang.inu.ac.kr" in prompt
+    assert "https://lms.inu.ac.kr" in prompt
+
+    ok, msg = validate_inu_url("https://sugang.inu.ac.kr/")
+    assert ok is False
+    assert "도움을 제공하지 않습니다" in msg
+
+    guide = get_guide_body("portal") or ""
+    assert "일체의 도움을 제공하지 않는다" in guide
