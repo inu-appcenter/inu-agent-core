@@ -453,3 +453,29 @@ def test_sugang_no_assist_policy_across_prompt_guard_and_guide():
 
     guide = get_guide_body("portal") or ""
     assert "일체의 도움을 제공하지 않는다" in guide
+
+
+def test_browser_controller_preserves_selected_state_and_prompt_rule():
+    from app.agent.browser.controller import BrowserCapabilities, BrowserController, format_snapshot
+    from app.agent.prompts import build_agent_system_prompt
+
+    state = {}
+    ctrl = BrowserController(state, BrowserCapabilities(client_actions=True, is_app=True), "t-sel")
+    ctrl._set_client_page({
+        "url": "https://erp.inu.ac.kr:8443/nx/",
+        "title": "개인학적조회",
+        "text": "탭 테스트",
+        "elements": [
+            {"ref": "e1", "kind": "button", "name": "외국어자격정보", "selected": True},
+            {"ref": "e2", "kind": "button", "name": "기본정보", "selected": False},
+        ],
+    }, op="open")
+    assert state["elements"][0].get("selected") is True
+    assert state["elements"][1].get("selected") is False
+    rendered = format_snapshot(state)
+    assert '"외국어자격정보" (선택됨)' in rendered
+    assert '"기본정보" (선택됨)' not in rendered
+
+    prompt = build_agent_system_prompt(client="WEB", has_action_runner=True)
+    assert "[사이트 메뉴]" in prompt
+    assert "(선택됨)" in prompt
