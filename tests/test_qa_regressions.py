@@ -443,7 +443,8 @@ def test_sugang_no_assist_policy_across_prompt_guard_and_guide():
     from app.tools.campus_web_fetch import validate_inu_url
 
     prompt = build_agent_system_prompt(client="WEB", has_action_runner=True)
-    assert "일체의 도움을 제공하지 않" in prompt
+    assert "수강신청 정보 안내" in prompt
+    assert "직접 접속·대행·대기열 우회·새로고침 스크립트" in prompt
     assert "sugang.inu.ac.kr" in prompt
     assert "https://lms.inu.ac.kr" in prompt
 
@@ -452,7 +453,8 @@ def test_sugang_no_assist_policy_across_prompt_guard_and_guide():
     assert "도움을 제공하지 않습니다" in msg
 
     guide = get_guide_body("portal") or ""
-    assert "일체의 도움을 제공하지 않는다" in guide
+    assert "수강신청 정보 안내" in guide
+    assert "직접 접속·대행·대기열 우회" in guide
 
 
 def test_browser_controller_preserves_selected_state_and_prompt_rule():

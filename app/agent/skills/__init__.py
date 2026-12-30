@@ -81,13 +81,19 @@ def _expand_ko_tokens(raw_tokens: List[str], stop_set: frozenset) -> List[str]:
     return out
 
 
-def match_skill_excerpts(query: str, max_guides: int = 2, max_lines: int = 3) -> List[Dict[str, Any]]:
+def match_skill_excerpts(
+    query: str,
+    max_guides: int = 2,
+    max_lines: int = 3,
+    boost_site_ids: Optional[set[str]] = None,
+) -> List[Dict[str, Any]]:
     """질문 토큰으로 스킬 문서(*.md) 본문 줄을 동적 색인 매칭해 관련 핵심 줄을 반환한다."""
     raw_tokens = re.findall(r"[A-Za-z0-9가-힣]{2,}", (query or "").lower())
     tokens = _expand_ko_tokens(raw_tokens, _SKILL_TOKEN_STOP)
     if not tokens:
         return []
 
+    boosted = {str(s).strip().lower() for s in (boost_site_ids or ()) if s}
     scored_guides: List[tuple[int, str, str, List[str]]] = []
     for site_id, info in _load().items():
         body = info.get("body") or ""
@@ -96,17 +102,18 @@ def match_skill_excerpts(query: str, max_guides: int = 2, max_lines: int = 3) ->
         matched_tokens: set[str] = set()
         total_score = 0
         id_hit = 3 if site_id in tokens else 0
+        site_boost = 2 if site_id in boosted else 0
         for ln in guide_lines:
             ln_low = ln.lower()
             line_hits = [t for t in tokens if t in ln_low]
             if line_hits:
                 matched_tokens.update(line_hits)
-                sc = sum(2 if len(t) >= 3 else 1 for t in line_hits) + (2 if len(line_hits) >= 2 else 0)
+                sc = sum(3 if len(t) >= 4 else (2 if len(t) >= 3 else 1) for t in line_hits) + (2 if len(line_hits) >= 2 else 0)
                 line_scores.append((sc, ln[:340]))
                 total_score += sc
         if (
             (len(matched_tokens) >= 2 or id_hit > 0 or any(len(t) >= 4 for t in matched_tokens))
-            and (total_score + id_hit >= 4)
+            and (total_score + id_hit + site_boost >= 4)
             and line_scores
         ):
             line_scores.sort(key=lambda x: (-x[0], len(x[1])))
@@ -118,7 +125,7 @@ def match_skill_excerpts(query: str, max_guides: int = 2, max_lines: int = 3) ->
                     top_lines.append(ln)
                 if len(top_lines) >= max_lines:
                     break
-            scored_guides.append((total_score + id_hit, site_id, info.get("name") or site_id, top_lines))
+            scored_guides.append((total_score + id_hit + site_boost, site_id, info.get("name") or site_id, top_lines))
 
     scored_guides.sort(key=lambda x: -x[0])
     return [

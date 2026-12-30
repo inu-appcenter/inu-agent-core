@@ -432,11 +432,22 @@ class AgentRuntime:
                     declined_pending=declined_pending,
                 )
                 if should_retry:
-                    if streamed_content and not hold and not prev_action_promise and ls.retried_action_promise:
-                        yield AgentStreamEvent(event_type="TOKEN", content="\n\n")
+                    if streamed_content and not hold:
+                        if not prev_action_promise and ls.retried_action_promise:
+                            yield AgentStreamEvent(event_type="TOKEN", content="\n\n")
+                        if not ls.retry_note:
+                            ls.retry_note = ""
+                        ls.retry_note += " 직전 단계의 서두 문장이 이미 사용자 화면에 표시되었습니다. 이미 출력한 서두를 반복하지 말고 새로운 내용만 자연스럽게 이어서 답하세요."
                     continue
             else:
                 content = _SPECIAL_TOKEN_RE.sub("", content).strip() if _SPECIAL_TOKEN_RE.search(content) else content
+                if streamed_content and not hold:
+                    if content and not content.endswith("\n"):
+                        yield AgentStreamEvent(event_type="TOKEN", content="\n\n")
+                    ls.retry_note = (
+                        "직전 단계의 서두 문장이 이미 사용자 화면에 표시되었습니다. "
+                        "이미 출력한 서두를 반복하지 말고 조회한 결과와 새로운 내용만 자연스럽게 이어서 답하세요."
+                    )
 
             if hold and held:
                 out_held = "".join(held) if tool_calls else sanitize_user_facing_text("".join(held))
