@@ -20,6 +20,7 @@ _SYNC_BACKOFF_SECONDS = (1.2, 2.8)
 _TRANSIENT_TRANSPORT_ERRORS = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
+    httpx.ReadTimeout,
     httpx.ReadError,
     httpx.RemoteProtocolError,
     httpx.PoolTimeout,
@@ -400,6 +401,8 @@ class LLMClient:
                         raise RuntimeError(f"LLM transport error after retries ({last_transient_err})") from ex
                     raise
                 except Exception as ex:
+                    if emitted_any:
+                        raise
                     logger.info(f"Native streaming tools request failed: {ex}. Falling back to streaming Prompt ReAct mode...")
                     should_fallback = True
                 if should_fallback:

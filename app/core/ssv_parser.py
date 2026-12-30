@@ -1001,10 +1001,15 @@ def normalize_action_callback_data(
                 "PORTAL_GET_COURSE_EVAL_STATUS",
                 "PORTAL_GET_ATTENDANCE_APPEALS",
             ):
+                fallback_extra = (
+                    "나 action_portal_get_grade_report"
+                    if resolved_action_id != "PORTAL_GET_ATTENDANCE_APPEALS"
+                    else ""
+                )
                 result_payload["note"] = (
                     "학교 통합정보시스템 조회는 정상 완료됐지만 해당 조건(학기)으로 조회된 데이터가 0건입니다. "
                     "현재 계절학기(tmGbn='30' 또는 '40')로 조회했고 학생이 계절학기를 특정하지 않았다면 "
-                    "직전 정규학기(tmGbn='20' 또는 '10')나 action_portal_get_grade_report도 이어서 조회해 확인한 뒤 안내하세요."
+                    f"직전 정규학기(tmGbn='20' 또는 '10'){fallback_extra}도 이어서 조회해 확인한 뒤 안내하세요."
                 )
             else:
                 result_payload["note"] = (

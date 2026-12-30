@@ -25,31 +25,29 @@ _SPECIAL_TOKEN_RE = re.compile(r"<\|[^<>|\n]{0,24}\|?>|<\|>")
 _WRAPPED_REF_TAG_RE = re.compile(r"\(\s*`?\[e\d+\]`?\s*\)|`\[e\d+\]`")
 _INTERNAL_REF_TAG_RE = re.compile(r"\[e\d+\](?!\()[ \t]*")
 _INTERNAL_KB_TAG_RE = re.compile(r"[ \t]*\[K\d+(?:\s*,\s*K\d+)*\](?!\()")
-_PARTIAL_REF_TAIL_RE = re.compile(r"\[(?:e\d{0,6}|K[\d,\s]{0,24})?$")
-_EMPTY_BACKTICK_PAREN_RE = re.compile(r"\(\s*`{1,3}\s*`{1,3}\s*\)|\(\s*\)")
+_EMPTY_BACKTICK_PAREN_RE = re.compile(r"\(\s*`{1,3}\s*`{1,3}\s*\)")
 _INTERNAL_MENU_CODE_RE = re.compile(
-    r"(?:\(\s*)?(?:또는\s*)?(?:메뉴\s*(?:번호|코드|ID)\s*[:：]?\s*)?(?<!menu=)(?<![A-Za-z0-9_])M00\d{4}(?![A-Za-z0-9_])(?:\s*(?:로|으로)\s*바로\s*이동\s*가능합니다\.?)?(?:\s*\))?"
-)
-_STREAM_TAIL_HOLD_RE = re.compile(
-    r"(?:\(\s*`{0,3}(?:\[(?:e\d{0,6}|K[\d,\s]{0,24})?)?"
-    r"|`{1,3}\[(?:e\d{0,6}|K[\d,\s]{0,24})?"
-    r"|\[(?:e\d{0,6}|K[\d,\s]{0,24})?"
-    r"|\(\s*`{1,3}\s*`{0,2}"
-    r"|(?<!menu=)M0{0,2}\d{0,3}"
-    r"|\[[^\]\n]{1,60}\]\(\s*<?https?://[^)\n]{0,80}"
-    r"|<https?://[^>\s\n]{0,80}"
-    r"|https?://(?:s|su|sug|suga|sugan|sugang|c|cy|cyb|cybe|cyber)[^\s)>\n]{0,80})$",
-    re.IGNORECASE,
+    r"(?:\(\s*)?(?:또는\s*)?(?:메뉴\s*(?:번호|코드|ID)\s*[:：]?\s*)?(?<![mM][eE][nN][uU]=)(?<![A-Za-z0-9_])M00\d{4}(?![A-Za-z0-9_])(?:\s*(?:로|으로)\s*바로\s*이동\s*가능합니다\.?)?(?:\s*\))?"
 )
 _FORBIDDEN_MD_LINK_RE = re.compile(
-    r"\[([^\]]+)\]\(\s*<?https?://((?:sugang|cyber)\.inu\.ac\.kr)[^)\s>]*>?\s*\)",
+    r"\[([^\]]+)\]\(\s*<?https?://((?:sugang|cyber)\.inu\.ac\.kr)(?=[/?#:\s)>,;]|$|\.(?:[\s)>,;]|$))(?:[^\s)>]*[^\s)>,.;])?>?\s*\)",
     re.IGNORECASE,
 )
 _FORBIDDEN_RAW_URL_RE = re.compile(
-    r"<?https?://((?:sugang|cyber)\.inu\.ac\.kr)[^\s)>]*>?",
+    r"<?https?://((?:sugang|cyber)\.inu\.ac\.kr)(?=[/?#:\s)>,;]|$|\.(?:[\s)>,;]|$))(?:[^\s)>]*[^\s)>,.;])?>?",
     re.IGNORECASE,
 )
 _ANGLE_URL_RE = re.compile(r"<(https?://[^>\s]+)>", re.IGNORECASE)
+_STREAM_TAIL_HOLD_RE = re.compile(
+    r"(?:\([ \t]*`{0,3}(?:\[(?:e\d{0,6}|K[\d,\sK]{0,24})\][ \t]*`{0,3}|\[(?:e\d{0,6}|K[\d,\sK]{0,24})?)?"
+    r"|`{1,3}(?:\[(?:e\d{0,6}|K[\d,\sK]{0,24})\][ \t]*`{0,3}|\[(?:e\d{0,6}|K[\d,\sK]{0,24})?)?"
+    r"|\[[^\]\n]{0,60}\]?"
+    r"|\[[^\]\n]{1,60}\]\([ \t]*<?[^)\n]{0,160}"
+    r"|<h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^>\s\n]{0,160})?)?)?)?)?)?)?"
+    r"|(?<![A-Za-z0-9_])https?://[^\s)>\n]{0,160}"
+    r"|(?<![A-Za-z0-9_])h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^\s)>\n]{0,160})?)?)?)?)?)?)?)$",
+    re.IGNORECASE,
+)
 _LEAKED_CALL_START_RE = re.compile(r"call:[A-Za-z_]")
 _LEAKED_CALL_RE = re.compile(r"call:([A-Za-z_]\w*)\s*\{(.*?)\}(?=\s*(?:call:|$))", re.S)
 _CALL_PREFIXES = ("call:", "call", "cal", "ca", "c")
@@ -88,15 +86,7 @@ class _TokenSanitizer:
         self.muted = False
         self._eat_space = False
 
-    def feed(self, chunk: str) -> str:
-        if self.muted or not chunk:
-            return ""
-        text = _SPECIAL_TOKEN_RE.sub("", self._held + chunk)
-        self._held = ""
-        if self._eat_space:
-            text = text.lstrip(" \t")
-            if text:
-                self._eat_space = False
+    def _sanitize_complete_chunk(self, text: str) -> str:
         if _WRAPPED_REF_TAG_RE.search(text):
             text = _WRAPPED_REF_TAG_RE.sub("", text)
         if _INTERNAL_REF_TAG_RE.search(text):
@@ -106,41 +96,46 @@ class _TokenSanitizer:
                 self._eat_space = True
         if _INTERNAL_KB_TAG_RE.search(text):
             text = _INTERNAL_KB_TAG_RE.sub("", text)
-        if "M00" in text:
-            text = _INTERNAL_MENU_CODE_RE.sub("", text)
-        if "``" in text or "()" in text:
+        if "``" in text or "`" in text:
             text = _EMPTY_BACKTICK_PAREN_RE.sub("", text)
         if "http://" in text.lower() or "https://" in text.lower():
             text = _unlink_forbidden_domains(text)
-        m = _LEAKED_CALL_START_RE.search(text)
+        return text
+
+    def feed(self, chunk: str) -> str:
+        if self.muted or not chunk:
+            return ""
+        raw = _SPECIAL_TOKEN_RE.sub("", self._held + chunk)
+        self._held = ""
+        if self._eat_space:
+            raw = raw.lstrip(" \t")
+            if raw:
+                self._eat_space = False
+        m = _LEAKED_CALL_START_RE.search(raw)
         if m:
             self.muted = True
-            return text[: m.start()]
-        if "<|" in text:
-            idx = text.rfind("<|")
-            self._held, text = text[idx:], text[:idx]
-        elif text.endswith("<"):
-            self._held, text = "<", text[:-1]
-        elif (rm := _STREAM_TAIL_HOLD_RE.search(text)) is not None:
-            idx = rm.start()
-            self._held, text = text[idx:], text[:idx]
+            return self._sanitize_complete_chunk(raw[: m.start()])
+        if "<|" in raw:
+            idx = raw.rfind("<|")
+            self._held, raw = raw[idx:], raw[:idx]
+        elif raw.endswith("<"):
+            self._held, raw = "<", raw[:-1]
+        elif (rm := _STREAM_TAIL_HOLD_RE.search(raw)) is not None:
+            candidate = raw[rm.start():]
+            if len(candidate) <= 240:
+                self._held, raw = candidate, raw[: rm.start()]
         else:
             for pre in _CALL_PREFIXES:
-                if text.endswith(pre):
-                    self._held, text = pre, text[: -len(pre)]
+                if raw.endswith(pre):
+                    self._held, raw = pre, raw[: -len(pre)]
                     break
-        return text
+        return self._sanitize_complete_chunk(raw)
 
     def flush(self) -> str:
         held, self._held = self._held, ""
         if self.muted:
             return ""
-        held = _WRAPPED_REF_TAG_RE.sub("", held)
-        held = _INTERNAL_REF_TAG_RE.sub("", held)
-        held = _INTERNAL_KB_TAG_RE.sub("", held)
-        held = _INTERNAL_MENU_CODE_RE.sub("", held)
-        held = _EMPTY_BACKTICK_PAREN_RE.sub("", held)
-        held = _unlink_forbidden_domains(held)
+        held = self._sanitize_complete_chunk(held)
         return held if held == "<" or held in _CALL_PREFIXES else held.replace("<|", "")
 
 

@@ -52,6 +52,7 @@ _SKILL_TOKEN_STOP = frozenset({
     "있어", "있음", "있나", "해줘", "할수", "가능", "관련", "정보", "페이지", "사이트", "홈페이지",
     "메뉴", "화면", "링크", "주소", "방법", "안내", "조회", "신청", "인천대학교", "인천대", "학생",
     "이번", "지난", "다음", "오늘", "지금", "최근", "학기", "우리", "내가", "그거", "거기", "여기",
+    "공지", "공지사항", "위치", "시간", "일정", "캠퍼스",
 })
 
 
@@ -67,16 +68,22 @@ def match_skill_excerpts(query: str, max_guides: int = 2, max_lines: int = 3) ->
         body = info.get("body") or ""
         guide_lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#")]
         line_scores: List[tuple[int, str]] = []
+        matched_tokens: set[str] = set()
         total_score = 0
         id_hit = 3 if site_id in tokens else 0
         for ln in guide_lines:
             ln_low = ln.lower()
-            hits = sum(1 for t in tokens if t in ln_low)
-            sc = sum(2 if len(t) >= 3 else 1 for t in tokens if t in ln_low) + (2 if hits >= 2 else 0)
-            if sc > 0:
+            line_hits = [t for t in tokens if t in ln_low]
+            if line_hits:
+                matched_tokens.update(line_hits)
+                sc = sum(2 if len(t) >= 3 else 1 for t in line_hits) + (2 if len(line_hits) >= 2 else 0)
                 line_scores.append((sc, ln[:180]))
                 total_score += sc
-        if total_score + id_hit >= 4 and line_scores:
+        if (
+            (len(matched_tokens) >= 2 or id_hit > 0 or any(len(t) >= 4 for t in matched_tokens))
+            and (total_score + id_hit >= 5)
+            and line_scores
+        ):
             line_scores.sort(key=lambda x: (-x[0], len(x[1])))
             top_lines: List[str] = []
             seen_ln: set[str] = set()

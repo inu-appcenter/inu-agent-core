@@ -171,7 +171,19 @@ def _build_ambient_site_hint(task: AgentTask) -> str:
         + "\n".join(lines)
         + "\n안내: 해당 화면·폼이 없다고 단정하거나 거절하기 전에 위 정형 도구·가이드·공식 URL을 확인하고, 안내 시 공식 URL을 함께 적으세요."
     )
-    return hint[:900]
+    if len(hint) <= 900:
+        return hint
+    header = "[관련 공식 사이트·가이드 자동 색인]\n"
+    footer = "\n안내: 해당 화면·폼이 없다고 단정하거나 거절하기 전에 위 정형 도구·가이드·공식 URL을 확인하고, 안내 시 공식 URL을 함께 적으세요."
+    kept: List[str] = []
+    used = len(header) + len(footer)
+    for ln in lines:
+        add_len = len(ln) + (1 if kept else 0)
+        if used + add_len > 900:
+            break
+        kept.append(ln)
+        used += add_len
+    return header + "\n".join(kept) + footer if kept else ""
 
 
 async def prepare_step_inputs(
@@ -259,6 +271,8 @@ async def stream_model_step(
         elif tail:
             yield AgentStreamEvent(event_type="TOKEN", content=tail), None, streamed_content, held
     except Exception as e:
+        if "after retries" in str(e):
+            raise RuntimeError(f"LLM 호출에 실패했습니다: {e}") from e
         logger.warning(f"[AGENT_TASK] streaming step failed: {e}; trying non-streaming")
         retry_msgs = messages
         if is_context_overflow_error(e):

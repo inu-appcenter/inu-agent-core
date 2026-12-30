@@ -174,10 +174,14 @@ def test_anonymizer_masks_starinu_bracketed_welcome_and_label_names():
         "성명\t전공\t연락처\n"
         "공지사항(202600001)을 확인하세요.\n"
         "학부모님 안녕하세요.\n"
+        "[ 김지원(202012345) ]님 환영합니다\n"
+        "성명: 박지원\n"
         "지도교수: 박문주 교수님"
     )
     cleaned = sanitize_text(raw, preserve_campus_email=True)
     assert "홍길동" not in cleaned
+    assert "김지원" not in cleaned
+    assert "박지원" not in cleaned
     assert "202012345" not in cleaned
     assert "[사용자]님" in cleaned
     assert "[사용자](2020학번)" in cleaned
@@ -237,14 +241,134 @@ def test_output_guard_strips_kb_tags_empty_parens_menu_codes_and_unlinks_forbidd
     assert "<https://erp.inu.ac.kr:8443/nx/>" not in cleaned
     assert "https://erp.inu.ac.kr:8443/nx/" in cleaned
 
-    # Streaming sanitizer handles split chunks
-    san = _TokenSanitizer()
-    chunks = ["확인 [K1", ", K4] (`", "[e12]", "`) ", "[sugang.inu.ac.kr](", "https://sugang.inu.ac.kr)", " 끝"]
-    out = "".join(san.feed(c) for c in chunks) + san.flush()
-    assert "[K1" not in out
-    assert "[e12]" not in out
-    assert "https://sugang.inu.ac.kr" not in out
-    assert "sugang.inu.ac.kr" in out
+    # Streaming sanitizer handles arbitrary 1/3/7-char chunk splits without corrupting valid URLs or IDs
+    for size in (1, 3, 7):
+        san = _TokenSanitizer()
+        sample = (
+            "확인 [K1, K4] (`[e12]`) `[e12]` "
+            "[sugang.inu.ac.kr](https://sugang.inu.ac.kr) "
+            "https://cyber.inu.ac.kr/login. "
+            "https://cyber.inu.ac.kr.evil.com/ "
+            "<https://erp.inu.ac.kr:8443/nx/#menu=M003351> "
+            "ID는 M0012345입니다. BM003351 끝"
+        )
+        chunks = [sample[i:i + size] for i in range(0, len(sample), size)]
+        out = "".join(san.feed(c) for c in chunks) + san.flush()
+        assert "[K1" not in out
+        assert "[e12]" not in out
+        assert "``" not in out
+        assert "https://sugang.inu.ac.kr" not in out
+        assert "sugang.inu.ac.kr" in out
+        assert "https://cyber.inu.ac.kr/login" not in out
+        assert "cyber.inu.ac.kr." in out
+        assert "https://cyber.inu.ac.kr.evil.com/" in out
+        assert "https://erp.inu.ac.kr:8443/nx/#menu=M003351" in out
+        assert "<https://" not in out
+        assert "M0012345" in out
+        assert "BM003351" in out
+
+
+def test_output_guard_menu_case_and_spa_search_select_protection():
+    assert "MENU=M003351" in sanitize_user_facing_text("내부 MENU=M003351 유지")
+    assert "https://sugang.inu.ac.kr" not in sanitize_user_facing_text("https://SUGANG.INU.AC.KR/login, 참고")
+    assert "sugang.inu.ac.kr, 참고" in sanitize_user_facing_text("https://SUGANG.INU.AC.KR/login, 참고")
+
+    spa_select_state = {
+        "url": "https://lib.inu.ac.kr/library-services/smuf/rooms",
+        "elements": [
+            {"ref": "e1", "kind": "select", "name": "공간 검색", "field": "roomSearch", "nav": False},
+            {"ref": "e2", "kind": "button", "name": "스터디룸 예약", "context": "205호", "nav": False},
+        ],
+        "forms": [],
+        "dialogs": [],
+    }
+    assert mutation_reason(spa_select_state, "browser_click", {"ref": "e2"}) is not None
+
+
+@pytest.mark.asyncio
+async def test_select_tools_never_evicts_always_available_tools():
+    fake_lookup = SimpleNamespace(name="lookup_campus_sites", category="CAMPUS_BROWSE", description="lookup")
+    fake_guide = SimpleNamespace(name="read_site_guide", category="CAMPUS_BROWSE", description="guide")
+    fake_portal_pinned = SimpleNamespace(name="action_portal_get_academic_record", category="PORTAL", description="acad")
+    fake_retrieved = [SimpleNamespace(name=f"api_mock_{i}", category="MOCK", description=f"m{i}") for i in range(16)]
+    fake_siblings = [
+        SimpleNamespace(name=n, category="PORTAL", description=n)
+        for n in (
+            "action_portal_get_student_timetable",
+            "action_portal_get_grade_report",
+            "action_portal_get_semester_grades",
+            "action_portal_get_provisional_grades",
+            "action_portal_get_course_eval_status",
+            "action_portal_get_graduation_progress",
+        )
+    ]
+
+    class _FullRetriever:
+        is_indexed = True
+
+        async def retrieve(self, **kwargs):
+            return fake_retrieved
+
+    tool_map = {t.name: t for t in [fake_lookup, fake_guide, fake_portal_pinned, *fake_retrieved, *fake_siblings]}
+    rt = RunContext(client="WEB", client_context={}, exec_context={}, has_action_runner=True, is_app=False)
+    task = AgentTask(
+        task_id="t_evict",
+        pinned_tools=["action_portal_get_academic_record"],
+        messages=[{"role": "user", "content": "포털 확인해줘"}],
+    )
+    with patch("app.agent.tool_selector.tool_registry.get_tool", side_effect=lambda n: tool_map.get(n)):
+        with patch("app.agent.tool_selector.tool_registry.list_tools", return_value=list(tool_map.values())):
+            selected = await select_tools_for_turn(task, rt, retriever=_FullRetriever())
+    names = [t.name for t in selected]
+    assert "lookup_campus_sites" in names
+    assert "read_site_guide" in names
+    assert len(names) <= 22
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_with_tools_mid_stream_read_timeout_does_not_duplicate():
+    client = LLMClient()
+    client._base_url = "https://mock-llm.local/v1"
+
+    class _PartialTimeoutResp:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"partial "}}]}'
+            raise httpx.ReadTimeout("timed out mid-stream")
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return _PartialTimeoutResp()
+
+    with (
+        patch("app.llm.client.httpx.AsyncClient", _FakeClient),
+        patch("app.llm.client.asyncio.sleep", AsyncMock()),
+        patch.object(client, "_stream_prompt_based_tool_calling", new=AsyncMock()) as react_mock,
+    ):
+        with pytest.raises(httpx.ReadTimeout):
+            async for _ in client.stream_chat_with_tools(
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[{"type": "function", "function": {"name": "ping", "parameters": {}}}],
+            ):
+                pass
+
+    assert react_mock.call_count == 0
 
 
 def test_search_cards_strip_mark_highlight_tags():

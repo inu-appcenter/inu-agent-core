@@ -10,10 +10,15 @@ from app.llm.schemas import ListCard, ListItem
 _HIGHLIGHT_TAG_RE = re.compile(r"</?mark\b[^>]*>", re.IGNORECASE)
 
 
-def _clean_card_text(value: Any) -> str:
+def _strip_highlight_tags(value: Any) -> str:
     text = str(value or "")
     if "<" in text:
         text = _HIGHLIGHT_TAG_RE.sub("", text)
+    return re.sub(r"[ \t]+", " ", text).strip()
+
+
+def _clean_card_text(value: Any) -> str:
+    text = _strip_highlight_tags(value)
     if "&" in text:
         text = html.unescape(text)
     return re.sub(r"[ \t]+", " ", text).strip()
@@ -30,7 +35,7 @@ def build_inuchat_citation_card(data: Optional[Any] = None) -> Optional[ListCard
     items = [
         ListItem(
             title=_clean_card_text(cit.get("title")) or "인천대학교 공식 공지/학칙 원문",
-            subtitle=_clean_card_text(cit.get("url", "https://www.inu.ac.kr")),
+            subtitle=_strip_highlight_tags(cit.get("url", "https://www.inu.ac.kr")),
             tag=tag_map.get(str(cit.get("type") or "").upper(), "공지출처"),
             link=cit.get("url", "https://www.inu.ac.kr"),
         )
@@ -165,7 +170,8 @@ def build_unified_search_card(data: Optional[Any] = None, query: Optional[str] =
     if not items:
         return None
 
-    title_text = f"🔍 '{q}' 통합 검색 결과" if q else "🔍 인천대 통합 검색 결과"
+    clean_q = _clean_card_text(q)
+    title_text = f"🔍 '{clean_q}' 통합 검색 결과" if clean_q else "🔍 인천대 통합 검색 결과"
     if total_count > 0:
         title_text += f" (총 {total_count}건)"
     return ListCard(

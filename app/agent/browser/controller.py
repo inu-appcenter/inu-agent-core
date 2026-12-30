@@ -302,7 +302,7 @@ def mutation_reason(state: Dict[str, Any], name: str, args: Dict[str, Any]) -> O
         return False
 
     def _is_search_field(e: Dict[str, Any]) -> bool:
-        return bool(_SEARCH_FIELD_RE.search(f"{e.get('field') or ''} {e.get('name') or ''}"))
+        return e.get("kind") == "input" and bool(_SEARCH_FIELD_RE.search(f"{e.get('field') or ''} {e.get('name') or ''}"))
 
     has_form_inputs = any(
         e.get("kind") in ("input", "textarea", "select")

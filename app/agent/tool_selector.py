@@ -159,26 +159,31 @@ async def select_tools_for_turn(task: AgentTask, rt: RunContext, *, retriever: A
     except Exception as e:
         logger.warning(f"[AGENT_TASK] tool retrieval failed: {e}")
 
-    # 3. 활성 pinned 도구와 같은 사이트의 정형 도구 연속성 확보 (단말기 연동 시 최대 6개)
+    # 3. 상시 사용 가능 도구 (형제 정형 도구보다 먼저 확보해 슬라이싱 탈락 방지)
+    for name in ALWAYS_AVAILABLE_TOOLS:
+        add(tool_registry.get_tool(name))
+
+    # 4. 활성 pinned 도구와 같은 사이트의 정형 도구 연속성 확보 (단말기 연동 시 사이트당 최대 3개, 총 최대 6개)
     if rt.has_action_runner and task.pinned_tools and len(selected) < MAX_DOMAIN_TOOLS:
         try:
             from app.tools.campus_site_directory import CampusSiteDirectoryTool
 
             added_siblings = 0
-            for site in CampusSiteDirectoryTool.sites_for_pinned_tools(list(task.pinned_tools)):
+            matched_sites = CampusSiteDirectoryTool.sites_for_pinned_tools(list(task.pinned_tools))
+            # 특정 사이트 전용 도구(fast_tools 수가 적은 사이트)를 우선해 dorm 등이 portal에 밀리지 않도록 한다
+            matched_sites.sort(key=lambda s: len(s.get("fast_tools") or []))
+            for site in matched_sites:
+                site_added = 0
                 for tool_name in site.get("fast_tools") or []:
-                    if added_siblings >= 6 or len(selected) >= MAX_DOMAIN_TOOLS:
+                    if site_added >= 3 or added_siblings >= 6 or len(selected) >= MAX_DOMAIN_TOOLS:
                         break
                     if tool_name in seen:
                         continue
                     add(_exact_tool(tool_name))
                     if tool_name in seen:
+                        site_added += 1
                         added_siblings += 1
         except Exception as exc:
             logger.debug(f"[AGENT_TASK] sibling fast_tools skipped: {exc}")
-
-    # 4. 상시 사용 가능 도구
-    for name in ALWAYS_AVAILABLE_TOOLS:
-        add(tool_registry.get_tool(name))
 
     return selected[:MAX_DOMAIN_TOOLS]
