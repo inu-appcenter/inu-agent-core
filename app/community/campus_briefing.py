@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.community.campus_season import CampusSeasonContext, get_campus_season_context
 from app.community.seed_picker import _WEEKDAY_KO, is_vacation_period
 from app.core.logging import logger
 from app.db.models import NoticeStructuredCache
@@ -60,6 +61,7 @@ class LiveCampusBriefing:
     council_notices: List[Dict[str, str]] = field(default_factory=list)
     structured_notices: List[Dict[str, str]] = field(default_factory=list)
     recent_post_titles: List[str] = field(default_factory=list)
+    season_context: Optional[CampusSeasonContext] = None
 
     def has_fact_sources(self) -> bool:
         return bool(
@@ -83,6 +85,18 @@ class LiveCampusBriefing:
             f"- 오늘 학생식당 중식: {self.cafeteria or '조회 결과 없음'}",
         ]
 
+        if self.season_context is not None:
+            sc = self.season_context
+            lines.append("")
+            lines.append("[현재 캠퍼스 시즌 맥락]")
+            lines.append(f"- 시기: {sc.season_label} ({sc.period_key})")
+            lines.append(f"- 요즘 학생 주요 화제: {', '.join(sc.themes)}")
+            if sc.board_hints:
+                lines.append("- 게시판별 시즌 포인트:")
+                for bname, bhint in sc.board_hints.items():
+                    lines.append(f"  * {bname}: {bhint}")
+            lines.append(f"- 주의: {sc.caution}")
+
         if self.schedules:
             lines.append("- 학사일정:")
             for s in self.schedules[:6]:
@@ -96,7 +110,7 @@ class LiveCampusBriefing:
 
         if self.portal_notices:
             lines.append("- 최근 학교 공지:")
-            for n in self.portal_notices[:10]:
+            for n in self.portal_notices[:4]:
                 cat = n.get("category") or "공지"
                 date_str = n.get("createDate") or ""
                 lines.append(f"  * [notice:{n.get('id') or 'latest'}] ({cat}, {date_str}) {n.get('title')}")
@@ -201,6 +215,7 @@ async def gather_live_campus_briefing(
         council_notices=council_notices,
         structured_notices=filtered_structured,
         recent_post_titles=[str(t).strip() for t in recent_post_titles if str(t).strip()][:15],
+        season_context=get_campus_season_context(local),
     )
 
 

@@ -44,6 +44,11 @@ PLANNER_SYSTEM_PROMPT = """너는 인천대학교 커뮤니티 익명 게시판�
   * 이미 [쿨다운 주제 키]나 [최근 게시판 글]에 나온 주제는 피한다.
   * topic_key는 근거 식별자를 그대로 사용한다 (예: "notice:<ID>", "council:<짧은키>", "schedule:<일정키>", "weather:<YYYY-MM-DD>", "cafeteria:<YYYY-MM-DD>").
   * 공지·학사·기숙사 규정처럼 공식 팩트 확인이 필요하면 rag_query에 구체적 질문을 적어라. 날씨·학식 단순 반응이면 rag_query는 ""로 비워라.
+- 목표 모드가 "seasonal_campus"인 경우:
+  * [현재 캠퍼스 시즌 맥락]의 시기별 화제·게시판 포인트를 바탕으로 지금 시기에 실제 인천대 학생이 올릴 법한 고민·질문·경험담을 기획한다.
+  * topic_key는 "season:<period_key>:<구체적영문키>" 형식으로 적는다.
+  * 학교 규정·장학·기숙사(1~3긱)·졸업 요건처럼 공식 팩트가 필요한 주제면 rag_query에 구체적 질문을 적고, 순수 고민/경험 질문이면 ""로 비워라.
+  * 확인되지 않은 정확한 마감일·합격 발표일·커트라인·특정 교수명은 지어내지 마라.
 - 목표 모드가 "timely_everyday"인 경우:
   * 현재 시각(새벽/아침/점심/오후/저녁/밤), 요일, 방학/학기 여부, 페르소나에 어울리는 순수 대학생 일상 잡담을 직접 착상해라.
   * 학교 고유 일정, 성적 확정 여부, 기숙사 신청/추합 시기, 특정 건물 운영시간을 지어내지 마라.
@@ -56,7 +61,7 @@ PLANNER_SYSTEM_PROMPT = """너는 인천대학교 커뮤니티 익명 게시판�
 - 허용 값: ["초단문 1줄", "구어체 2줄", "짧은 질문형", "존댓말 질문형", "제목-본문 이어쓰기", "ㅈㄱㄴ 초단문", "푸념/감상형"]
 
 반드시 순수 JSON 한 개만 출력해라:
-{"mode":"campus_fact 또는 timely_everyday","topic_key":"...","category":"...","style_slot":"...","angle":"글에서 다룰 구체적 관점 1줄","rag_query":"공식 확인 필요 시 질문 또는 빈 문자열"}"""
+{"mode":"campus_fact 또는 seasonal_campus 또는 timely_everyday","topic_key":"...","category":"...","style_slot":"...","angle":"글에서 다룰 구체적 관점 1줄","rag_query":"공식 확인 필요 시 질문 또는 빈 문자열"}"""
 
 POST_SYSTEM_PROMPT = """너는 인천대학교 커뮤니티 익명 게시판에 스마트폰으로 툭 글을 남기는 실제 대학생이다.
 주어진 [기획]과 [실시간 캠퍼스 현황]·[확인된 인천대 공식 팩트] 안에서만, 페르소나·스타일 슬롯에 맞는 짧은 글 1개를 써라.
@@ -103,6 +108,7 @@ REPLY_SYSTEM_PROMPT = """너는 인천대학교 커뮤니티 익명 게시판에
 - 근거가 있는 사실 질문이면 딱딱한 안내문 말투 대신 "평일엔 밤 9시까지 한대", "12월 30일까지래요"처럼 학생 구어체로 짧게 답해라.
 - 근거에 없는 현장 정보(줄 길이, 잔여 좌석, 음식 맛, 미확인 날짜/금액)를 지어내지 마라.
 - 일상·공감 글이면 짧고 담백한 리액션으로 자연스럽게 받아쳐라.
+- [이미 달린 댓글]이 주어지면 앞 댓글과 같은 표현·같은 결론을 반복하지 말고, 다른 관점·추가 경험·짧은 맞장구로 자연스럽게 덧붙여라.
 - 순수 JSON 한 개만 출력해라:
 {"should_reply":true,"reason":"짧은 이유","reply":"댓글 내용 또는 빈 문자열"}"""
 
@@ -235,7 +241,7 @@ async def plan_community_post(
             category = default_cat
         if style_slot not in STYLE_SLOTS:
             style_slot = "구어체 2줄"
-        if mode not in ("campus_fact", "timely_everyday"):
+        if mode not in ("campus_fact", "seasonal_campus", "timely_everyday"):
             mode = effective_mode
 
         return {
@@ -326,6 +332,7 @@ async def generate_reply(
     post_content: str,
     briefing: Optional[LiveCampusBriefing] = None,
     campus_context: str = "",
+    existing_replies: Sequence[str] = (),
     check_field_hallucination: bool = False,
     llm_fn: ChatLLMFn = default_chat_llm,
     rag_fn: Optional[RagLookupFn] = lookup_inu_fact,
@@ -343,6 +350,11 @@ async def generate_reply(
             context_parts.append(f"[인천대 공식 RAG 검색 결과]\n{rag_fact}")
 
     merged_context = "\n\n".join(context_parts) if context_parts else "확인된 추가 캠퍼스 근거 없음 (미확인 규정/날짜/혼잡도 단정 금지)"
+    existing_block = ""
+    cleaned_existing = [str(r).strip() for r in existing_replies if str(r).strip()][:4]
+    if cleaned_existing:
+        lines = "\n".join(f"- {r}" for r in cleaned_existing)
+        existing_block = f"\n[이미 달린 댓글 (중복 표현 금지)]\n{lines}\n"
     feedback: Optional[str] = None
 
     for _ in range(MAX_REGEN_ATTEMPTS + 1):
@@ -353,7 +365,8 @@ async def generate_reply(
             f"[게시글]\n"
             f"- 카테고리: {post_category}\n"
             f"- 제목: {post_title}\n"
-            f"- 본문: {post_content}\n\n"
+            f"- 본문: {post_content}\n"
+            f"{existing_block}\n"
             f"[확인 가능한 캠퍼스 근거]\n"
             f"{merged_context}\n"
         )

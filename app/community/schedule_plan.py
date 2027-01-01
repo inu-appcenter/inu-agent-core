@@ -145,8 +145,39 @@ async def get_or_create_daily_slots(
     return slots
 
 
-def reply_delay_minutes_for_post(post_id: int) -> int:
-    """게시글 ID별로 8~47분 사이의 결정적 랜덤 지연(분)을 반환한다."""
+def target_reply_count_for_post(post_id: int, author_is_bot: bool) -> int:
+    """게시글 ID별로 목표 봇 댓글 수(0~3)를 결정적으로 반환한다.
+
+    - 봇 작성 글: 0개(무플) 45%, 1개 35%, 2개 15%, 3개 5%
+    - 실제 학생 글: 0개 15%, 1개 55%, 2개 25%, 3개 5%
+    """
+    digest = hashlib.sha256(f"community-reply-target:{post_id}:{int(author_is_bot)}".encode("utf-8")).digest()
+    bucket = int.from_bytes(digest[:4], "big") % 100
+    if author_is_bot:
+        if bucket < 45:
+            return 0
+        if bucket < 80:
+            return 1
+        if bucket < 95:
+            return 2
+        return 3
+    if bucket < 15:
+        return 0
+    if bucket < 70:
+        return 1
+    if bucket < 95:
+        return 2
+    return 3
+
+
+def reply_delay_minutes_for_post(post_id: int, reply_index: int = 0) -> int:
+    """게시글 ID와 댓글 순번별 결정적 랜덤 지연(분)을 반환한다."""
     digest = hashlib.sha256(f"community-reply-delay:{post_id}".encode("utf-8")).digest()
     span = MAX_REPLY_DELAY_MINUTES - MIN_REPLY_DELAY_MINUTES + 1
-    return MIN_REPLY_DELAY_MINUTES + (int.from_bytes(digest[:4], "big") % span)
+    total = MIN_REPLY_DELAY_MINUTES + (int.from_bytes(digest[:4], "big") % span)
+    if reply_index <= 0:
+        return total
+    for step in range(1, reply_index + 1):
+        step_digest = hashlib.sha256(f"community-reply-delay:{post_id}:{step}".encode("utf-8")).digest()
+        total += 18 + (int.from_bytes(step_digest[:4], "big") % 38)  # 18~55분 누적
+    return min(total, 165)
