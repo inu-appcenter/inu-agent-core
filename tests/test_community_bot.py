@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.community.campus_briefing import LiveCampusBriefing, _schedule_tense_label
+from app.community.campus_season import get_campus_season_context
 from app.community.filters import cosine_similarity, inspect_post, inspect_reply
 from app.community.generator import generate_post, generate_reply, plan_community_post
 from app.community.schedule_plan import (
@@ -17,8 +18,9 @@ from app.community.schedule_plan import (
     MIN_REPLY_DELAY_MINUTES,
     build_daily_post_slots,
     reply_delay_minutes_for_post,
+    target_reply_count_for_post,
 )
-from app.community.worker import run_community_post_cycle, run_community_reply_cycle
+from app.community.worker import _select_reply_targets, run_community_post_cycle, run_community_reply_cycle
 from app.db.base import Base
 from app.db.models import CommunityBotLog
 from app.proactive.nudge_guard import KST
@@ -631,3 +633,91 @@ async def test_non_force_post_cycle_uses_14_day_cooldown(monkeypatch):
         assert "notice:old10" in seen_cooldown["keys"]
 
     await engine.dispose()
+
+
+def test_target_reply_count_distribution_and_determinism():
+    assert target_reply_count_for_post(12345, True) == target_reply_count_for_post(12345, True)
+    assert target_reply_count_for_post(12345, False) == target_reply_count_for_post(12345, False)
+
+    bot_counts = [target_reply_count_for_post(i, True) for i in range(1, 1001)]
+    zero_ratio = bot_counts.count(0) / len(bot_counts)
+    multi_ratio = sum(1 for c in bot_counts if c >= 2) / len(bot_counts)
+    assert 0.38 <= zero_ratio <= 0.52
+    assert 0.12 <= multi_ratio <= 0.28
+
+    student_counts = [target_reply_count_for_post(i, False) for i in range(1, 1001)]
+    assert student_counts.count(0) / len(student_counts) < zero_ratio
+
+
+def test_reply_delay_increases_with_reply_index():
+    d0 = reply_delay_minutes_for_post(42, 0)
+    d1 = reply_delay_minutes_for_post(42, 1)
+    d2 = reply_delay_minutes_for_post(42, 2)
+    assert MIN_REPLY_DELAY_MINUTES <= d0 <= MAX_REPLY_DELAY_MINUTES
+    assert d0 < d1 < d2 <= 165
+
+
+def test_campus_season_context_covers_all_24_periods_and_prompt():
+    keys = set()
+    for month in range(1, 13):
+        for day in (5, 20):
+            ctx = get_campus_season_context(datetime(2027, month, day, 12, 0, tzinfo=KST))
+            assert ctx.season_label
+            assert len(ctx.themes) >= 4
+            assert len(ctx.board_hints) == 4
+            keys.add(ctx.period_key)
+    assert len(keys) == 24
+
+    now = datetime(2027, 1, 5, 14, 0, tzinfo=KST)
+    briefing = LiveCampusBriefing(
+        now_kst=now,
+        time_slot_ko="오후",
+        is_vacation=True,
+        portal_notices=[{"id": str(i), "category": "공지", "title": f"공지 {i}", "createDate": "2027-01-01"} for i in range(1, 8)],
+        season_context=get_campus_season_context(now),
+    )
+    block = briefing.to_prompt_block()
+    assert "[현재 캠퍼스 시즌 맥락]" in block
+    assert "01-early" in block
+    assert "공지 4" in block
+    assert "공지 5" not in block
+
+
+def test_select_reply_targets_respects_target_count_and_excludes_prior_bots():
+    now = datetime(2027, 1, 1, 15, 0, tzinfo=KST)
+    zero_id = next(i for i in range(1, 500) if target_reply_count_for_post(i, True) == 0)
+    multi_id = next(i for i in range(1, 500) if target_reply_count_for_post(i, True) >= 2)
+
+    bots = [
+        {"code": "persona_001", "dailyReplyLimit": 5, "todayReplyCount": 0, "allowBotSeedReply": True},
+        {"code": "persona_002", "dailyReplyLimit": 5, "todayReplyCount": 0, "allowBotSeedReply": True},
+        {"code": "persona_003", "dailyReplyLimit": 5, "todayReplyCount": 0, "allowBotSeedReply": True},
+    ]
+    candidates = [
+        {
+            "postId": zero_id,
+            "createdAt": (now - timedelta(minutes=120)).isoformat(),
+            "authorIsBot": True,
+            "authorBotCode": "persona_001",
+            "botReplyCount": 0,
+        },
+        {
+            "postId": multi_id,
+            "createdAt": (now - timedelta(minutes=170)).isoformat(),
+            "authorIsBot": True,
+            "authorBotCode": "persona_001",
+            "botReplyCount": 1,
+        },
+    ]
+    targets = _select_reply_targets(
+        candidates,
+        bots,
+        now,
+        random.Random(1),
+        force=False,
+        replied_bots_by_post={multi_id: {"persona_002"}},
+    )
+    assert len(targets) == 1
+    cand, chosen = targets[0]
+    assert cand["postId"] == multi_id
+    assert chosen["code"] == "persona_003"

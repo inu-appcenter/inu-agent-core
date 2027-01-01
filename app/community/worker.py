@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import random
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +21,7 @@ from app.community.generator import (
 )
 from app.community.portal_client import PortalCommunityClient
 from app.community.runtime_config import is_within_active_hours, load_runtime_config
-from app.community.schedule_plan import reply_delay_minutes_for_post
+from app.community.schedule_plan import reply_delay_minutes_for_post, target_reply_count_for_post
 from app.community.seed_picker import load_recent_seed_keys
 from app.core.config import settings
 from app.core.logging import logger
@@ -88,6 +88,42 @@ async def _safe_record_log(session: Optional[AsyncSession], row: CommunityBotLog
             pass
 
 
+async def _load_post_bot_reply_history(
+    session: Optional[AsyncSession],
+    post_ids: Sequence[int],
+) -> Dict[int, Tuple[set[str], List[str]]]:
+    """후보 게시글별로 이미 댓글을 단 봇 코드 집합과 기존 댓글 텍스트 목록을 조회한다."""
+    if session is None or not post_ids:
+        return {}
+    try:
+        rows = (
+            await session.execute(
+                select(
+                    CommunityBotLog.target_post_id,
+                    CommunityBotLog.persona_code,
+                    CommunityBotLog.content,
+                )
+                .where(CommunityBotLog.action_type == "reply")
+                .where(CommunityBotLog.target_post_id.in_(list(post_ids)))
+                .order_by(CommunityBotLog.created_at.asc())
+            )
+        ).all()
+        history: Dict[int, Tuple[set[str], List[str]]] = {}
+        for post_id, persona_code, content in rows:
+            if post_id is None:
+                continue
+            pid = int(post_id)
+            codes, texts = history.setdefault(pid, (set(), []))
+            if persona_code:
+                codes.add(str(persona_code))
+            if content:
+                texts.append(str(content).strip())
+        return history
+    except Exception as exc:
+        logger.debug(f"[COMMUNITY_BOT] load reply history fallback ({type(exc).__name__})")
+        return {}
+
+
 def _select_reply_targets(
     candidates: List[Dict[str, Any]],
     bots: List[Dict[str, Any]],
@@ -96,6 +132,7 @@ def _select_reply_targets(
     *,
     force: bool = False,
     max_targets: int = MAX_REPLY_CANDIDATE_ATTEMPTS,
+    replied_bots_by_post: Optional[Dict[int, set[str]]] = None,
 ) -> List[Tuple[Dict[str, Any], Dict[str, Any]]]:
     eligible_bots = [
         b for b in bots
@@ -109,8 +146,13 @@ def _select_reply_targets(
     for cand in candidates:
         if len(targets) >= max_targets:
             break
-        if not force and int(cand.get("botReplyCount") or 0) > 0:
-            continue
+        post_id = int(cand.get("postId") or 0)
+        author_is_bot = bool(cand.get("authorIsBot"))
+        bot_reply_count = int(cand.get("botReplyCount") or 0)
+        if not force:
+            target_count = target_reply_count_for_post(post_id, author_is_bot)
+            if target_count <= 0 or bot_reply_count >= target_count:
+                continue
         created_raw = str(cand.get("createdAt") or "").strip()
         if created_raw and not force:
             try:
@@ -118,24 +160,24 @@ def _select_reply_targets(
                 if created_dt.tzinfo is None:
                     created_dt = created_dt.replace(tzinfo=KST)
                 age_min = (local - created_dt.astimezone(KST)).total_seconds() / 60.0
-                min_delay = reply_delay_minutes_for_post(int(cand.get("postId") or 0))
+                min_delay = reply_delay_minutes_for_post(post_id, reply_index=bot_reply_count)
                 if age_min < min_delay or age_min > 180:
                     continue
             except ValueError:
                 logger.debug(f"[COMMUNITY_BOT] skip candidate with invalid createdAt={created_raw}")
                 continue
 
-        author_is_bot = bool(cand.get("authorIsBot"))
         author_code = cand.get("authorBotCode")
+        already_replied = (replied_bots_by_post or {}).get(post_id, set())
         if author_is_bot:
-            if not force and rng.random() > BOT_SEED_REPLY_PROBABILITY:
-                continue
             pool = [
                 b for b in eligible_bots
-                if b.get("code") != author_code and bool(b.get("allowBotSeedReply", True))
+                if b.get("code") != author_code
+                and b.get("code") not in already_replied
+                and bool(b.get("allowBotSeedReply", True))
             ]
         else:
-            pool = eligible_bots
+            pool = [b for b in eligible_bots if b.get("code") not in already_replied]
 
         if not pool:
             continue
@@ -223,11 +265,13 @@ async def run_community_post_cycle(
     )
 
     campus_fact_prob = max(0.0, min(1.0, policy.campus_fact_ratio / 100.0))
-    target_mode = (
-        "campus_fact"
-        if briefing.has_fact_sources() and r.random() < campus_fact_prob
-        else "timely_everyday"
-    )
+    roll = r.random()
+    if briefing.has_fact_sources() and roll < campus_fact_prob:
+        target_mode = "campus_fact"
+    elif roll < campus_fact_prob + (1.0 - campus_fact_prob) * 0.55:
+        target_mode = "seasonal_campus"
+    else:
+        target_mode = "timely_everyday"
     plan = await plan_community_post(
         bot=bot,
         briefing=briefing,
@@ -335,7 +379,7 @@ async def run_community_reply_cycle(
         if isinstance(flags, dict) and not flags.get("replyEnabled", False):
             return {"status": "skipped_feature_flag_disabled"}
 
-    candidates = await client.get_candidates(hours=24 if force else 3, max_replies=5 if force else 1)
+    candidates = await client.get_candidates(hours=24 if force else 3, max_replies=5 if force else 3)
     if not force:
         cutoff_2h = local - timedelta(hours=2)
         organic_count = 0
@@ -360,7 +404,18 @@ async def run_community_reply_cycle(
     if not bots or not candidates:
         return {"status": "skipped_no_candidates"}
 
-    targets = _select_reply_targets(candidates, bots, local, r, force=force)
+    candidate_post_ids = [int(c["postId"]) for c in candidates if c.get("postId") is not None]
+    reply_history = await _load_post_bot_reply_history(session, candidate_post_ids)
+    replied_bots_map = {pid: codes for pid, (codes, _) in reply_history.items()}
+
+    targets = _select_reply_targets(
+        candidates,
+        bots,
+        local,
+        r,
+        force=force,
+        replied_bots_by_post=replied_bots_map,
+    )
     if not targets:
         return {"status": "skipped_no_eligible_target"}
 
@@ -370,6 +425,7 @@ async def run_community_reply_cycle(
     for target_post, bot in targets:
         target_post_id = int(target_post["postId"])
         tried_post_ids.append(target_post_id)
+        existing_texts = reply_history.get(target_post_id, (set(), []))[1]
         try:
             reply_text = await generate_reply(
                 bot=bot,
@@ -377,6 +433,7 @@ async def run_community_reply_cycle(
                 post_title=str(target_post.get("title") or ""),
                 post_content=str(target_post.get("content") or ""),
                 briefing=briefing,
+                existing_replies=existing_texts,
                 check_field_hallucination=True,
                 llm_fn=llm_fn,
                 rag_fn=rag_fn,
